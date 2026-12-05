@@ -55,6 +55,21 @@ it('保留 HTTP 状态及诊断编号，给每次业务请求单独的 trace', a
   await expect(api.request('/tasks', { method: 'POST', body: { question: 'SECRET' } })).rejects.toMatchObject({ status: 429, diagnostic_id: 'b'.repeat(32) })
   const headers = fetch.mock.calls[0][1].headers
   expect(headers['X-WCDA-AI-Trace']).toMatch(/^[a-f0-9]{32}$/)
+  expect(fetch.mock.calls[0][1]).not.toHaveProperty('cache')
+})
+
+it('overlapping private AI reads bypass the HTTP cache and keep independent request identities', async () => {
+  vi.stubGlobal('useApiBase', () => '/api')
+  const fetch = vi.fn().mockResolvedValue({})
+  vi.stubGlobal('$fetch', fetch)
+  const api = useAiApi(), path = '/auto-reply/status?account=test'
+  const signal = new AbortController().signal
+  await Promise.all([api.request(path), api.request(path, { method: 'GET', signal })])
+  const [first, second] = fetch.mock.calls.map(([, options]) => options)
+  expect(first.cache).toBe('no-store')
+  expect(second.cache).toBe('no-store')
+  expect(second.signal).toBe(signal)
+  expect(first.headers['X-WCDA-AI-Trace']).not.toBe(second.headers['X-WCDA-AI-Trace'])
 })
 
 it('SSE 只记录断线状态变化、恢复和解析失败', async () => {

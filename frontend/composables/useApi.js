@@ -361,6 +361,14 @@ export const useApi = () => {
     return await request('/chat/send/status')
   }
 
+  const getChatSendMode = async () => {
+    return await request('/chat/send/mode')
+  }
+
+  const setChatSendMode = async (mode) => {
+    return await request('/chat/send/mode', { method: 'PUT', retry: 0, body: { mode } })
+  }
+
   const searchChatMessages = async (params = {}) => {
     const query = new URLSearchParams()
     if (params.retrieval_mode) query.set('retrieval_mode', params.retrieval_mode)
@@ -1128,6 +1136,8 @@ export const useApi = () => {
     sendChatFile,
     getAiSuggestedReply,
     getChatSendStatus,
+    getChatSendMode,
+    setChatSendMode,
     searchChatMessages,
     getChatSearchIndexStatus,
     buildChatSearchIndex,

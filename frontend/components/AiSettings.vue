@@ -14,7 +14,10 @@
       </button>
     </div>
     <LocalSearchSettings v-if="activeTab === 'local'" account-wide id="ais-local" role="tabpanel" aria-labelledby="ais-local-tab" @manage-acceleration="settingsDialog.openLocalAcceleration()" />
-    <AutoReplySettings v-if="activeTab === 'auto-reply'" id="ais-auto-reply" role="tabpanel" aria-labelledby="ais-auto-reply-tab" />
+    <div v-if="activeTab === 'auto-reply'">
+      <SendModeSettings />
+      <AutoReplySettings id="ais-auto-reply" role="tabpanel" aria-labelledby="ais-auto-reply-tab" />
+    </div>
     <p v-if="error" role="alert" class="ais-feedback is-error">{{ error }}</p>
     <p v-if="notice" role="status" class="ais-feedback is-success"><CircleCheck :size="16" :stroke-width="1.8" aria-hidden="true" />{{ notice }}</p>
 
@@ -148,6 +151,7 @@ import { ChartBar, ChartNoAxesColumn, Check, ChevronRight, CircleCheck, Download
 import AiModelMetadata from './AiModelMetadata.vue'
 import LocalSearchSettings from './LocalSearchSettings.vue'
 import AutoReplySettings from './AutoReplySettings.vue'
+import SendModeSettings from './SendModeSettings.vue'
 import AiProviderIcon from './AiProviderIcon.vue'
 import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import UiSelect from './UiSelect.vue'

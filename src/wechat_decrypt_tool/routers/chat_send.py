@@ -6,6 +6,7 @@ Adheres strictly to Debug-First Policy (no silent fallbacks, Let-it-Fail, fail-f
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 import time
 from typing import Literal, Optional
@@ -229,6 +230,12 @@ async def get_send_status(
     Probe WeChat process, main window, and workstation locked status.
     """
     status_info: WeChatStatus = bridge.probe_status()
+    if status_info.window_found and not status_info.locked:
+        try:
+            if bridge.get_send_mode() == "minimized_silent":
+                await asyncio.to_thread(bridge.refresh_silent_geometry)
+        except Exception:
+            logger.warning("Silent-send geometry refresh failed during status probe", exc_info=True)
     return WeChatStatusResponse(
         running=status_info.running,
         pid=status_info.pid,
@@ -236,6 +243,27 @@ async def get_send_status(
         hwnd=status_info.hwnd,
         locked=status_info.locked,
     )
+
+
+class SendModeBody(BaseModel):
+    model_config = {"extra": "forbid"}
+    mode: Literal["standard", "minimized_silent"]
+
+
+@router.get("/chat/send/mode", summary="读取发送模式")
+async def get_send_mode(bridge: WeChatBridge = Depends(get_wechat_bridge)) -> dict:
+    return {"mode": bridge.get_send_mode()}
+
+
+@router.put("/chat/send/mode", summary="设置发送模式")
+async def put_send_mode(body: SendModeBody, bridge: WeChatBridge = Depends(get_wechat_bridge)) -> dict:
+    service = get_ai_service()
+    service.store.put("wechat_send_mode", {"mode": body.mode}, id="global")
+    cached = False
+    if body.mode == "minimized_silent":
+        # Best effort: needs the window visible once; otherwise sending explains what to do.
+        cached = await asyncio.to_thread(bridge.refresh_silent_geometry)
+    return {"mode": body.mode, "button_position_cached": cached}
 
 
 @router.post("/chat/suggest_reply", response_model=SuggestReplyResponse, summary="基于会话最近上下文生成智能回复建议")

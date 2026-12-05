@@ -63,9 +63,9 @@
       <div class="ar-save"><p class="ar-note">{{ applyReason || (dirty ? '有未应用的修改；当前回复仍按已保存范围执行。' : '仅回复应用之后的新消息。') }}</p><button type="button" class="ar-primary" :disabled="!canApply" @click="applySettings">{{ busy === 'apply' ? '正在应用…' : '保存并应用' }}</button></div>
 
       <section class="ar-history" aria-label="自动回复记录">
-        <div class="ar-heading"><div><h4>回复记录</h4><p>“客户端已显示”仅表示本机界面证据，不代表对方收到或已读。</p></div><button type="button" :disabled="historyLoading || !!busy" @click="refresh">刷新状态</button><button type="button" :disabled="historyLoading || !!busy || !history" @click="deleteHistory()">{{ busy === 'delete-all-history' ? '删除中…' : '一键删除' }}</button></div>
+        <div class="ar-heading"><div><h4>回复记录</h4><p>“客户端已显示”仅表示本机界面证据，不代表对方收到或已读。</p></div><button type="button" :disabled="historyLoading || !!busy" @click="refresh()">刷新状态</button><button type="button" :disabled="historyLoading || !!busy || !history" @click="deleteHistory()">{{ busy === 'delete-all-history' ? '删除中…' : '一键删除' }}</button></div>
         <p v-if="historyNotice" class="ais-feedback is-success" role="status">{{ historyNotice }}</p>
-        <p v-if="refreshError" class="ar-warning" role="alert"><span :class="{ 'privacy-blur': privacyMode }">{{ refreshError }}</span>。请点击“刷新状态”重试。</p>
+        <p v-if="refreshError || historyError" class="ar-warning" role="alert"><span :class="{ 'privacy-blur': privacyMode }">{{ [refreshError, historyError].filter(Boolean).join('；') }}</span>。请点击“刷新状态”重试。</p>
         <div class="ar-filters"><UiSelect v-model="historySession" :options="historySessionOptions" :privacy-mode="privacyMode" :disabled="!!busy || historyLoading" label="记录会话筛选" /><UiSelect v-model="historyStatus" :options="historyStatusOptions" :disabled="!!busy || historyLoading" label="记录状态筛选" /></div>
         <p class="ar-note">每页最多 5 条。一键删除会清理当前账号所有会话、所有分页的可删除记录，不受筛选影响。删除仅移除本程序的历史记录，不会删除或撤回微信消息；正在处理或待核对的记录会保留。</p>
         <p v-if="historyLoading" role="status">正在读取记录…</p>
@@ -104,7 +104,7 @@ const api = props.api || useAiApi()
 const form = ref(null), saved = ref(''), runtime = ref(null), profiles = ref([]), conversations = ref([])
 const loading = ref(false), busy = ref(''), error = ref(''), notice = ref(''), refreshError = ref('')
 const windows = ref([]), windowsChecked = ref(false), selectedWindow = ref(''), confirmed = ref(false), resumeConfirmed = ref({}), editingSessionId = ref('')
-const history = ref(null), historyLoading = ref(false), historyNotice = ref(''), historySession = ref(''), historyStatus = ref(''), page = ref(1)
+const history = ref(null), historyLoading = ref(false), historyError = ref(''), historyNotice = ref(''), historySession = ref(''), historyStatus = ref(''), page = ref(1)
 let epoch = 0, historyRequest = 0, statusRequest = 0, timer, refreshing = false
 const stateLabels = { off: '未运行', starting: '启动中', running: '运行中', paused: '暂停', needs_review: '待核对' }
 const attemptLabels = { collecting: '收集中', generating: '生成中', pending: '待发送', submitting: '提交中', completed: '已完成', cancelled: '已取消', failed: '提交前失败', interrupted: '已中断', needs_review: '待核对' }
@@ -199,20 +199,21 @@ const historyPath = current => `${query('history', current)}&page=${page.value}&
 async function load() {
   const stamp = ++epoch, current = account.value
   historyRequest++; statusRequest++; refreshing = false
-  historyLoading.value = false
+  historyLoading.value = false; historyError.value = ''
   form.value = null; runtime.value = null; history.value = null; busy.value = ''; error.value = ''; notice.value = ''; refreshError.value = ''; historyNotice.value = ''
   windows.value = []; windowsChecked.value = false; selectedWindow.value = ''; confirmed.value = false; resumeConfirmed.value = {}; editingSessionId.value = ''
   page.value = 1; historySession.value = ''; historyStatus.value = ''; loading.value = !!current
   if (!current) return
+  void loadHistory()
   try {
-    const [configuration, state, settings, chats, records] = await Promise.all([
-      api.request(query('config', current)), api.request(query('status', current)), api.request('/settings'),
-      api.request(`/conversations?account=${encodeURIComponent(current)}`), api.request(historyPath(current)),
+    const [configuration, settings, chats] = await Promise.all([
+      api.request(query('config', current)), api.request('/settings'),
+      api.request(`/conversations?account=${encodeURIComponent(current)}`), refreshStatus(stamp, current),
     ])
     if (!owned(stamp, current)) return
-    const next = checkedConfig(configuration, current), nextState = checkedStatus(state, current), nextHistory = checkedHistory(records, current)
+    const next = checkedConfig(configuration, current)
     if (!Array.isArray(settings?.profiles) || !Array.isArray(chats)) throw new Error('模型服务或会话名单响应格式无效')
-    form.value = next; saved.value = JSON.stringify(next); runtime.value = nextState; profiles.value = settings.profiles; conversations.value = chats; history.value = nextHistory
+    form.value = next; saved.value = JSON.stringify(next); profiles.value = settings.profiles; conversations.value = chats
   } catch (failure) { if (owned(stamp, current)) error.value = failure.message }
   finally { if (owned(stamp, current)) loading.value = false }
 }
@@ -233,7 +234,6 @@ async function refreshStatus(stamp = epoch, current = account.value) {
   if (owned(stamp, current) && requestId === statusRequest) runtime.value = checkedStatus(value, current)
 }
 async function loadHistory() {
-  if (!form.value) return
   const stamp = epoch, current = account.value, requestId = ++historyRequest
   historyLoading.value = true
   try {
@@ -247,15 +247,16 @@ async function loadHistory() {
       if (!owned(stamp, current) || requestId !== historyRequest) return
       next = checkedHistory(value, current)
     }
-    history.value = next
-  } catch (failure) { if (owned(stamp, current) && requestId === historyRequest) refreshError.value = failure.message }
+    history.value = next; historyError.value = ''
+  } catch (failure) { if (owned(stamp, current) && requestId === historyRequest) historyError.value = failure.message }
   finally { if (owned(stamp, current) && requestId === historyRequest) historyLoading.value = false }
 }
-async function refresh() {
+async function refresh(manual = true) {
   if (!form.value || refreshing || busy.value) return
   const stamp = epoch, current = account.value
   refreshing = true; refreshError.value = ''
-  try { await Promise.all([refreshStatus(stamp, current), loadHistory()]) }
+  if (!historyLoading.value && (manual || !historyError.value)) void loadHistory()
+  try { await refreshStatus(stamp, current) }
   catch (failure) { if (owned(stamp, current)) refreshError.value = failure.message }
   finally { if (owned(stamp, current)) refreshing = false }
 }
@@ -336,7 +337,7 @@ async function deleteHistory(attemptId) {
     : '删除这条回复记录？仅从本程序的回复历史中移除，不会删除或撤回微信消息。'
   if (!window.confirm(confirmation)) return
   const stamp = epoch, current = account.value
-  busy.value = all ? 'delete-all-history' : 'delete-history'; refreshError.value = ''; historyNotice.value = ''
+  busy.value = all ? 'delete-all-history' : 'delete-history'; historyError.value = ''; historyNotice.value = ''
   try {
     const value = await api.request(query(all ? 'history' : `history/${encodeURIComponent(attemptId)}`, current), { method: 'DELETE', retry: 0 })
     if (!owned(stamp, current)) return
@@ -347,15 +348,15 @@ async function deleteHistory(attemptId) {
     } else if (value?.account !== current || value.id !== attemptId || value.deleted !== true) throw new Error('删除回复记录的响应与当前账号或记录不符')
     history.value = null
     await loadHistory()
-  } catch (failure) { if (owned(stamp, current)) refreshError.value = failure.message }
+  } catch (failure) { if (owned(stamp, current)) historyError.value = failure.message }
   finally { if (owned(stamp, current)) busy.value = '' }
 }
 const resume = sessionId => { if (resumeConfirmed.value[sessionId] && !dirty.value) return mutate('resume', { account: account.value, session_id: sessionId, confirmed: true }) }
 const changePage = next => { page.value = next; loadHistory() }
-watch([historySession, historyStatus], () => { page.value = 1; loadHistory() })
+watch([historySession, historyStatus], () => { page.value = 1; if (form.value) loadHistory() })
 watch(selectedWindow, () => { confirmed.value = false })
 watch(account, load, { immediate: true, flush: 'sync' })
-onMounted(() => { timer = setInterval(() => { if (!refreshError.value) refresh() }, 5000) })
+onMounted(() => { timer = setInterval(() => { if (!refreshError.value) refresh(false) }, 5000) })
 onBeforeUnmount(() => { epoch++; clearInterval(timer) })
 </script>
 

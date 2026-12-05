@@ -21,7 +21,7 @@ afterEach(() => { wrapper?.unmount(); vi.unstubAllGlobals() })
 describe('自动回复设置入口', () => {
   it('从工具栏设置目标打开自动回复标签，不启用服务', async () => {
     focusTarget.value = 'auto-reply'
-    wrapper = mount(AiSettings, { global: { stubs: { AutoReplySettings: true } } })
+    wrapper = mount(AiSettings, { global: { stubs: { AutoReplySettings: true, SendModeSettings: true } } })
     await flushPromises()
     const tab = wrapper.find('#ais-auto-reply-tab')
     expect(tab.exists()).toBe(true)

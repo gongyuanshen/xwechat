@@ -264,6 +264,40 @@ describe('自动回复设置交互', () => {
     expect(wrapper.find('textarea').exists()).toBe(false)
   })
 
+  it.each(['config', 'history'])('shows the verified state without waiting for %s', async slow => {
+    let release
+    const original = request.getMockImplementation()
+    request.mockImplementation((path, options) => path.startsWith(`/auto-reply/${slow}?`)
+      ? new Promise(resolve => { release = () => resolve(original(path, options)) })
+      : original(path, options))
+    await mountSettings()
+    expect(wrapper.find('[data-testid="auto-reply-state"]').text()).toContain('未运行')
+    expect(wrapper.find('textarea').exists()).toBe(slow === 'history')
+    expect(request.mock.calls.some(([path]) => path.startsWith('/auto-reply/history?'))).toBe(true)
+    if (slow === 'history') expect(wrapper.text()).toContain('正在读取记录')
+    release(); await flushPromises()
+    expect(wrapper.find('textarea').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('正在读取记录')
+  })
+
+  it('keeps polling status after a history read fails and retries history only on request', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      const original = request.getMockImplementation()
+      request.mockImplementation((path, options) => path.startsWith('/auto-reply/history?')
+        ? Promise.reject(new Error('history unavailable')) : original(path, options))
+      await mountSettings()
+      statuses.a.state = 'running'
+      await vi.advanceTimersByTimeAsync(5000); await flushPromises()
+      expect(wrapper.find('[data-testid="auto-reply-state"]').text()).toContain('运行中')
+      expect(wrapper.find('[role="alert"]').text()).toContain('history unavailable')
+      expect(request.mock.calls.filter(([path]) => path.startsWith('/auto-reply/history?'))).toHaveLength(1)
+      request.mockImplementation(original)
+      await button('刷新状态').trigger('click'); await flushPromises()
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    } finally { vi.useRealTimers() }
+  })
+
   it('旧账号记录查询迟到不污染新账号，记录加载状态同时重置', async () => {
     await mountSettings()
     let finish

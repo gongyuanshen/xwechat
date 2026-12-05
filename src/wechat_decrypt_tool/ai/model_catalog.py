@@ -28,6 +28,13 @@ def catalog_api(provider, entry):
 def documented_metadata(profile, model):
     """仅补充官方文档明确确认、公共目录可能未列出的能力。"""
     endpoint = urlparse(profile.get('base_url', ''))
+    # Bailian Beijing documents JSON Schema for these Chat Completions models, including thinking mode.
+    if (profile.get('protocol') == 'openai' and endpoint.scheme == 'https'
+            and endpoint.hostname == 'dashscope.aliyuncs.com' and endpoint.port in (None, 443)
+            and endpoint.path.rstrip('/') in ('/compatible-mode/v1', '/compatible-mode/v1/chat/completions', '/compatible-mode/v1/models')
+            and model in ('deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017')):
+        return {'structured_output': True,
+                'documentation_url': 'https://help.aliyun.com/zh/model-studio/qwen-structured-output'}
     # DeepSeek 官方思考模式开关；deepseek-flash 别名也通过官方接口实测确认。
     if (profile.get('protocol') == 'openai' and endpoint.scheme == 'https'
             and endpoint.hostname == 'api.deepseek.com' and endpoint.port in (None, 443)

@@ -6,7 +6,12 @@ export const useAiApi = () => {
   const request = async (path, options = {}) => {
     const trace = aiTrace(), started = Date.now()
     try {
-      return await $fetch(`${base}/ai${path}`, { ...options, headers: { ...options.headers, 'X-WCDA-AI-Trace': trace } })
+      // The toolbar and settings poll the same private URLs. Don't queue one read behind Chromium's cache lock.
+      const read = (options.method || 'GET').toUpperCase() === 'GET'
+      return await $fetch(`${base}/ai${path}`, {
+        ...options, ...(read && { cache: 'no-store' }),
+        headers: { ...options.headers, 'X-WCDA-AI-Trace': trace },
+      })
     } catch (error) {
       const detail = error?.data?.detail
       const result = new Error(typeof detail === 'string' ? detail : 'AI 服务请求失败')

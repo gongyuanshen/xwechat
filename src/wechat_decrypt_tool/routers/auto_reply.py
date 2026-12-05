@@ -104,7 +104,14 @@ async def configure(body: ConfigInput):
 
 @router.get("/windows")
 async def windows():
-    candidates = await asyncio.to_thread(get_wechat_bridge().list_send_windows)
+    bridge = get_wechat_bridge()
+    candidates = await asyncio.to_thread(bridge.list_send_windows)
+    try:
+        if bridge.get_send_mode() == "minimized_silent":
+            await asyncio.to_thread(bridge.refresh_silent_geometry)
+    except Exception:
+        import logging
+        logging.getLogger(__name__).warning("Silent-send geometry refresh failed during window detection", exc_info=True)
     return {"windows": [asdict(window) for window in candidates]}
 
 

@@ -1,4 +1,5 @@
 """AI 服务统一启停诊断，独立于其他后台服务的生命周期。"""
+import asyncio
 import logging
 import threading
 from typing import Any
@@ -78,6 +79,11 @@ async def start_services():
     from ..local_search.service import get_local_search
     get_ai_service().store.recover_interrupted_usage()
     get_auto_reply_service().recover()
+    try:
+        from ..routers.chat_send import get_wechat_bridge
+        await asyncio.to_thread(get_wechat_bridge().cleanup_residual_silent_style)
+    except Exception as error:
+        event('wechat.silent_style_cleanup_failed', level=logging.WARNING, error=error)
     get_ai_service().start()
     get_insight_service().start()
     await get_agent_service().start()

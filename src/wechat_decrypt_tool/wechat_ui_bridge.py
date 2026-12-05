@@ -341,6 +341,7 @@ class WeChatBridge:
         rate_limiter: Optional[WeChatRateLimiter] = None,
         lock: Optional[asyncio.Lock] = None,
         send_timeout_s: float = 10.0,
+        send_mode_provider: Optional[Callable[[], str]] = None,
     ) -> None:
         self.psutil = psutil
         self.win32api = win32api
@@ -354,6 +355,88 @@ class WeChatBridge:
         self._lock = lock
         self._images_in_flight: set[tuple[str, str]] = set()
         self.send_timeout_s = float(send_timeout_s)
+        self._send_mode_provider = send_mode_provider or self._stored_send_mode
+
+    @staticmethod
+    def _stored_send_mode() -> str:
+        from .ai.service import get_ai_service
+        record = get_ai_service().store.get("wechat_send_mode", "global")
+        return record["mode"] if record else "standard"
+
+    def refresh_silent_geometry(self) -> bool:
+        """Cache the Send button position while the window is visible (no-op when minimized)."""
+        from .wechat_silent_send import capture_geometry
+        pid = self._find_main_process_pid()
+        hwnd = self._find_main_window_hwnd(pid) if pid else None
+        if not hwnd or not self.win32gui.IsWindow(hwnd):
+            return False
+        return capture_geometry(hwnd)
+
+    def cleanup_residual_silent_style(self) -> bool:
+        """Remove a WS_EX_NOACTIVATE left behind by a crashed silent send."""
+        from .wechat_silent_send import clear_residual_style
+        pid = self._find_main_process_pid()
+        hwnd = self._find_main_window_hwnd(pid) if pid else None
+        if not hwnd or not self.win32gui.IsWindow(hwnd):
+            return False
+        return clear_residual_style(hwnd)
+
+    def get_send_mode(self) -> str:
+        from .wechat_silent_send import validate_send_mode
+        return validate_send_mode(self._send_mode_provider())
+
+    def _reject_attachment_in_silent_mode(self, kind: str) -> None:
+        if self.get_send_mode() == "minimized_silent":
+            raise WeChatBridgeError(f"最小化静默模式只支持文字，{kind}发送已拒绝；请在设置中切换发送模式",
+                                    code="WECHAT_SILENT_TEXT_ONLY", status_code=409)
+
+    def _prepare_silent_window(self) -> int:
+        """Preflight for minimized-silent sending: same checks, never activates the window."""
+        from .wechat_silent_send import clear_residual_style, require_supported_version
+        if self._is_workstation_locked():
+            raise WeChatLockedError("Windows桌面处于锁屏状态，无法投递消息")
+        pid = self._find_main_process_pid()
+        if not pid:
+            raise WeChatProcessNotFoundError()
+        hwnd = self._find_main_window_hwnd(pid)
+        if not hwnd or not (self.win32gui and self.win32gui.IsWindow(hwnd)):
+            raise WeChatWindowNotFoundError()
+        if self._check_window_locked(hwnd):
+            raise WeChatLockedError("微信客户端处于锁定状态，请在电脑端解锁微信后重试")
+        if self._is_window_hung(hwnd):
+            raise WeChatSendTimeoutError("微信主窗口无响应，发送超时")
+        if not self.win32gui.GetClassName(hwnd).lower().startswith("qt"):
+            raise WeChatBridgeError("最小化静默发送仅适配 Windows 微信 4.x Qt 客户端",
+                                    code="WECHAT_SILENT_UNSUPPORTED", status_code=501)
+        require_supported_version(pid)
+        clear_residual_style(hwnd)
+        return hwnd
+
+    def _send_silent_message(self, hwnd: int, session: str, content: str) -> None:
+        ui = None
+        try:
+            import uiautomation as auto
+            from .wechat_silent_send import SilentQtUI
+
+            with auto.UIAutomationInitializerInThread():
+                ui = SilentQtUI(hwnd, auto, self.send_timeout_s)
+                ui.send_text_silent(session, content)
+        except Exception as exc:
+            attempted = ui is not None and ui.submission_attempted
+            if not attempted:
+                self.rate_limiter.rollback_message(session, content)
+            else:
+                self.rate_limiter.retain_uncertain_message(session, content)
+            stage = ui.stage if ui is not None else "initialize"
+            logger.exception("WeChat silent send failed: hwnd=%s stage=%s submitted=%s", hwnd, stage, attempted)
+            if isinstance(exc, WeChatBridgeError):
+                raise
+            raise WeChatBridgeError(
+                f"微信静默发送失败（阶段: {stage}）；请检查客户端状态和后台异常日志"
+                + ("；发送结果不确定，请勿直接重发" if attempted else ""),
+                code="WECHAT_SEND_UNCONFIRMED" if attempted else "WECHAT_UIA_ERROR",
+                status_code=504 if attempted else 502,
+            ) from exc
 
     def _get_lock(self) -> asyncio.Lock:
         """Lazy lock initialization bound to the current running event loop."""
@@ -910,6 +993,7 @@ class WeChatBridge:
                 or binding.hwnd <= 0 or binding.process_created_at <= 0
                 or not callable(verify_before_submit) or not callable(persist_submission)):
             raise WeChatBridgeError("受控发送窗口绑定或提交回调无效", code="INVALID_PAYLOAD", status_code=400)
+        silent = self.get_send_mode() == "minimized_silent"
         cancelled = threading.Event()
         started = time.monotonic()
         async with self._get_lock():
@@ -933,10 +1017,18 @@ class WeChatBridge:
                         verify()
                         if self._is_window_hung(binding.hwnd):
                             raise WeChatSendTimeoutError("绑定的微信窗口无响应")
-                        self._activate_window(binding.hwnd)
-                        ui = WeChatQtUI(binding.hwnd, auto, self.send_timeout_s)
-                        evidence = ui.send_text(target_name, content, window_api=self.win32gui,
-                                                verify_before_submit=verify, persist_submission=persist_submission)
+                        if silent:
+                            from .wechat_silent_send import SilentQtUI, clear_residual_style, require_supported_version
+                            require_supported_version(binding.pid)
+                            clear_residual_style(binding.hwnd)
+                            ui = SilentQtUI(binding.hwnd, auto, self.send_timeout_s)
+                            evidence = ui.send_text_silent(target_name, content, verify_before_submit=verify,
+                                                           persist_submission=persist_submission)
+                        else:
+                            self._activate_window(binding.hwnd)
+                            ui = WeChatQtUI(binding.hwnd, auto, self.send_timeout_s)
+                            evidence = ui.send_text(target_name, content, window_api=self.win32gui,
+                                                    verify_before_submit=verify, persist_submission=persist_submission)
                         self.validate_window_binding(binding)
                         return evidence
                 except Exception as exc:
@@ -984,6 +1076,8 @@ class WeChatBridge:
         if content is None or not str(content).strip():
             raise WeChatBridgeError("发送消息内容不能为空", code="INVALID_PAYLOAD", status_code=400)
 
+        silent = self.get_send_mode() == "minimized_silent"
+
         # 2. Rate Limiting (Fails fast before lock)
         self.rate_limiter.check_and_record(session, content)
 
@@ -991,13 +1085,16 @@ class WeChatBridge:
         t_start = time.perf_counter()
         async with self._get_lock():
             try:
-                hwnd = self._prepare_send_window()
+                hwnd = self._prepare_silent_window() if silent else self._prepare_send_window()
             except WeChatBridgeError:
                 self.rate_limiter.rollback_message(session, content)
                 raise
 
+            if silent:
+                # Minimized-silent mode: no activation, no clicks by real mouse, no fallback.
+                await self._await_operation(self._send_silent_message, hwnd, session, content)
             # Explicit Qt adapter; an UIA error must never fall back to blind keys.
-            if self.win32gui.GetClassName(hwnd).lower().startswith("qt"):
+            elif self.win32gui.GetClassName(hwnd).lower().startswith("qt"):
                 self._send_qt_message(hwnd, session, content)
             else:
                 # Legacy native-window client keeps its existing clipboard path.
@@ -1091,6 +1188,7 @@ class WeChatBridge:
         session = str(session_title or "").strip()
         if not session:
             raise WeChatSessionNotFoundError("会话名称不能为空")
+        self._reject_attachment_in_silent_mode("图片")
         path, fingerprint = await asyncio.to_thread(self._validate_image_path, image_path)
         image_key = (session, fingerprint)
         if image_key in self._images_in_flight:
@@ -1233,6 +1331,7 @@ class WeChatBridge:
             raise WeChatSessionNotFoundError("会话名称不能为空")
         # Arbitrarily large files must not block the event loop or create a reservation
         # until hashing finishes. Cancelling this await has no UI or limiter side effects.
+        self._reject_attachment_in_silent_mode("文件")
         path, file_size, fingerprint = await asyncio.to_thread(self._validate_file_path, file_path)
         self.rate_limiter.check_and_record(session, fingerprint, message_kind="file")
         t_start = time.perf_counter()
