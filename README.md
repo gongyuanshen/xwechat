@@ -34,7 +34,7 @@ This is an unofficial experimental tool for personal learning and recreational e
 
 The current application interface is in Chinese; control names in this README are English translations of the labels shown in the application.
 
-[Features](#current-features) · [Personal library and saved searches](docs/personal-library.md) · [Quick start](#quick-start) · [Agent](#agent) · [AI and speech](#ai-and-speech) · [Run from source](#run-from-source) · [Windows packaging](#windows-packaging) · [Known limitations](#known-limitations) · [Report an issue](#report-an-issue)
+[Features](#current-features) · [Personal library and saved searches](docs/personal-library.md) · [Quick start](#quick-start) · [Agent](#agent) · [AI and speech](#ai-and-speech) · [Run from source](#run-from-source) · [Custom development roadmap](docs/custom-dev-roadmap.md) · [Windows packaging](#windows-packaging) · [Known limitations](#known-limitations) · [Report an issue](#report-an-issue)
 
 ## Current features
 
@@ -326,6 +326,7 @@ The following topic guides are in Chinese.
 | [AI diagnostics](docs/ai-diagnostics.md) | Model calls and troubleshooting |
 | [WeChat text sending](docs/wechat-qt-send.md) / [Attachment sending](docs/wechat-file-send.md) | Window adaptation, send confirmation, and attachment queues |
 | [Annual frames and export](docs/wrapped-frames.md) | Desktop scene screenshots and frame processing |
+| [Custom development roadmap](docs/custom-dev-roadmap.md) | Modular blueprints for background silent sending, scheduled queues, incremental snapshot refresh/GC, and advanced AI assisted replies |
 
 Topic guides contain implementation and acceptance records from different stages. Distinguish the record date, source verification, and the actual capabilities of the corresponding packaged application when reading them.
 
