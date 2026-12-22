@@ -44,7 +44,30 @@ export function prepareEchoData(year, data, privacy = false) {
   };
 }
 
-export function createEchoWorld(canvas, { onPick, onError, year, data, privacy = false, motion = true, exportMode = false } = {}) {
+function sceneDataSignature(index, yearValue, dataValue, privacyValue) {
+  if (index === 0 || index === 9) return JSON.stringify([index, yearValue]);
+  if (index === 1) return JSON.stringify([index, yearValue, dataValue.months]);
+  if (index === 2) return JSON.stringify([index, dataValue.contacts]);
+  if (index === 3) return JSON.stringify([index, dataValue.months.map(item => item.month)]);
+  if (index === 4) return JSON.stringify([index, dataValue.hours]);
+  if (index === 5) return JSON.stringify([index, dataValue.phrases.map(item => item.word)]);
+  if (index === 6) return JSON.stringify([index, Boolean(privacyValue), dataValue.emojis]);
+  return JSON.stringify([index]);
+}
+
+function sceneSelectionKeys(index) {
+  if (index === 0) return ['entry'];
+  if (index === 1 || index === 3) return ['month'];
+  if (index === 2) return ['contact'];
+  if (index === 4) return ['hour'];
+  if (index === 5) return ['phrase'];
+  if (index === 6) return ['emoji', 'gather'];
+  if (index === 7) return ['metric'];
+  if (index === 8) return ['chapter', 'gather'];
+  return ['share'];
+}
+
+export function createEchoWorld(canvas, { onPick, onError, year, data, privacy = false, motion = true, exportMode = false, initialScene = 0, initialSelection = null } = {}) {
   if (!(canvas instanceof HTMLCanvasElement)) throw new TypeError('createEchoWorld 需要 HTMLCanvasElement。');
   let displayData = prepareEchoData(year, data, privacy);
   let renderer;
@@ -55,7 +78,8 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
     onError?.(error);
     throw error;
   }
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+  const isSoftwareCompositing = typeof document !== 'undefined' && document.documentElement?.getAttribute?.('data-compositor') === 'software';
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isSoftwareCompositing ? 1 : 1.5));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.12;
@@ -67,10 +91,10 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
   const camera = new THREE.PerspectiveCamera(49, 1, 0.1, 160);
   const composer = new EffectComposer(renderer);
   const renderPass = new RenderPass(scene, camera);
-  const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.45, 0.55, 1.0);
+  const bloom = isSoftwareCompositing ? null : new UnrealBloomPass(new THREE.Vector2(1, 1), 0.45, 0.55, 1.0);
   const outputPass = new OutputPass();
   composer.addPass(renderPass);
-  composer.addPass(bloom);
+  if (bloom) composer.addPass(bloom);
   composer.addPass(outputPass);
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
@@ -94,14 +118,39 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
   let floating = [];
   let textures = [];
   let reflectors = [];
+  let sharedReflector = null;
+  let sharedSilhouetteTexture = null;
+  let sharedSilhouetteMaterial = null;
+  const sharedGeometries = {};
+  const sharedGeometrySet = new Set();
+  function sharedGeometry(kind) {
+    if (!sharedGeometries[kind]) {
+      const created = kind === 'box'
+        ? new THREE.BoxGeometry(1, 1, 1)
+        : kind === 'sphere'
+          ? new THREE.SphereGeometry(1, 48, 32)
+          : kind === 'dotSphere'
+            ? new THREE.SphereGeometry(1, 10, 8)
+            : new THREE.CylinderGeometry(1, 1, 1, 24);
+      sharedGeometries[kind] = created;
+      sharedGeometrySet.add(created);
+    }
+    return sharedGeometries[kind];
+  }
   let geometries = {};
   let materialCache = new Map();
+  let roomLights = [];
+  let nextRoomLightIndex = 0;
+  let textureRenderQueued = false;
+  let textureRenderToken = 0;
+  let textureRenderResolvers = [];
   let dust;
   let water;
   let metricGroups = {};
   let gatherObjects = [];
   let orbit = null;
-  let selection = new Map();
+  let selection = initialSelection ? new Map(Object.entries(initialSelection)) : new Map();
+  let lastBuiltSignature = '';
   let frameId = 0;
   let motionWanted = motion;
   let capturing = exportMode;
@@ -141,15 +190,23 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
     return object;
   }
   function box(w, h, d, hex, x, y, z, glow = 0, parent = root) {
-    return mesh(geometries.box, material(hex, glow), [x, y, z], [w, h, d], parent);
+    return mesh(sharedGeometry('box'), material(hex, glow), [x, y, z], [w, h, d], parent);
   }
   function sphere(radius, hex, x, y, z, parent = root, extra = {}) {
-    return mesh(geometries.sphere, material(hex, 0, extra), [x, y, z], [radius, radius, radius], parent);
+    return mesh(sharedGeometry('sphere'), material(hex, 0, extra), [x, y, z], [radius, radius, radius], parent);
   }
   function cylinder(radius, h, hex, x, y, z, parent = root, glow = 0) {
-    return mesh(geometries.cylinder, material(hex, glow), [x, y, z], [radius, h, radius], parent);
+    return mesh(sharedGeometry('cylinder'), material(hex, glow), [x, y, z], [radius, h, radius], parent);
   }
   function light(hex, intensity, x, y, z, distance = 28) {
+    if (nextRoomLightIndex < roomLights.length) {
+      const object = roomLights[nextRoomLightIndex++];
+      object.color.set(hex);
+      object.intensity = intensity;
+      object.distance = distance;
+      object.position.set(x, y, z);
+      return object;
+    }
     const object = new THREE.PointLight(hex, intensity, distance, 2);
     object.position.set(x, y, z);
     root.add(object);
@@ -206,8 +263,21 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
         textures.push(texture);
         const art = new THREE.Mesh(new THREE.PlaneGeometry(1.55, 1.55), new THREE.MeshBasicMaterial({ map: texture, transparent: true, side: THREE.DoubleSide, depthWrite: false }));
         art.position.z = 1.15; group.add(art); status.visible = false;
-        try { render(); } catch (error) { reportError(error); }
-        resolve();
+        textureRenderResolvers.push(resolve);
+        if (!textureRenderQueued || textureRenderToken !== token) {
+          textureRenderQueued = true;
+          textureRenderToken = token;
+          queueMicrotask(() => {
+            if (textureRenderToken !== token) return;
+            textureRenderQueued = false;
+            const resolvers = textureRenderResolvers;
+            textureRenderResolvers = [];
+            if (!disposed && token === generation && !sceneError) {
+              try { render(); } catch (error) { reportError(error); }
+            }
+            for (const done of resolvers) done();
+          });
+        }
       }, undefined, cause => {
         if (disposed || token !== generation) { resolve(); return; }
         status.visible = false;
@@ -245,6 +315,29 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
     root.add(plane);
   }
   function reflection(hex, y = 0, w = 24, d = 68, z = -19) {
+    if (isSoftwareCompositing) {
+      const plane = new THREE.Mesh(
+        new THREE.PlaneGeometry(w, d),
+        new THREE.MeshStandardMaterial({ color: hex, roughness: 0.25, metalness: 0.45 })
+      );
+      plane.rotation.x = -Math.PI / 2;
+      plane.position.set(3, y, z);
+      root.add(plane);
+      return;
+    }
+    if (y === 0 && w === 24 && d === 68 && z === -19) {
+      if (!sharedReflector) {
+        sharedReflector = new Reflector(new THREE.PlaneGeometry(w, d), {
+          color: hex, clipBias: 0.005, textureWidth: 768, textureHeight: 512, multisample: 0,
+        });
+        sharedReflector.rotation.x = -Math.PI / 2;
+        sharedReflector.position.set(3, y, z);
+      } else {
+        sharedReflector.material?.uniforms?.color?.value?.set?.(hex);
+      }
+      root.add(sharedReflector);
+      return;
+    }
     const object = new Reflector(new THREE.PlaneGeometry(w, d), {
       color: hex, clipBias: 0.005, textureWidth: 768, textureHeight: 512, multisample: 0,
     });
@@ -271,6 +364,13 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
     const sun = new THREE.DirectionalLight(p[2], 1.6);
     sun.position.set(-2, 12, 4);
     root.add(sun);
+    // Keep a fixed 4-PointLight count across every scene so MeshStandardMaterial compiles one PBR shader program instead of recompiling per scene.
+    roomLights = Array.from({ length: 4 }, () => {
+      const pt = new THREE.PointLight('#000000', 0, 1, 2);
+      root.add(pt);
+      return pt;
+    });
+    nextRoomLightIndex = 0;
     light(p[3], 72, 6, 6, -8, 40);
     light(p[2], 55, 1, 5, -33, 35);
     if (pillars) for (let i = 0; i < 9; i++) {
@@ -292,7 +392,7 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
       box(0.13, h, 0.2, tint, w / 2, h / 2, 0, 1.4, group),
       box(w, 0.13, 0.2, tint, 0, h, 0, 1.4, group),
     ];
-    const surface = mesh(geometries.box, new THREE.MeshStandardMaterial({
+    const surface = mesh(sharedGeometry('box'), new THREE.MeshStandardMaterial({
       color: tint, emissive: tint, emissiveIntensity: 0.22,
       transparent: true, opacity: 0.13, depthWrite: false, roughness: 0.7,
     }), [0, h / 2, 0.05], [w, h, 0.06], group);
@@ -301,18 +401,20 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
     return group;
   }
   function silhouette(x, y, z, h = 3) {
-    const image = document.createElement('canvas');
-    image.width = 128; image.height = 256;
-    const ctx = image.getContext('2d');
-    ctx.filter = 'blur(9px)';
-    ctx.fillStyle = '#070c12';
-    ctx.beginPath(); ctx.ellipse(64, 54, 16, 21, 0, 0, Math.PI * 2); ctx.fill();
-    ctx.beginPath(); ctx.ellipse(64, 142, 25, 74, 0, 0, Math.PI * 2); ctx.fill();
-    const texture = new THREE.CanvasTexture(image);
-    textures.push(texture);
-    const object = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: texture, transparent: true, opacity: 0.42, depthWrite: false, fog: true,
-    }));
+    if (!sharedSilhouetteMaterial) {
+      const image = document.createElement('canvas');
+      image.width = 128; image.height = 256;
+      const ctx = image.getContext('2d');
+      ctx.filter = 'blur(9px)';
+      ctx.fillStyle = '#070c12';
+      ctx.beginPath(); ctx.ellipse(64, 54, 16, 21, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(64, 142, 25, 74, 0, 0, Math.PI * 2); ctx.fill();
+      sharedSilhouetteTexture = new THREE.CanvasTexture(image);
+      sharedSilhouetteMaterial = new THREE.SpriteMaterial({
+        map: sharedSilhouetteTexture, transparent: true, opacity: 0.42, depthWrite: false, fog: true,
+      });
+    }
+    const object = new THREE.Sprite(sharedSilhouetteMaterial);
     object.position.set(x, y + h / 2, z);
     object.scale.set(h * 0.52, h, 1);
     root.add(object);
@@ -356,7 +458,7 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
     const dial = cylinder(0.44, 0.07, '#dedac5', 0, 1.02, 0.26, group);
     for (let i = 0; i < 10; i++) {
       const a = i / 10 * Math.PI * 2;
-      sphere(0.06, '#242b2c', Math.cos(a) * 0.3, 1.07, 0.26 + Math.sin(a) * 0.3, group);
+      mesh(sharedGeometry('dotSphere'), material('#242b2c'), [Math.cos(a) * 0.3, 1.07, 0.26 + Math.sin(a) * 0.3], [0.06, 0.06, 0.06], group);
     }
     const stamp = label(displayName, 2, 0.35, '#e7ddcb');
     stamp.position.set(0, 0.55, 0.79); group.add(stamp);
@@ -569,29 +671,78 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
     }
     particles();
   }
-  function clearScene() {
+  function clearScene({ deferDispose = false, releaseShared = false } = {}) {
     generation++;
     pointerDown = null;
+    textureRenderQueued = false;
+    textureRenderToken = 0;
+    if (textureRenderResolvers.length) {
+      const resolvers = textureRenderResolvers;
+      textureRenderResolvers = [];
+      for (const done of resolvers) done();
+    }
     const cancellation = new DOMException('场景已切换或销毁，截图已取消。', 'AbortError');
     for (const reject of captureAborts) reject(cancellation);
     captureAborts.clear();
-    if (!root) return;
-    scene.remove(root);
-    const gs = new Set();
-    const ms = new Set();
-    for (const geometry of Object.values(geometries)) gs.add(geometry);
-    for (const mat of materialCache.values()) ms.add(mat);
-    root.traverse(object => {
-      if (object.geometry) gs.add(object.geometry);
-      if (object.material) for (const mat of (Array.isArray(object.material) ? object.material : [object.material])) ms.add(mat);
-    });
-    for (const reflector of reflectors) reflector.dispose();
-    for (const geometry of gs) geometry.dispose();
-    for (const mat of ms) mat.dispose();
-    for (const texture of textures) texture.dispose();
+    const oldRoot = root;
+    const oldReflectors = reflectors;
+    const oldTextures = textures;
+    const oldDateGeometry = geometries.date || null;
+    if (oldRoot) {
+      if (sharedReflector && sharedReflector.parent === oldRoot) oldRoot.remove(sharedReflector);
+      scene.remove(oldRoot);
+    }
+    for (const texture of oldTextures) texture.dispose();
     pickables = []; selectable = []; floating = []; textures = []; reflectors = [];
-    gatherObjects = []; metricGroups = {}; materialCache.clear(); water = null; dust = null; orbit = null;
+    gatherObjects = []; metricGroups = {}; roomLights = []; nextRoomLightIndex = 0;
+    water = null; dust = null; orbit = null;
     pendingTextures = []; labelRedraws = []; root = null; rendered = false;
+    delete geometries.date;
+
+    const cleanupResources = () => {
+      const gs = new Set();
+      const ms = new Set();
+      if (oldDateGeometry) gs.add(oldDateGeometry);
+      if (oldRoot) {
+        oldRoot.traverse(object => {
+          if (object === sharedReflector) return;
+          if (object.geometry && !sharedGeometrySet.has(object.geometry)) gs.add(object.geometry);
+          if (object.material) {
+            for (const mat of (Array.isArray(object.material) ? object.material : [object.material])) {
+              if (mat === sharedSilhouetteMaterial || mat === sharedReflector?.material) continue;
+              ms.add(mat);
+            }
+          }
+        });
+      }
+      if (!releaseShared) {
+        for (const cachedMat of materialCache.values()) ms.delete(cachedMat);
+      } else {
+        for (const cachedMat of materialCache.values()) ms.add(cachedMat);
+        materialCache.clear();
+        for (const sharedGeo of sharedGeometrySet) gs.add(sharedGeo);
+        if (sharedReflector) {
+          sharedReflector.geometry?.dispose?.();
+          sharedReflector.dispose();
+          sharedReflector = null;
+        }
+        if (sharedSilhouetteMaterial) {
+          sharedSilhouetteMaterial.dispose();
+          sharedSilhouetteMaterial = null;
+        }
+        if (sharedSilhouetteTexture) {
+          sharedSilhouetteTexture.dispose();
+          sharedSilhouetteTexture = null;
+        }
+      }
+      for (const reflector of oldReflectors) reflector.dispose();
+      for (const geometry of gs) geometry.dispose();
+      for (const mat of ms) mat.dispose();
+    };
+
+    if (deferDispose) return cleanupResources;
+    cleanupResources();
+    return null;
   }
   function updateSelection() {
     for (const item of selectable) {
@@ -642,40 +793,71 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
     if (!Number.isInteger(index) || index < 0 || index > 9) throw new RangeError('场景编号必须为 0–9。');
     if (disposed) throw new Error('场景已销毁。');
     if (index === sceneIndex && !rebuild) return;
-    clearScene();
+    // Defer disposing old scene's non-shared materials until after the replacement scene binds & renders,
+    // keeping Three.js WebGLProgram refcounts > 0 and avoiding synchronous ANGLE/D3D11 shader recompilation.
+    const cleanupPrevious = clearScene({ deferDispose: true });
     sceneError = null;
     sceneIndex = index;
     root = new THREE.Group();
     scene.add(root);
-    geometries = {
-      box: new THREE.BoxGeometry(1, 1, 1),
-      sphere: new THREE.SphereGeometry(1, 48, 32),
-      cylinder: new THREE.CylinderGeometry(1, 1, 1, 24),
-    };
     camera.position.set(-0.7, index === 4 ? 4.5 : 4.1, index === 8 ? 20 : 17);
     target.set(0.5, index === 8 ? 4 : 2.8, index === 3 ? -26 : -14);
     parallaxTarget.set(0, 0);
     parallax.set(0, 0);
     camera.lookAt(target);
     cameraHome.copy(camera.position);
-    build(index);
-    updateSelection();
-    render();
-    syncLoop();
+    try {
+      build(index);
+      updateSelection();
+      render();
+    } finally {
+      cleanupPrevious?.();
+    }
+    lastBuiltSignature = sceneDataSignature(index, year, displayData, privacy);
+    syncLoop(false);
+  }
+  function applySelectionEntries(values) {
+    const entries = Object.entries(values || {});
+    const relevantKeys = sceneSelectionKeys(sceneIndex);
+    let relevantChanged = false;
+    for (const key of relevantKeys) {
+      const prevVal = selection.get(key);
+      const nextVal = values && Object.prototype.hasOwnProperty.call(values, key) ? values[key] : undefined;
+      if (prevVal !== nextVal) {
+        relevantChanged = true;
+        break;
+      }
+    }
+    selection = new Map(entries);
+    return relevantChanged;
   }
   function setSelection(values) {
     if (disposed) throw new Error('场景已销毁。');
-    selection = new Map(Object.entries(values));
+    const relevantChanged = applySelectionEntries(values);
+    if (!relevantChanged && rendered) return;
     updateSelection();
     render();
   }
-  function setData(next, index = sceneIndex) {
+  function setData(next, index = sceneIndex, nextSelection = undefined) {
     if (disposed) throw new Error('场景已销毁。');
     const prepared = prepareEchoData(next.year, next.data, next.privacy);
     year = next.year; privacy = next.privacy; displayData = prepared;
+    let relevantSelectionChanged = false;
+    if (nextSelection !== undefined) {
+      relevantSelectionChanged = applySelectionEntries(nextSelection);
+    }
+    const nextSignature = sceneDataSignature(index, year, displayData, privacy);
+    if (index === sceneIndex && root && !sceneError && nextSignature === lastBuiltSignature) {
+      if (relevantSelectionChanged) {
+        updateSelection();
+        render();
+      }
+      return false;
+    }
     setScene(index, true);
+    return true;
   }
-  function resize() {
+  function resize(shouldRender = true) {
     if (disposed) return;
     const rect = canvas.getBoundingClientRect();
     width = Math.max(1, Math.round(rect.width));
@@ -684,7 +866,7 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
     composer.setSize(width, height);
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
-    if (root) render();
+    if (shouldRender && root) render();
   }
   function render() {
     if (disposed || !root) return;
@@ -703,6 +885,27 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
     captureAborts.clear();
     onError?.(error);
   }
+  async function waitReady() {
+    if (disposed) throw new Error('场景已销毁。');
+    if (sceneError) throw sceneError;
+    const token = generation;
+    const tasks = pendingTextures.slice();
+    const fontsPending = typeof document !== 'undefined' && document.fonts && document.fonts.status && document.fonts.status !== 'loaded';
+    let abort;
+    const cancelled = new Promise((resolve, reject) => { abort = reject; captureAborts.add(reject); });
+    try {
+      await Promise.race([Promise.all([document.fonts?.ready, ...tasks]), cancelled]);
+      if (disposed || token !== generation) throw new DOMException('场景已切换或销毁，场景准备已取消。', 'AbortError');
+      if (sceneError) throw sceneError;
+      if (fontsPending && labelRedraws.length) {
+        for (const redraw of labelRedraws) redraw();
+        render();
+      } else if (!rendered) {
+        render();
+      }
+      return canvas;
+    } finally { captureAborts.delete(abort); }
+  }
   async function prepareCapture() {
     if (disposed) throw new Error('场景已销毁。');
     if (sceneError) throw sceneError;
@@ -715,7 +918,7 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
       if (disposed || token !== generation) throw new DOMException('场景已切换或销毁，截图已取消。', 'AbortError');
       if (sceneError) throw sceneError;
       for (const redraw of labelRedraws) redraw();
-      resize(); render();
+      resize(false); render();
       renderer.getContext().finish();
       return canvas;
     } finally { captureAborts.delete(abort); }
@@ -751,7 +954,7 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
     }
     if (motionWanted && !capturing && !sceneError && !motionQuery.matches && !document.hidden && !disposed) frameId = requestAnimationFrame(animate);
   }
-  function syncLoop() {
+  function syncLoop(renderWhenStatic = true) {
     cancelAnimationFrame(frameId); frameId = 0;
     if (disposed) return;
     if (motionWanted && !capturing && !sceneError && !motionQuery.matches && !document.hidden) {
@@ -762,7 +965,7 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
       parallax.set(0, 0);
       camera.position.copy(cameraHome);
       camera.lookAt(target);
-      render();
+      if (renderWhenStatic) render();
     }
   }
   function setMotion(enabled) { motionWanted = Boolean(enabled); syncLoop(); }
@@ -848,7 +1051,7 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
     event.preventDefault();
     reportError(new Error('WebGL 上下文已丢失，场景渲染已停止，请重新打开年度总结。'));
   }
-  const observer = new ResizeObserver(resize);
+  const observer = new ResizeObserver(() => resize(true));
   observer.observe(canvas);
   window.addEventListener('pointerdown', onPointerDown);
   window.addEventListener('pointermove', onPointerMove);
@@ -857,7 +1060,7 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
   document.addEventListener('visibilitychange', syncLoop);
   motionQuery.addEventListener('change', syncLoop);
   canvas.addEventListener('webglcontextlost', onContextLost);
-  try { resize(); setScene(0); }
+  try { resize(false); setScene(initialScene); }
   catch (error) { dispose(); throw error; }
   function dispose() {
     if (disposed) return;
@@ -870,11 +1073,11 @@ export function createEchoWorld(canvas, { onPick, onError, year, data, privacy =
     document.removeEventListener('visibilitychange', syncLoop);
     motionQuery.removeEventListener('change', syncLoop);
     canvas.removeEventListener('webglcontextlost', onContextLost);
-    clearScene();
-    bloom.dispose(); outputPass.dispose(); composer.dispose(); renderer.dispose();
+    clearScene({ releaseShared: true });
+    bloom?.dispose(); outputPass.dispose(); composer.dispose(); renderer.dispose();
   }
   return {
-    setScene, setData, setSelection, setMotion, setExportMode, prepareCapture, resetView, render, dispose,
+    setScene, setData, setSelection, setMotion, setExportMode, waitReady, prepareCapture, resetView, render, dispose,
     getState() {
       return { scene: sceneIndex, width, height, running: Boolean(frameId), reducedMotion: motionQuery.matches,
         generation, rendered, disposed, error: sceneError?.message || '', exportMode: capturing,

@@ -19,6 +19,7 @@
                 aria-label="搜索转账和红包记录"
                 placeholder="搜索会话、付款方或收款方"
                 autocomplete="off"
+                :disabled="isSuspended"
               />
               <button
                 v-if="keyword"
@@ -26,12 +27,20 @@
                 class="records-search__clear"
                 title="清空搜索"
                 aria-label="清空搜索"
+                :disabled="isSuspended"
                 @click="keyword = ''"
               >
                 <i class="fa-solid fa-xmark" aria-hidden="true"></i>
               </button>
             </label>
-            <button type="button" class="records-icon-button" title="导出转账与红包" aria-label="导出转账与红包" @click="exportDialogOpen = true">
+            <button
+              type="button"
+              class="records-icon-button"
+              title="导出转账与红包"
+              aria-label="导出转账与红包"
+              :disabled="isSuspended || !selectedAccount"
+              @click="exportDialogOpen = true"
+            >
               <i class="fa-solid fa-file-export" aria-hidden="true"></i>
             </button>
             <button
@@ -39,7 +48,7 @@
               class="records-icon-button"
               :title="loading ? '正在刷新' : '刷新转账记录'"
               :aria-label="loading ? '正在刷新' : '刷新转账记录'"
-              :disabled="loading"
+              :disabled="loading || isSuspended"
               @click="loadItems({ force: true })"
             >
               <i class="fa-solid fa-arrow-rotate-right" :class="{ 'fa-spin': loading }" aria-hidden="true"></i>
@@ -47,7 +56,7 @@
           </div>
         </header>
 
-        <section class="records-body" aria-label="转账与红包列表">
+        <section ref="scrollEl" data-search-scroll class="records-body" aria-label="转账与红包列表">
           <div class="payments-toolbar">
             <div class="payments-filter" role="group" aria-label="记录类型">
               <button
@@ -56,6 +65,7 @@
                 type="button"
                 :class="{ 'is-active': kindFilter === option.value }"
                 :aria-pressed="kindFilter === option.value"
+                :disabled="isSuspended"
                 @click="selectKind(option.value)"
               >
                 <i :class="['fa-solid', option.icon]" aria-hidden="true"></i>
@@ -63,9 +73,9 @@
               </button>
             </div>
 
-            <label class="payments-status-filter" :class="{ 'is-disabled': kindFilter === 'redpacket' }">
+            <label class="payments-status-filter" :class="{ 'is-disabled': kindFilter === 'redpacket' || isSuspended }">
               <i class="fa-solid fa-filter" aria-hidden="true"></i>
-              <select v-model="statusFilter" aria-label="按转账状态筛选" :disabled="kindFilter === 'redpacket'">
+              <select v-model="statusFilter" aria-label="按转账状态筛选" :disabled="kindFilter === 'redpacket' || isSuspended">
                 <option v-for="option in statusOptions" :key="option.value" :value="option.value">
                   {{ option.label }}
                 </option>
@@ -89,7 +99,21 @@
             </dl>
           </div>
 
-          <div v-if="loading && !items.length" class="records-state records-state--loading" role="status" aria-live="polite">
+          <p v-if="actionError" role="alert" class="payments-banner payments-banner--error" :class="{ 'privacy-blur': privacyMode }">
+            {{ actionError }}
+          </p>
+          <p v-else-if="actionNotice" role="status" class="payments-banner payments-banner--status" :class="{ 'privacy-blur': privacyMode }">
+            {{ actionNotice }}
+          </p>
+
+          <div v-if="isSuspended" class="records-state" role="status" aria-live="polite">
+            <div class="records-state__inner">
+              <span class="records-state__icon" aria-hidden="true"><i class="fa-solid fa-lock"></i></span>
+              <div class="records-state__title">资料已锁定</div>
+              <div class="records-state__text">解锁后可继续查看转账与红包记录</div>
+            </div>
+          </div>
+          <div v-else-if="loading && !items.length" class="records-state records-state--loading" role="status" aria-live="polite">
             <div class="records-state__inner">
               <span class="records-state__icon" aria-hidden="true"><i class="fa-solid fa-arrow-rotate-right fa-spin"></i></span>
               <div class="records-state__title">正在加载转账记录</div>
@@ -112,85 +136,123 @@
           </div>
           <div v-else class="ledger">
             <article
-              v-for="item in items"
-              :key="recordKey(item)"
+              v-for="row in displayRows"
+              :key="row.key"
+              :data-search-key="row.key"
               class="ledger-row"
-              :class="{ 'ledger-row--disabled': !chatUsername(item) }"
-              :role="chatUsername(item) ? 'link' : undefined"
-              :tabindex="chatUsername(item) ? 0 : undefined"
-              :title="chatUsername(item) ? `打开${recordTitle(item)}的会话` : '该记录没有可打开的会话'"
-              @click="openChatByUsername(chatUsername(item))"
-              @keydown.enter="openChatByUsername(chatUsername(item))"
-              @keydown.space.prevent="openChatByUsername(chatUsername(item))"
+              :class="{
+                'ledger-row--disabled': !row.canLocate,
+                'ledger-row--returned': returnedKey === row.key,
+              }"
+              :title="row.rowTitle"
+              @click="locateRecord(row.item, $event.currentTarget)"
             >
               <div class="ledger-row__avatar" :class="{ 'privacy-blur': privacyMode }">
                 <img
-                  v-if="identityAvatar(recordContact(item)) && !avatarBroken[avatarBrokenKey(recordContact(item), recordKey(item))]"
-                  :src="identityAvatar(recordContact(item))"
-                  :alt="`${recordTitle(item)}头像`"
+                  v-if="row.avatarUrl && !avatarBroken[row.avatarKey]"
+                  :src="row.avatarUrl"
+                  :alt="`${row.title}头像`"
                   loading="lazy"
                   decoding="async"
                   referrerpolicy="no-referrer"
-                  @error="markAvatarBroken(recordContact(item), recordKey(item))"
+                  @error="markAvatarBrokenKey(row.avatarKey)"
                 />
                 <div v-else class="ledger-row__avatar-fallback">
-                  {{ identityFallback(recordTitle(item), recordContact(item)?.isGroup) }}
+                  {{ row.avatarFallback }}
                 </div>
               </div>
 
               <div class="ledger-row__content" :class="{ 'privacy-blur': privacyMode }">
                 <div class="ledger-row__head">
-                  <div class="ledger-row__title" :title="recordRawTitle(item)">{{ recordTitle(item) }}</div>
+                  <div class="ledger-row__title" :title="row.rawTitle">{{ row.title }}</div>
                   <span
-                    v-if="item.kind === 'transfer'"
+                    v-if="row.isTransfer"
                     class="ledger-transfer-status"
-                    :class="`ledger-transfer-status--${transferStatusTone(item)}`"
+                    :class="`ledger-transfer-status--${row.statusTone}`"
                   >
-                    {{ transferStatusText(item) }}
+                    {{ row.statusText }}
                   </span>
                 </div>
-                <div v-if="item.kind === 'transfer'" class="ledger-route">
+                <div v-if="row.isTransfer" class="ledger-route">
                   <span class="ledger-route__item">
-                    <span class="ledger-route__label">付款人</span>{{ participantName(item.payerContact, item.payPayer, '未知付款方') }}
+                    <span class="ledger-route__label">付款人</span>{{ row.payerName }}
                   </span>
                   <i class="fa-solid fa-arrow-right-long" aria-hidden="true"></i>
                   <span class="ledger-route__item">
-                    <span class="ledger-route__label">收款人</span>{{ participantName(item.receiverContact, item.payReceiver, '未知收款方') }}
+                    <span class="ledger-route__label">收款人</span>{{ row.receiverName }}
                   </span>
                 </div>
                 <div v-else class="ledger-route">
                   <span class="ledger-route__item">
-                    <span class="ledger-route__label">发送</span>{{ participantName(item.senderContact, item.senderUserName, '未知发送人') }}
+                    <span class="ledger-route__label">发送</span>{{ row.senderName }}
                   </span>
                 </div>
                 <div class="ledger-row__meta">
-                  <time :datetime="recordDateTime(item)">
-                    <i class="fa-regular fa-clock" aria-hidden="true"></i>{{ recordTimeText(item) }}
+                  <time :datetime="row.dateTime">
+                    <i class="fa-regular fa-clock" aria-hidden="true"></i>{{ row.timeText }}
                   </time>
-                  <span v-if="transferMemoText(item)">
-                    <i class="fa-regular fa-note-sticky" aria-hidden="true"></i>{{ transferMemoText(item) }}
+                  <span v-if="row.memoText">
+                    <i class="fa-regular fa-note-sticky" aria-hidden="true"></i>{{ row.memoText }}
                   </span>
-                  <template v-if="item.kind === 'redpacket'">
-                    <span>红包类型 {{ numericFieldText(item.hbType) }}</span>
-                    <span>领取状态 {{ numericFieldText(item.receiveStatus) }}</span>
+                  <span v-if="row.serverId" class="ledger-row__sid">
+                    ID {{ row.serverId }}
+                  </span>
+                  <template v-if="!row.isTransfer">
+                    <span>红包类型 {{ row.hbTypeText }}</span>
+                    <span>领取状态 {{ row.receiveStatusText }}</span>
                   </template>
                 </div>
+                <p v-if="!row.canLocate && row.item.anchorReason" class="ledger-row__hint">
+                  {{ row.item.anchorReason }}
+                </p>
               </div>
               <div
                 class="ledger-row__amount"
                 :class="{
-                  'ledger-row__amount--red': item.kind === 'redpacket' && hasParsedAmount(item),
-                  'ledger-row__amount--muted': !hasParsedAmount(item),
+                  'ledger-row__amount--red': !row.isTransfer && row.hasAmount,
+                  'ledger-row__amount--muted': !row.hasAmount,
                   'privacy-blur': privacyMode,
                 }"
               >
-                {{ recordAmountDisplay(item) }}
+                {{ row.amountDisplay }}
               </div>
               <span class="ledger-row__arrow" aria-hidden="true"><i class="fa-solid fa-chevron-right"></i></span>
+              <div class="ledger-row__actions" @click.stop>
+                <button
+                  type="button"
+                  data-search-open
+                  class="ledger-action ledger-action--primary"
+                  :disabled="!row.canLocate"
+                  :title="row.canLocate ? '直达聊天中的原消息气泡' : (row.item.anchorReason || '当前快照中未找到唯一原消息')"
+                  @click.stop="locateRecord(row.item, $event.currentTarget.closest('article'))"
+                >
+                  {{ row.canLocate ? '查看原消息' : '无原消息锚点' }}
+                </button>
+                <button
+                  type="button"
+                  data-action="save-matter"
+                  class="ledger-action"
+                  :disabled="!row.canSave"
+                  :title="row.canSave ? '将原消息存为待办事项' : (row.item.anchorReason || '缺少可溯源原消息锚点')"
+                  @click.stop="openMatterSave(row.item)"
+                >
+                  存为事项
+                </button>
+                <button
+                  type="button"
+                  data-action="save-library"
+                  class="ledger-action"
+                  :disabled="!row.canSave"
+                  :title="row.canSave ? '将原消息归入本地资料夹' : (row.item.anchorReason || '缺少可溯源原消息锚点')"
+                  @click.stop="openLibrarySave(row.item)"
+                >
+                  存入资料夹
+                </button>
+              </div>
             </article>
           </div>
 
-          <button v-if="hasMore" type="button" class="records-more" :disabled="loading" @click="loadItems({ append: true })">
+          <button v-if="hasMore && !isSuspended" type="button" class="records-more" :disabled="loading" @click="loadItems({ append: true })">
             <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
             <span>{{ loading ? '正在载入' : `继续载入 ${items.length} / ${total}` }}</span>
           </button>
@@ -198,7 +260,8 @@
       </main>
     </div>
     <RecordExportDialog
-      :open="exportDialogOpen"
+      v-if="exportDialogOpen && !isSuspended"
+      :open="true"
       dataset="payments"
       title="转账与红包"
       :account="selectedAccount || ''"
@@ -207,21 +270,55 @@
       :default-types="paymentExportDefaultTypes"
       @close="exportDialogOpen = false"
     />
+    <MatterSaveDialog
+      v-if="matterDialog && !isSuspended"
+      :account="matterDialog.account"
+      :source="matterDialog.source"
+      :title="matterDialog.title"
+      @close="matterDialog = null"
+      @saved="onMatterSaved"
+    />
+    <LibrarySaveDialog
+      v-if="libraryDialog && !isSuspended"
+      :open="true"
+      :account="libraryDialog.account"
+      :item="libraryDialog.item"
+      @close="libraryDialog = null"
+      @saved="onLibrarySaved"
+    />
   </div>
 </template>
 
 <script setup>
+import { computed, reactive, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatAccountsStore } from '~/stores/chatAccounts'
+import { useApplicationAccountsStore } from '~/stores/applicationAccounts'
 import { usePrivacyStore } from '~/stores/privacy'
+import { useAccountRecordList } from '~/composables/useAccountRecordList'
+import { useApi } from '~/composables/useApi'
+import { useDesktopSuspended } from '~/composables/useDesktopSuspended'
+import { useSearchVisit } from '~/composables/useSearchVisit'
+import ErrorNotice from '~/components/ErrorNotice.vue'
+import { defineNamedAsyncComponent } from '~/utils/asyncComponent'
 
-useHead({ title: '转账与红包 - xwechat' })
+const RecordExportDialog = defineNamedAsyncComponent('RecordExportDialog', () => import('~/components/RecordExportDialog.vue'))
+const MatterSaveDialog = defineNamedAsyncComponent('MatterSaveDialog', () => import('~/components/chat/MatterSaveDialog.vue'))
+const LibrarySaveDialog = defineNamedAsyncComponent('LibrarySaveDialog', () => import('~/components/library/LibrarySaveDialog.vue'))
+
+if (typeof useHead === 'function') useHead({ title: '转账与红包 - xwechat' })
 
 const api = useApi()
 const chatAccounts = useChatAccountsStore()
 const { selectedAccount } = storeToRefs(chatAccounts)
+const applicationAccounts = useApplicationAccountsStore()
 const privacyStore = usePrivacyStore()
 const { privacyMode } = storeToRefs(privacyStore)
+const desktopSuspended = useDesktopSuspended()
+const { visit, clear: clearVisit, open: openVisit, suspended: visitSuspended } = useSearchVisit()
+
+const isSuspended = computed(() => Boolean(desktopSuspended.value || visitSuspended.value))
+const revision = computed(() => Number(applicationAccounts.revisions?.[selectedAccount.value] || 0))
 
 const kindOptions = [
   { label: '全部', value: 'all', icon: 'fa-list-ul' },
@@ -237,16 +334,14 @@ const statusOptions = [
   { label: '未知状态', value: 'unknown' },
 ]
 
-const keyword = ref('')
 const kindFilter = ref('all')
 const statusFilter = ref('all')
-const items = ref([])
-const total = ref(0)
-const hasMore = ref(false)
-const loading = ref(false)
-const error = ref('')
 const stats = ref({})
 const exportDialogOpen = ref(false)
+const matterDialog = ref(null)
+const libraryDialog = ref(null)
+const avatarBroken = reactive({})
+
 const paymentExportTypes = [
   { value: 'received', label: '已收款', icon: 'fa-circle-check' },
   { value: 'expired', label: '已过期', icon: 'fa-clock' },
@@ -258,14 +353,90 @@ const paymentExportDefaultTypes = computed(() => {
   if (['received', 'expired', 'returned'].includes(statusFilter.value)) return [statusFilter.value]
   return []
 })
-const PAGE_SIZE = 80
-let requestId = 0
-let keywordTimer = null
-const avatarBroken = reactive({})
 
-const recordKey = (item) => item.kind === 'transfer'
-  ? `transfer-${item.transferId}-${item.messageServerId}`
-  : `redpacket-${item.sendId}-${item.messageServerId}`
+const {
+  keyword,
+  items,
+  total,
+  hasMore,
+  loading,
+  error,
+  actionError,
+  actionNotice,
+  snapshotGeneration,
+  returnedKey,
+  scrollEl,
+  loadItems,
+  canReactToFilterChange,
+} = useAccountRecordList({
+  api,
+  chatAccounts,
+  selectedAccount,
+  privacyStore,
+  isSuspended,
+  revision,
+  pageSize: 80,
+  filterRefs: [kindFilter],
+  fetchPage: ({ account, q, limit, offset, signal }) => api.listPaymentRecords({
+    account,
+    q,
+    kind: kindFilter.value,
+    status: statusFilter.value,
+    limit,
+    offset,
+    signal,
+  }),
+  applyResponse: (resp) => {
+    stats.value = resp?.stats || {}
+  },
+  onResetItems: () => {
+    stats.value = {}
+    for (const key of Object.keys(avatarBroken)) delete avatarBroken[key]
+  },
+  onClearPageState: () => {
+    matterDialog.value = null
+    libraryDialog.value = null
+    exportDialogOpen.value = false
+  },
+  snapshotChangeMessage: '聊天快照已变化，请刷新转账与红包记录。',
+  loadErrorMessage: '加载转账与红包数据失败',
+  searchVisit: {
+    visit,
+    clear: clearVisit,
+    view: 'payments',
+    restoreFilters: (filters) => {
+      kindFilter.value = filters?.kindFilter ?? 'all'
+      statusFilter.value = filters?.statusFilter ?? 'all'
+    },
+    applyRestoredPage: (page) => {
+      stats.value = page?.stats || {}
+    },
+    restoreErrorMessage: '恢复转账与红包位置失败，请刷新重试。',
+  },
+})
+
+const serverIdText = (value) => {
+  const text = String(value ?? '').trim()
+  return text && text !== '0' ? text : ''
+}
+
+const isCanonicalAnchor = (anchor) => (
+  typeof anchor === 'string'
+  && /^[^:]+:[^:]+:[1-9][0-9]*$/.test(anchor)
+  && !anchor.startsWith('anti_revoke:')
+)
+
+const recordAnchor = (item) => {
+  const raw = String(item?.anchorId || item?.message?.anchorId || '').trim()
+  return isCanonicalAnchor(raw) ? raw : ''
+}
+
+const recordKey = (item) => {
+  const sid = serverIdText(item?.messageServerId) || '0'
+  return item?.kind === 'transfer'
+    ? `transfer-${String(item?.transferId || '')}-${sid}`
+    : `redpacket-${String(item?.sendId || '')}-${sid}`
+}
 
 const recordContact = (item) => {
   return item?.sessionContact && typeof item.sessionContact === 'object' ? item.sessionContact : null
@@ -294,8 +465,7 @@ const avatarBrokenKey = (contact, fallback = '') => {
   return `${selectedAccount.value || ''}::${contact?.username || fallback || ''}`
 }
 
-const markAvatarBroken = (contact, fallback = '') => {
-  const key = avatarBrokenKey(contact, fallback)
+const markAvatarBrokenKey = (key) => {
   if (key) avatarBroken[key] = true
 }
 
@@ -369,18 +539,22 @@ const selectKind = (value) => {
 
 const chatUsername = (item) => String(item?.sessionName || item?.senderUserName || '').trim()
 
-const openChatByUsername = (username) => {
-  const u = String(username || '').trim()
-  if (!u) return
-  void navigateTo(`/chat/${encodeURIComponent(u)}`)
-}
+const canLocateAnchor = (item) => Boolean(
+  !isSuspended.value
+  && selectedAccount.value
+  && chatUsername(item)
+  && item?.anchorStatus === 'available'
+  && recordAnchor(item)
+)
 
-const recordTitle = (item) => item.kind === 'transfer'
+const canSaveSource = (item) => Boolean(canLocateAnchor(item) && item?.canSaveSource !== false)
+
+const recordTitle = (item) => item?.kind === 'transfer'
   ? identityDisplayName(recordContact(item), item.sessionName || '未知会话')
   : identityDisplayName(recordContact(item), item.sessionName || item.senderUserName || '未知红包会话')
 
 const recordRawTitle = (item) => {
-  const raw = item.sessionName || item.senderUserName || ''
+  const raw = item?.sessionName || item?.senderUserName || ''
   return raw ? `${recordTitle(item)} · ${raw}` : recordTitle(item)
 }
 
@@ -415,78 +589,255 @@ const recordDateTime = (item) => {
   }
 }
 
-const resetItems = () => {
-  items.value = []
-  total.value = 0
-  hasMore.value = false
-  stats.value = {}
-  error.value = ''
+const buildSaveTitle = (item) => {
+  const prefix = item?.kind === 'transfer' ? '转账凭证' : '红包记录'
+  const who = recordTitle(item)
+  const amount = recordAmountText(item)
+  return `${prefix} · ${who}${amount ? ` ${amount}` : ''}`.slice(0, 200)
 }
 
-const loadItems = async (options = {}) => {
-  await chatAccounts.ensureLoaded()
-  if (!selectedAccount.value) {
-    requestId += 1
-    resetItems()
-    error.value = '未找到可用账号，先完成检测或导入。'
-    return
-  }
-
-  const append = !!options.append
-  const rid = ++requestId
-  loading.value = true
-  error.value = ''
-  try {
-    const resp = await api.listPaymentRecords({
-      account: selectedAccount.value,
-      q: keyword.value || '',
-      kind: kindFilter.value,
-      status: statusFilter.value,
-      limit: PAGE_SIZE,
-      offset: append ? items.value.length : 0,
-    })
-    if (rid !== requestId) return
-    const next = Array.isArray(resp?.items) ? resp.items : []
-    items.value = append ? [...items.value, ...next] : next
-    total.value = Number(resp?.total || 0)
-    hasMore.value = !!resp?.hasMore
-    stats.value = resp?.stats || {}
-  } catch (e) {
-    if (rid === requestId) {
-      if (!append) resetItems()
-      error.value = e?.message || '加载转账与红包数据失败'
+const displayRows = computed(() => {
+  const account = selectedAccount.value || ''
+  const suspendedNow = isSuspended.value
+  return items.value.map((item) => {
+    const key = recordKey(item)
+    const contact = recordContact(item)
+    const title = recordTitle(item)
+    const raw = item?.sessionName || item?.senderUserName || ''
+    const rawTitle = raw ? `${title} · ${raw}` : title
+    const avatarUrl = identityAvatar(contact)
+    const avatarKey = `${account}::${contact?.username || key || ''}`
+    const canLocate = Boolean(
+      !suspendedNow
+      && account
+      && chatUsername(item)
+      && item?.anchorStatus === 'available'
+      && recordAnchor(item)
+    )
+    const canSave = Boolean(canLocate && item?.canSaveSource !== false)
+    const amountText = recordAmountText(item)
+    const hasAmount = !!amountText
+    const amountDisplay = amountText || (item?.kind === 'redpacket' ? redPacketAmountText(item) : '金额未解析')
+    const isTransfer = item.kind === 'transfer'
+    return {
+      item,
+      key,
+      isTransfer,
+      title,
+      rawTitle,
+      avatarUrl,
+      avatarKey,
+      avatarFallback: identityFallback(title, contact?.isGroup),
+      canLocate,
+      canSave,
+      rowTitle: canLocate ? `定位 ${title} 的原消息` : (item.anchorReason || '当前快照中未找到唯一原消息锚点'),
+      statusTone: isTransfer ? transferStatusTone(item) : '',
+      statusText: isTransfer ? transferStatusText(item) : '',
+      payerName: isTransfer ? participantName(item.payerContact, item.payPayer, '未知付款方') : '',
+      receiverName: isTransfer ? participantName(item.receiverContact, item.payReceiver, '未知收款方') : '',
+      senderName: isTransfer ? '' : participantName(item.senderContact, item.senderUserName, '未知发送人'),
+      dateTime: recordDateTime(item),
+      timeText: recordTimeText(item),
+      memoText: transferMemoText(item),
+      serverId: serverIdText(item.messageServerId),
+      hbTypeText: isTransfer ? '' : numericFieldText(item.hbType),
+      receiveStatusText: isTransfer ? '' : numericFieldText(item.receiveStatus),
+      hasAmount,
+      amountDisplay,
     }
-  } finally {
-    if (rid === requestId) loading.value = false
-  }
-}
-
-watch(keyword, () => {
-  if (keywordTimer) clearTimeout(keywordTimer)
-  keywordTimer = setTimeout(() => { void loadItems() }, 250)
+  })
 })
 
-watch(kindFilter, () => { void loadItems() })
+const locateRecord = async (item, rowEl) => {
+  actionError.value = ''
+  actionNotice.value = ''
+  if (isSuspended.value) {
+    actionError.value = '资料已锁定，解锁后再定位原消息。'
+    return
+  }
+  const account = selectedAccount.value
+  const username = chatUsername(item)
+  const anchor = recordAnchor(item)
+  if (!account || !username || !anchor || item?.anchorStatus !== 'available') {
+    actionError.value = item?.anchorReason || '当前快照中未找到该记录的唯一原消息锚点，无法定位原消息。'
+    return
+  }
+  const generation = snapshotGeneration.value || 'legacy'
+  try {
+    await openVisit({
+      props: { account, revision: revision.value, embedded: false },
+      view: 'payments',
+      path: '/chat',
+      row: rowEl || null,
+      data: {
+        filters: {
+          keyword: keyword.value,
+          kindFilter: kindFilter.value,
+          statusFilter: statusFilter.value,
+        },
+        page: {
+          items: items.value,
+          total: total.value,
+          hasMore: hasMore.value,
+          stats: stats.value,
+          snapshotGeneration: generation,
+        },
+      },
+      target: {
+        kind: 'source',
+        origin: 'search',
+        account,
+        username,
+        anchor,
+        snapshotGeneration: generation,
+      },
+    })
+  } catch (cause) {
+    if (account === selectedAccount.value && !isSuspended.value) {
+      actionError.value = cause?.message || '定位原消息失败，请重试。'
+    }
+  }
+}
+
+const openMatterSave = (item) => {
+  actionError.value = ''
+  actionNotice.value = ''
+  if (!canSaveSource(item)) {
+    actionError.value = item?.anchorReason || '当前记录缺少可溯源的原消息锚点，无法存为事项。'
+    return
+  }
+  matterDialog.value = {
+    account: selectedAccount.value,
+    source: { username: chatUsername(item), anchor: recordAnchor(item) },
+    title: buildSaveTitle(item),
+  }
+}
+
+const openLibrarySave = (item) => {
+  actionError.value = ''
+  actionNotice.value = ''
+  if (!canSaveSource(item)) {
+    actionError.value = item?.anchorReason || '当前记录缺少可溯源的原消息锚点，无法存入资料夹。'
+    return
+  }
+  libraryDialog.value = {
+    account: selectedAccount.value,
+    item: {
+      kind: 'message',
+      source: { username: chatUsername(item), anchor: recordAnchor(item) },
+      title: buildSaveTitle(item),
+    },
+  }
+}
+
+const onMatterSaved = () => {
+  matterDialog.value = null
+  actionNotice.value = '已存为事项并保留完整原消息引用。'
+}
+
+const onLibrarySaved = () => {
+  libraryDialog.value = null
+  actionNotice.value = '已归入本地资料夹并保留完整原消息引用。'
+}
+
 watch(statusFilter, (value) => {
+  if (!canReactToFilterChange()) return
   if (value !== 'all' && kindFilter.value !== 'transfer') {
     kindFilter.value = 'transfer'
     return
   }
   void loadItems()
-})
-watch(() => selectedAccount.value, () => { void loadItems() })
-onMounted(async () => {
-  privacyStore.init()
-  await chatAccounts.ensureLoaded()
-  await loadItems()
-})
+}, { flush: 'sync' })
 
-onBeforeUnmount(() => {
-  if (keywordTimer) clearTimeout(keywordTimer)
-})
+watch(privacyMode, (enabled) => {
+  if (!enabled) return
+  matterDialog.value = null
+  libraryDialog.value = null
+  exportDialogOpen.value = false
+  actionNotice.value = ''
+  actionError.value = ''
+}, { flush: 'sync' })
 </script>
 
 <style scoped>
+.records-page--payments .ledger-row {
+  grid-template-areas:
+    'avatar content arrow'
+    'amount amount amount'
+    'actions actions actions';
+}
+
+.ledger-row--returned {
+  background: var(--wx-active);
+}
+
+.ledger-row__sid {
+  font-variant-numeric: tabular-nums;
+}
+
+.ledger-row__hint {
+  margin: 6px 0 0;
+  color: var(--wx-text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.ledger-row__actions {
+  grid-area: actions;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--wx-line);
+}
+
+.ledger-action {
+  padding: 4px 9px;
+  border: 1px solid var(--wx-line-strong);
+  border-radius: 5px;
+  color: var(--wx-text-secondary);
+  background: var(--wx-panel);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ledger-action:hover:not(:disabled) {
+  color: var(--wx-green-dark);
+  border-color: var(--wx-green);
+  background: var(--wx-green-soft);
+}
+
+.ledger-action--primary {
+  color: var(--wx-green-dark);
+  border-color: color-mix(in srgb, var(--wx-green) 45%, var(--wx-line-strong));
+}
+
+.ledger-action:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.payments-banner {
+  margin: 8px 14px 4px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.payments-banner--error {
+  color: var(--danger-color, #b91c1c);
+  background: var(--wx-red-soft);
+}
+
+.payments-banner--status {
+  color: var(--wx-green-dark);
+  background: var(--wx-green-soft);
+}
+
 .ledger-transfer-status {
   flex: 0 0 auto;
   padding: 2px 7px;

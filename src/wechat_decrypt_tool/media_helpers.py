@@ -23,7 +23,7 @@ from .account_source_policy import source_metadata_is_imported_snapshot
 from .chat_accounts import list_chat_account_names, resolve_chat_account_context
 from .chat_helpers import _decode_message_content
 from .logging_config import get_logger
-from .sqlite_diagnostics import is_usable_sqlite_db
+from .sqlite_diagnostics import is_usable_sqlite_db, open_sqlite_readonly
 from .snapshot_registry import resolve_account_database_dir
 
 logger = get_logger(__name__)
@@ -1338,8 +1338,7 @@ def _resolve_account_db_storage_dir(account_dir: Path) -> Optional[Path]:
     return None
 
 
-def _quote_ident(ident: str) -> str:
-    return '"' + ident.replace('"', '""') + '"'
+from .shared_utils import quote_sql_ident as _quote_ident
 
 
 def _resolve_hardlink_table_name(conn: sqlite3.Connection, prefix: str) -> Optional[str]:
@@ -1542,7 +1541,6 @@ def _resolve_hardlink_entry_path(
         return None
 
     if kind_key == "file":
-        file_size = int(entry.file_size) if int(entry.file_size or 0) > 0 else None
         guessed_month: Optional[str] = None
         if entry.modify_time and entry.modify_time > 0:
             try:
@@ -2649,7 +2647,7 @@ def _resolve_media_path_from_hardlink(
     else:
         return None
 
-    conn = sqlite3.connect(str(hardlink_db_path))
+    conn = open_sqlite_readonly(hardlink_db_path)
     conn.row_factory = sqlite3.Row
     try:
         dir2id_map = _build_hardlink_dir2id_map(conn)
@@ -2659,13 +2657,10 @@ def _resolve_media_path_from_hardlink(
                 continue
 
             quoted = _quote_ident(table_name)
-            try:
-                row = conn.execute(
-                    f"SELECT dir1, dir2, file_name, file_size, modify_time FROM {quoted} WHERE md5 = ? ORDER BY modify_time DESC, dir1 DESC, rowid DESC LIMIT 1",
-                    (md5,),
-                ).fetchone()
-            except Exception:
-                row = None
+            row = conn.execute(
+                f"SELECT dir1, dir2, file_name, file_size, modify_time FROM {quoted} WHERE md5 = ? ORDER BY modify_time DESC, dir1 DESC, rowid DESC LIMIT 1",
+                (md5,),
+            ).fetchone()
             if not row:
                 continue
 
@@ -3136,6 +3131,8 @@ def _fallback_search_media_by_file_id(
 
 
 def _save_media_keys(account_dir: Path, xor_key: int, aes_key16: Optional[bytes] = None) -> None:
+    from .credential_vault import CredentialVaultError, seal_media_keys_dict
+
     try:
         aes_str = ""
         if aes_key16:
@@ -3147,12 +3144,23 @@ def _save_media_keys(account_dir: Path, xor_key: int, aes_key16: Optional[bytes]
             "xor": int(xor_key),
             "aes": aes_str,
         }
+        sealed = seal_media_keys_dict(
+            Path(account_dir).name,
+            payload,
+            output_dir=Path(account_dir).parent.parent,
+        )
         (account_dir / "_media_keys.json").write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
+            json.dumps(sealed, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-    except Exception:
-        pass
+    except CredentialVaultError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Failed to persist _media_keys.json for account=%s: %s",
+            Path(account_dir).name,
+            exc,
+        )
 
 
 def _decrypt_wechat_dat_v3(data: bytes, xor_key: int) -> bytes:
@@ -3199,7 +3207,7 @@ def _load_media_keys(account_dir: Path) -> dict[str, Any]:
     # A V2-template-verified account record is authoritative. It must replace a
     # stale legacy `_media_keys.json` pair as one unit rather than field by field.
     try:
-        from .key_store import get_account_keys_from_store, load_account_keys_store, normalize_key_store_path
+        from .key_store import load_account_keys_store, normalize_key_store_path
 
         verified_keys = load_account_keys_store(strict=True).get(Path(account_dir).name, {})
         if not isinstance(verified_keys, dict):
@@ -3244,9 +3252,17 @@ def _load_media_keys(account_dir: Path) -> dict[str, Any]:
         data = {}
     else:
         try:
+            from .credential_vault import unseal_media_keys_dict
+
             loaded = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
-                data.update(loaded)
+                data.update(
+                    unseal_media_keys_dict(
+                        Path(account_dir).name,
+                        loaded,
+                        output_dir=Path(account_dir).parent.parent,
+                    )
+                )
             else:
                 raise ValueError(f"Media key cache must contain a JSON object: {p}")
         except Exception:
@@ -3257,8 +3273,6 @@ def _load_media_keys(account_dir: Path) -> dict[str, Any]:
     # both so v4 `.dat` images can decode immediately after key fetch.
     if data.get("xor") is None or not str(data.get("aes") or "").strip():
         try:
-            from .key_store import get_account_keys_from_store
-
             # Keep one consistent strict read for verified selection and legacy
             # field completion. A read error must never select another source.
             keys = (verified_keys)
@@ -3712,31 +3726,27 @@ def _looks_like_mp3(data: bytes) -> bool:
     return len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0
 
 
-@lru_cache(maxsize=1)
 def _find_ffmpeg_executable() -> str:
-    import shutil
+    from .ffmpeg_runtime import find_configured_or_path_ffmpeg
 
-    env_value = str(os.environ.get("WECHAT_TOOL_FFMPEG") or "").strip()
-    if env_value:
-        resolved = shutil.which(env_value)
-        if resolved:
-            return resolved
-        candidate = Path(env_value).expanduser()
-        if candidate.is_file():
-            return str(candidate)
-
-    return shutil.which("ffmpeg") or ""
+    return find_configured_or_path_ffmpeg()
 
 
 def _convert_wav_to_mp3(wav_data: bytes) -> bytes:
     import subprocess
     import tempfile
+    from .ffmpeg_runtime import log_broken_ffmpeg_once, probe_ffmpeg_executable
 
     if not wav_data or not wav_data.startswith(b"RIFF"):
         return b""
 
     ffmpeg_exe = _find_ffmpeg_executable()
     if not ffmpeg_exe:
+        return b""
+
+    status = probe_ffmpeg_executable(ffmpeg_exe)
+    if not status.ok:
+        log_broken_ffmpeg_once(logger, status, context="WAV to MP3 conversion")
         return b""
 
     try:
@@ -3748,7 +3758,7 @@ def _convert_wav_to_mp3(wav_data: bytes) -> bytes:
 
             proc = subprocess.run(
                 [
-                    ffmpeg_exe,
+                    status.executable,
                     "-y",
                     "-hide_banner",
                     "-loglevel",
@@ -3762,8 +3772,10 @@ def _convert_wav_to_mp3(wav_data: bytes) -> bytes:
                     "4",
                     str(mp3_path),
                 ],
+                stdin=subprocess.DEVNULL,
                 check=False,
                 capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             if proc.returncode != 0 or not mp3_path.exists():
                 err = proc.stderr.decode("utf-8", errors="ignore").strip()
@@ -3972,3 +3984,16 @@ def _iter_emoji_source_candidates(resolved: Path, md5: str, limit: int = 20) -> 
         if len(out) >= int(limit):
             break
     return out
+
+
+def _register_media_helpers_runtime_caches() -> None:
+    from .runtime_caches import register_lru_cache
+
+    register_lru_cache("media_helpers._lookup_emoticon_info_cached", _lookup_emoticon_info_cached)
+    register_lru_cache("media_helpers._collect_emoticon_download_catalog_cached", _collect_emoticon_download_catalog_cached)
+    register_lru_cache("media_helpers._fallback_search_media_by_md5", _fallback_search_media_by_md5)
+    register_lru_cache("media_helpers._fallback_search_media_by_file_id", _fallback_search_media_by_file_id)
+    register_lru_cache("media_helpers._local_emoticon_message_identities", _local_emoticon_message_identities)
+
+
+_register_media_helpers_runtime_caches()

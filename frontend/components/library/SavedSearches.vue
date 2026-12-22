@@ -15,7 +15,7 @@
     <p v-else-if="!entries.length && !error" class="mt-2 text-[var(--app-text-secondary)]">还没有保存搜索。</p>
     <div v-for="entry in entries" :key="entry.id" class="mt-2 flex flex-wrap items-center gap-1">
       <template v-if="editing === entry.id">
-        <input v-model="rename" :class="{ 'privacy-blur': privacyMode }" aria-label="新搜索名称" class="min-w-0 flex-1 rounded border border-[var(--app-border)] bg-[var(--app-surface-bg)] px-2 py-1" @keydown.enter.prevent="renameEntry(entry)" @keydown.esc="editing = ''" />
+        <input v-model="rename" :class="{ 'privacy-blur': privacyMode }" aria-label="新搜索名称" class="min-w-0 flex-1 rounded border border-[var(--app-border)] bg-[var(--app-surface-bg)] px-2 py-1" @keydown.enter="onRenameEnter($event, entry)" @keydown.esc="onRenameEscape($event)" />
         <button :disabled="busy || !rename.trim()" @click="renameEntry(entry)">确定</button><button @click="editing = ''">取消</button>
       </template>
       <template v-else>
@@ -41,6 +41,7 @@ import { usePrivacyStore } from '~/stores/privacy'
 import { useLibraryApi } from '~/composables/useLibraryApi'
 import { useApplicationAccountsStore } from '~/stores/applicationAccounts'
 import { normalizeSessionPreview } from '~/lib/chat/formatters'
+import { isImeComposing } from '~/utils/ime'
 const props = defineProps({account:{type:String,required:true},rangeDays:{type:String,default:''},getCriteria:Function,applyCriteria:Function})
 const api = useLibraryApi()
 const { revisions } = storeToRefs(useApplicationAccountsStore())
@@ -90,6 +91,17 @@ const renameEntry = entry => execute(async (account,current) => {
   const result = await api.updateSearch(account,entry.id,{name:rename.value.trim()})
   if(current()) {entries.value = entries.value.map(item => item.id === entry.id ? result : item);editing.value = ''}
 })
+const onRenameEnter = (event, entry) => {
+  if (isImeComposing(event)) return
+  event.preventDefault()
+  void renameEntry(entry)
+}
+const onRenameEscape = (event) => {
+  if (isImeComposing(event)) return
+  event.preventDefault()
+  event.stopPropagation()
+  editing.value = ''
+}
 const remove = entry => execute(async (account,current) => {
   await api.deleteSearch(account,entry.id)
   if(current()) entries.value = entries.value.filter(item => item.id !== entry.id)

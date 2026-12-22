@@ -4,9 +4,9 @@
     <div class="absolute inset-0 bg-grid-pattern opacity-5 pointer-events-none"></div>
     
     <!-- 装饰元素 -->
-    <div class="absolute top-20 left-20 w-72 h-72 bg-[#07C160] opacity-5 rounded-full blur-3xl pointer-events-none"></div>
-    <div class="absolute top-40 right-20 w-96 h-96 bg-[#10AEEF] opacity-5 rounded-full blur-3xl pointer-events-none"></div>
-    <div class="absolute -bottom-8 left-40 w-80 h-80 bg-[#91D300] opacity-5 rounded-full blur-3xl pointer-events-none"></div>
+    <div class="absolute top-10 left-10 w-96 h-96 rounded-full pointer-events-none" style="background: radial-gradient(circle, rgba(7, 193, 96, 0.08) 0%, transparent 70%);"></div>
+    <div class="absolute top-28 right-10 w-[28rem] h-[28rem] rounded-full pointer-events-none" style="background: radial-gradient(circle, rgba(16, 174, 239, 0.08) 0%, transparent 70%);"></div>
+    <div class="absolute -bottom-16 left-28 w-[24rem] h-[24rem] rounded-full pointer-events-none" style="background: radial-gradient(circle, rgba(145, 211, 0, 0.08) 0%, transparent 70%);"></div>
     
     <!-- 主要内容 -->
     <div class="relative z-10 w-full max-w-4xl mx-auto px-4">

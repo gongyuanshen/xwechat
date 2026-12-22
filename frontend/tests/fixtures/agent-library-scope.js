@@ -1,3 +1,4 @@
+import { agentSettings, approvals } from './agent-routing'
 import { createApp, h, nextTick, ref } from 'vue'
 import { createPinia } from 'pinia'
 import ChatAgentPanel from '../../components/chat/ChatAgentPanel.vue'
@@ -18,8 +19,9 @@ Object.assign(globalThis, {
     if (path.endsWith('/dossier')) return { folder_name: scope.folder_name, versions: [{ id: scope.version_id, number: 2, name: scope.version_name, created_at: scope.saved_at, item_count: 3 }] }
     throw new Error(`Unexpected fixture request: ${path}`)
   },
-  useAiApi: () => ({ agentEvents: () => () => {}, request: async path => {
-    if (path === '/settings') return { profiles: [{ id: 'local', name: '本地模型 · 合成演示', model: 'local' }], selected_model: { profile_id: 'local', model_id: 'local' } }
+  useAiApi: () => ({ agentEvents: () => () => {}, request: async (path, options) => {
+    if (path === '/settings') return agentSettings([{ id: 'local', name: '本地模型 · 合成演示', model: 'local' }], { profile_id: 'local', model_id: 'local' })
+    if (path === '/permissions') return approvals(options.query, 'local', 'model', 'other')
     if (path.includes('/model-capabilities')) return { metadata: {} }
     if (path === '/agent/threads') return [thread]
     if (path === '/agent/threads/thread') return thread

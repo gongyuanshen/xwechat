@@ -49,7 +49,28 @@
 /* Browser layout units are already device-independent CSS pixels. */
 .session-list-panel {
   width: var(--session-list-width, 300px);
+  max-width: max(220px, calc(100% - 320px));
 }
+
+.chat-workspace { container: chat-work / inline-size; }
+
+/* Measure after the user-sized session list. Keep 400px for the conversation when docked. */
+@container chat-work (width < 1040px) {
+  .chat-workspace > :is(.resource-sidebar, .search-sidebar, .time-sidebar) {
+    position: absolute;
+    inset: 0 0 0 auto;
+    max-width: calc(100% - 16px);
+    border-radius: 20px;
+    overflow: hidden;
+    box-shadow: -18px 0 48px rgba(10, 46, 34, 0.24), 0 6px 18px rgba(10, 46, 34, 0.12);
+    z-index: 40;
+  }
+}
+
+/* Keep the date grid and scope controls readable with a wide session list. */
+.chat-workspace > :is(.search-sidebar, .time-sidebar) { max-width: 100%; }
+.search-sidebar-input-section { max-height: 65%; overflow-y: auto; }
+.message-filter-select:focus-visible { outline: 2px solid var(--chat-focus-ring); }
 
 /* 聊天阅读区：保留消息类型与定位行为，只统一空间和表面。 */
 .conversation-pane {
@@ -58,9 +79,27 @@
   color: var(--chat-bubble-received-text);
 }
 
-.message-list {
-  padding: 22px 26px 12px;
+/* 主对话浮岛：消息流全高铺满，顶栏与输入胶囊悬浮其上（z: 消息 10 / 顶栏 20 / 输入与回到底部 25 / 上弹层 50）。 */
+.conversation-pane.island-chat {
+  position: relative;
+  overflow: hidden;
+  border-radius: 20px;
+  background: var(--chat-bg, var(--chat-page-bg));
+}
+
+.conversation-pane .message-list {
+  position: relative;
+  z-index: 10;
+  background: transparent;
+  padding: calc(var(--chat-top-occupied-height, 84px) + 12px) 26px calc(var(--composer-occupied-height, 84px) + 18px);
+  scroll-padding-top: calc(var(--chat-top-occupied-height, 84px) + 12px);
+  scroll-padding-bottom: calc(var(--composer-occupied-height, 84px) + 18px);
   scrollbar-gutter: stable;
+}
+
+.conversation-pane .message-list.stream-mask {
+  -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.28) 0, #000 var(--chat-top-occupied-height, 84px), #000 calc(100% - var(--composer-occupied-height, 84px)), rgba(0, 0, 0, 0.28) 100%);
+  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.28) 0, #000 var(--chat-top-occupied-height, 84px), #000 calc(100% - var(--composer-occupied-height, 84px)), rgba(0, 0, 0, 0.28) 100%);
 }
 
 .message-row {
@@ -102,10 +141,6 @@
   overflow-wrap: anywhere;
 }
 
-.message-list .msg-bubble.bubble-tail-l {
-  box-shadow: 0 1px 2px rgba(30, 65, 45, 0.06);
-}
-
 .conversation-pane ::selection,
 .session-list-panel ::selection {
   background: var(--session-list-item-selected);
@@ -119,7 +154,7 @@
 }
 
 @container conversation (max-width: 600px) {
-  .message-list { padding: 16px 14px 8px; }
+  .conversation-pane .message-list { padding-right: 14px; padding-left: 14px; }
   .message-row-body { max-width: 94%; }
 }
 
@@ -159,22 +194,46 @@
   background: var(--session-list-resizer);
 }
 
-.msg-bubble.bubble-tail-r {
-  background-color: var(--chat-bubble-sent) !important;
-  color: var(--chat-bubble-sent-text) !important;
+/* Layer 2 · 温润玉瓷磨砂气泡：仅作用于标准文本 / 引用 / 语音气泡（红包、转账、文件、合并转发、图片与视频卡片保持专有样式）。
+   方向性微圆角取代全部旧菱形尾巴；色值、描边与切面阴影取自 tailwind.css 的 --recv-* / --sent-* 令牌（浅/深 × 通透/纯色）。 */
+.msg-bubble:is(.bubble-tail-l, .bubble-tail-r),
+.wechat-voice-bubble:is(.wechat-voice-sent, .wechat-voice-received) {
+  position: relative;
+  transition: box-shadow 0.2s ease, background 0.25s ease, border-color 0.25s ease;
 }
 
-.msg-bubble.bubble-tail-l {
-  background-color: var(--chat-bubble-received) !important;
-  color: var(--chat-bubble-received-text) !important;
+/* 对方：白玉瓷 / 暗黑曜砂 */
+.msg-bubble.bubble-tail-l,
+.wechat-voice-bubble.wechat-voice-received {
+  border-radius: 18px 18px 18px 6px;
+  background: var(--recv-bg, linear-gradient(160deg, rgba(255, 255, 255, 0.86) 0%, rgba(244, 251, 248, 0.74) 100%));
+  color: var(--recv-txt, #142a22);
+  border: 1px solid var(--recv-border, rgba(255, 255, 255, 0.94));
+  outline: 1px solid var(--recv-outer-line, rgba(20, 74, 58, 0.06));
+  box-shadow: var(--recv-shadow, 0 6px 18px rgba(18, 82, 66, 0.07), 0 1.5px 3px rgba(16, 62, 48, 0.05), inset 0 1.5px 0 rgba(255, 255, 255, 0.96), inset 1px 0 0 rgba(255, 255, 255, 0.65), inset 0 -1.5px 3px rgba(18, 76, 60, 0.04));
 }
 
-.bubble-tail-r::after {
-  background: var(--chat-bubble-sent);
+/* 我方：冰玉砂 / 深翡翠砂 */
+.msg-bubble.bubble-tail-r,
+.wechat-voice-bubble.wechat-voice-sent {
+  border-radius: 18px 18px 6px 18px;
+  background: var(--sent-bg, linear-gradient(155deg, rgba(204, 246, 224, 0.86) 0%, rgba(174, 236, 206, 0.72) 100%));
+  color: var(--sent-txt, #0f2e22);
+  border: 1px solid var(--sent-border, rgba(255, 255, 255, 0.82));
+  outline: 1px solid var(--sent-outer-line, rgba(16, 128, 86, 0.14));
+  box-shadow: var(--sent-shadow, 0 8px 22px rgba(18, 126, 86, 0.13), 0 2px 4px rgba(14, 88, 62, 0.07), inset 0 1.5px 0 rgba(255, 255, 255, 0.88), inset 1px 0 0 rgba(255, 255, 255, 0.56), inset 0 -1.5px 3px rgba(16, 114, 78, 0.09));
 }
 
-.bubble-tail-l::after {
-  background: var(--chat-bubble-received);
+/* 软件合成模式下将 4-5 层多重切面阴影简化为单层阴影，降低消息列表滚动光栅化开销 */
+html[data-compositor='software'] .msg-bubble.bubble-tail-l,
+html[data-compositor='software'] .wechat-voice-bubble.wechat-voice-received {
+  outline: none;
+  box-shadow: var(--recv-shadow, 0 2px 6px rgba(16, 62, 48, 0.08));
+}
+html[data-compositor='software'] .msg-bubble.bubble-tail-r,
+html[data-compositor='software'] .wechat-voice-bubble.wechat-voice-sent {
+  outline: none;
+  box-shadow: var(--sent-shadow, 0 2px 8px rgba(18, 126, 86, 0.14));
 }
 
 /* 消息气泡样式 */
@@ -184,46 +243,22 @@
   z-index: 1;
 }
 
-/* 发送的消息（右侧绿色气泡） */
+/* 发送的消息（右侧气泡） */
 .sent-message {
   background-color: var(--chat-bubble-sent) !important;
   border-radius: var(--message-radius);
 }
 
-.sent-message::after {
-  content: '';
-  position: absolute;
-  top: 50%;
-  right: -4px;
-  transform: translateY(-50%) rotate(45deg);
-  width: 10px;
-  height: 10px;
-  background-color: var(--chat-bubble-sent);
-  border-radius: 2px;
-}
-
-/* 接收的消息（左侧白色气泡） */
+/* 接收的消息（左侧气泡） */
 .received-message {
   background-color: var(--chat-bubble-received) !important;
   border-radius: var(--message-radius);
 }
 
-.received-message::before {
-  content: '';
-  position: absolute;
-  top: 50%;
-  left: -4px;
-  transform: translateY(-50%) rotate(45deg);
-  width: 10px;
-  height: 10px;
-  background-color: var(--chat-bubble-received);
-  border-radius: 2px;
-}
-
 /* 聊天标签页样式 */
 .chat-tab {
   cursor: pointer;
-  transition: all 0.2s ease;
+  transition: color 0.2s ease, background-color 0.2s ease;
   color: #606060;
 }
 
@@ -232,11 +267,11 @@
 }
 
 .chat-tab.selected {
-  color: #07b75b !important;
+  color: var(--accent, var(--app-accent)) !important;
 }
 
 .chat-tab:not(.selected):hover {
-  color: #07b75b;
+  color: var(--accent, var(--app-accent));
 }
 
 /* 语音消息样式 */
@@ -260,35 +295,11 @@
 }
 
 .voice-sent {
-  border-radius: var(--message-radius);
-}
-
-.voice-sent::after {
-  content: '';
-  position: absolute;
-  top: 50%;
-  right: -4px;
-  transform: translateY(-50%) rotate(45deg);
-  width: 10px;
-  height: 10px;
-  background-color: var(--chat-bubble-sent);
-  border-radius: 2px;
+  border-radius: 18px 18px 6px 18px;
 }
 
 .voice-received {
-  border-radius: var(--message-radius);
-}
-
-.voice-received::before {
-  content: '';
-  position: absolute;
-  top: 50%;
-  left: -4px;
-  transform: translateY(-50%) rotate(45deg);
-  width: 10px;
-  height: 10px;
-  background-color: var(--chat-bubble-received);
-  border-radius: 2px;
+  border-radius: 18px 18px 18px 6px;
 }
 
 /* 语音消息样式 - 微信风格 */
@@ -324,39 +335,7 @@
   opacity: 0.7;
 }
 
-.wechat-voice-sent {
-  background: var(--chat-bubble-sent);
-  color: var(--chat-bubble-sent-text);
-}
-
-.wechat-voice-sent::after {
-  content: '';
-  position: absolute;
-  top: 50%;
-  right: -4px;
-  transform: translateY(-50%) rotate(45deg);
-  width: 10px;
-  height: 10px;
-  background: var(--chat-bubble-sent);
-  border-radius: 2px;
-}
-
-.wechat-voice-received {
-  background: var(--chat-bubble-received);
-  color: var(--chat-bubble-received-text);
-}
-
-.wechat-voice-received::before {
-  content: '';
-  position: absolute;
-  top: 50%;
-  left: -4px;
-  transform: translateY(-50%) rotate(45deg);
-  width: 10px;
-  height: 10px;
-  background: var(--chat-bubble-received);
-  border-radius: 2px;
-}
+/* 语音气泡的玉瓷材质与方向性圆角见上方 Layer 2 规则，旧尖角已移除。 */
 
 /* 语音转文字气泡 - 微信风格：语音下方独立气泡，无尖角，随内容收缩 */
 .wechat-voice-transcript {
@@ -371,18 +350,26 @@
 }
 
 .wechat-voice-transcript--received {
-  background: var(--chat-bubble-received);
-  color: var(--chat-bubble-received-text);
+  border-radius: 18px 18px 18px 6px;
+  background: var(--recv-bg, var(--chat-bubble-received));
+  color: var(--recv-txt, var(--chat-bubble-received-text));
+  border: 1px solid var(--recv-border, transparent);
+  box-shadow: var(--recv-shadow, none);
 }
 
 .wechat-voice-transcript--sent {
-  background: var(--chat-bubble-sent);
-  color: var(--chat-bubble-sent-text);
+  border-radius: 18px 18px 6px 18px;
+  background: var(--sent-bg, var(--chat-bubble-sent));
+  color: var(--sent-txt, var(--chat-bubble-sent-text));
+  border: 1px solid var(--sent-border, transparent);
+  box-shadow: var(--sent-shadow, none);
 }
 
 .wechat-voice-transcript--actions {
   padding: 0;
   background: transparent;
+  border-color: transparent;
+  box-shadow: none;
   color: var(--app-text-secondary);
   white-space: normal;
   overflow: visible;
@@ -693,9 +680,18 @@
   color: var(--merged-history-footer);
 }
 
+/* 微凹磨砂引用槽：.wechat-quote-preview 保持为 .msg-bubble 的兄弟节点，只叠加 quote-well 外观。 */
 .wechat-quote-preview {
-  background: var(--quote-bubble-bg);
-  color: var(--quote-bubble-text);
+  border-radius: 11px;
+  border-left: 3px solid var(--accent, var(--chat-accent));
+  background: var(--quote-well-bg, rgba(255, 255, 255, 0.44));
+  box-shadow: var(--quote-well-shadow, inset 0 1px 3px rgba(14, 76, 54, 0.08), 0 1px 0 rgba(255, 255, 255, 0.58));
+  color: var(--txt-2, var(--quote-bubble-text));
+}
+
+html[data-theme='dark'] .wechat-quote-preview {
+  background: var(--quote-well-bg, rgba(8, 22, 17, 0.34));
+  box-shadow: var(--quote-well-shadow, inset 0 1.5px 4px rgba(0, 0, 0, 0.34), 0 1px 0 rgba(255, 255, 255, 0.07));
 }
 
 /* 转账消息样式 - 微信风格 */
@@ -1473,51 +1469,77 @@
 /* 隐私模式模糊效果 */
 .privacy-blur {
   filter: blur(9px);
-  transition: filter 0.2s ease;
 }
 
 .privacy-blur:hover {
   filter: none;
 }
 
-/* 定位引用消息的高亮效果 */
+html[data-compositor='software'] .privacy-blur {
+  filter: none;
+  transition: opacity 0.14s ease, color 0.14s ease;
+}
+
+html[data-compositor='software'] .privacy-blur:not(:hover) {
+  color: transparent !important;
+  -webkit-text-fill-color: transparent !important;
+  text-shadow: none !important;
+  background-color: var(--privacy-mask-bg, rgba(105, 131, 122, 0.24));
+  border-radius: 6px;
+  user-select: none;
+}
+
+html[data-compositor='software'] .privacy-blur:not(:hover) * {
+  color: transparent !important;
+  -webkit-text-fill-color: transparent !important;
+  text-shadow: none !important;
+}
+
+html[data-compositor='software'] .privacy-blur:not(:hover) :is(img, video, canvas, svg),
+html[data-compositor='software'] :is(img, video, canvas, svg).privacy-blur:not(:hover) {
+  opacity: 0.03;
+}
+
+/* 定位引用消息：玉绿玻璃呼吸描边脉冲（AI 引用、置顶与画像来源跳回原消息共用） */
 .message-locate-highlight {
   position: relative;
-  animation: locate-pulse 1.8s ease-out;
 }
 
 .message-locate-highlight::before {
   content: '';
   position: absolute;
-  inset: -4px -8px;
-  border-radius: 8px;
-  background: rgba(3, 193, 96, 0.12);
+  inset: -6px -10px;
+  border-radius: 18px;
+  border: 1px solid rgba(20, 166, 110, 0.42);
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.22), rgba(20, 166, 110, 0.08));
   pointer-events: none;
-  animation: locate-fade 1.8s ease-out forwards;
+  animation: locate-glass-ring 1.8s ease-out forwards;
 }
 
-@keyframes locate-pulse {
-  0% {
-    transform: scale(1.02);
-  }
-  15% {
-    transform: scale(1);
-  }
-  100% {
-    transform: scale(1);
-  }
+html[data-theme='dark'] .message-locate-highlight::before {
+  border-color: rgba(76, 212, 150, 0.48);
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.06), rgba(76, 212, 150, 0.10));
 }
 
-@keyframes locate-fade {
+@keyframes locate-glass-ring {
   0% {
     opacity: 1;
-    background: rgba(3, 193, 96, 0.15);
+    box-shadow: 0 0 0 0 rgba(20, 166, 110, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.6);
   }
-  70% {
+  55% {
     opacity: 1;
+    box-shadow: 0 0 0 8px rgba(20, 166, 110, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.5);
   }
   100% {
     opacity: 0;
+    box-shadow: 0 0 0 0 rgba(20, 166, 110, 0), inset 0 1px 0 rgba(255, 255, 255, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message-locate-highlight::before {
+    animation: none;
+    box-shadow: 0 0 0 2px rgba(20, 166, 110, 0.36);
   }
 }
 
@@ -1536,4 +1558,181 @@
   100% {
     opacity: 0.6;
   }
+}
+
+/* ============================================================
+ * 主对话浮岛 · 悬浮液态玻璃顶栏与顶部条件横幅栈（z-index 20）
+ * 高度由 ConversationPane 的 ResizeObserver 写入 --chat-top-occupied-height。
+ * ============================================================ */
+.chat-island-body {
+  position: relative;
+}
+
+.chat-top-stack {
+  position: absolute;
+  top: 12px;
+  left: 14px;
+  right: 14px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.chat-top-stack > * {
+  pointer-events: auto;
+}
+
+.conversation-pane .chat-top-stack > .chat-header {
+  min-height: 58px;
+  border-radius: 20px;
+  border: 1px solid var(--key-border, rgba(255, 255, 255, 0.9));
+  background: var(--key-fill, rgba(255, 255, 255, 0.72));
+  box-shadow: var(--key-shadow, 0 10px 26px rgba(14, 114, 82, 0.16));
+}
+
+.conversation-pane .chat-top-stack > :is(.group-pins, .chat-sender-filter-banner, .chat-type-filter-banner),
+.conversation-pane .chat-top-stack > .chat-snapshot-pending-banner {
+  border: 1px solid var(--key-border, rgba(255, 255, 255, 0.9));
+  background: var(--key-fill, rgba(255, 255, 255, 0.72));
+  box-shadow: var(--key-shadow, 0 8px 20px rgba(14, 114, 82, 0.12));
+  -webkit-backdrop-filter: blur(var(--key-blur, 9px)) saturate(var(--key-sat, 215%));
+  backdrop-filter: blur(var(--key-blur, 9px)) saturate(var(--key-sat, 215%));
+}
+
+.conversation-pane .chat-top-stack > .group-pins {
+  border-radius: 16px;
+  overflow: hidden;
+  color: var(--accent, var(--chat-accent));
+}
+
+.chat-top-stack > .chat-snapshot-pending-banner,
+.chat-top-stack > .chat-sender-filter-banner {
+  border-radius: 16px;
+  color: var(--txt-1, var(--chat-header-title));
+}
+
+.chat-snapshot-pending-dot {
+  background: var(--accent, var(--chat-accent, #07c160));
+}
+
+.chat-snapshot-pending-btn {
+  color: var(--accent, var(--chat-accent, #07c160));
+}
+
+.chat-sender-filter-badge {
+  color: var(--accent, var(--chat-accent));
+  background: var(--accent-soft, var(--chat-subtle-bg));
+}
+
+.chat-sender-filter-clear,
+.chat-top-stack > .chat-type-filter-banner {
+  color: var(--accent, var(--chat-accent));
+}
+
+.chat-top-stack > .chat-type-filter-banner {
+  align-self: flex-start;
+  border-radius: 999px;
+}
+
+
+/* 回到底部：跟随输入胶囊实时高度上移，避免调高输入框后被遮挡（z-index 25） */
+.conversation-pane .jump-to-bottom-btn {
+  position: absolute;
+  bottom: calc(var(--composer-occupied-height, 84px) + 18px);
+  z-index: 25;
+  color: var(--txt-1, var(--jump-to-bottom-text));
+}
+
+/* ============================================================
+ * 悬浮液态玻璃输入胶囊（z-index 25）
+ * 玻璃表面下沉到 .input-glass-backdrop，容器本身保持 overflow: visible，
+ * 让表情面板与 @成员 面板（z-index 50）向上弹出时不被裁切。
+ * ============================================================ */
+.message-input-workspace.floating-input-capsule {
+  position: absolute;
+  bottom: 12px;
+  left: 14px;
+  right: 14px;
+  z-index: 25;
+  border-radius: 22px;
+  overflow: visible;
+  color: var(--txt-1, var(--app-text-primary));
+}
+
+.floating-input-capsule > .input-glass-backdrop {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+  background: var(--key-fill, rgba(255, 255, 255, 0.72));
+  border: 1px solid var(--key-border, rgba(255, 255, 255, 0.9));
+  box-shadow: var(--key-shadow, 0 12px 28px rgba(14, 114, 82, 0.18));
+  -webkit-backdrop-filter: blur(var(--key-blur, 9px)) saturate(var(--key-sat, 215%)) brightness(var(--key-bright, 1.06)) contrast(var(--key-contrast, 1.05));
+  backdrop-filter: blur(var(--key-blur, 9px)) saturate(var(--key-sat, 215%)) brightness(var(--key-bright, 1.06)) contrast(var(--key-contrast, 1.05));
+}
+
+
+.floating-input-capsule > :is(
+  .chat-input-resizer,
+  .session-needs-review-banner,
+  .chat-input-error-banner,
+  .chat-input-pending-banner,
+  .chat-input-toolbar,
+  .chat-input-body
+) {
+  position: relative;
+  z-index: 1;
+}
+
+/* 双安全红线：待核实与附件待核对横幅固定在胶囊顶部完整展示，不折叠、不截断 */
+.floating-input-capsule > :is(.session-needs-review-banner, .chat-input-pending-banner) {
+  flex-shrink: 0;
+  border-radius: 14px;
+}
+
+.floating-input-capsule > :is(.wechat-emoji-picker, .mention-picker-popover) {
+  z-index: 50;
+}
+
+/* 限制单条消息行布局与样式回流边界（不启用 paint 裁切，保留悬浮时间与联系人名片弹层） */
+.message-window-row {
+  contain: layout style;
+}
+
+/* 软件合成模式下关闭流式渐变遮罩与大面积悬浮层实时 backdrop-filter，
+   悬浮顶栏、群置顶/筛选横幅、输入胶囊与回到底部按钮改用完全不透明的绸缎渐变，
+   避免无高斯模糊时滚动消息透字干扰并消除软件合成半透明过绘制。 */
+html[data-compositor='software'] .conversation-pane .message-list.stream-mask {
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
+html[data-compositor='software'] .conversation-pane .chat-top-stack > .chat-header,
+html[data-compositor='software'] .conversation-pane .chat-top-stack > :is(.group-pins, .chat-sender-filter-banner, .chat-type-filter-banner),
+html[data-compositor='software'] .conversation-pane .chat-top-stack > .chat-snapshot-pending-banner,
+html[data-compositor='software'] .floating-input-capsule > .input-glass-backdrop,
+html[data-compositor='software'] .conversation-pane .jump-to-bottom-btn {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: linear-gradient(160deg, #fcfffe 0%, #f1faf6 100%);
+  background-color: #f6fcfa;
+}
+
+html[data-compositor='software'][data-theme='dark'] .conversation-pane .chat-top-stack > .chat-header,
+html[data-compositor='software'][data-theme='dark'] .conversation-pane .chat-top-stack > :is(.group-pins, .chat-sender-filter-banner, .chat-type-filter-banner),
+html[data-compositor='software'][data-theme='dark'] .conversation-pane .chat-top-stack > .chat-snapshot-pending-banner,
+html[data-compositor='software'][data-theme='dark'] .floating-input-capsule > .input-glass-backdrop,
+html[data-compositor='software'][data-theme='dark'] .conversation-pane .jump-to-bottom-btn {
+  background: linear-gradient(160deg, #1d2d27 0%, #15221d 100%);
+  background-color: #192722;
+}
+
+html[data-compositor='software'] .wechat-link-finder-author {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: rgba(0, 0, 0, 0.56);
 }

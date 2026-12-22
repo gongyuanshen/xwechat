@@ -3,15 +3,32 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Optional
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from xml.etree import ElementTree as ET
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from ..access_control import local_only
+from ..app_paths import get_output_dir
+from ..logging_config import get_logger
+
+logger = get_logger(__name__)
 from ..chat_accounts import resolve_chat_account_context
+from ..native_send.errors import NativeFriendOutcomeUnknownError, NativeValidationError
+from ..native_send.friend_service import (
+    check_contact_db_friend_status,
+    compute_row_friend_identity,
+    evaluate_friend_verification_state,
+    get_native_friend_service,
+    parse_friend_detail_expired,
+    resolve_friend_nickname,
+)
+from ..native_send.models import FriendAcceptReceipt, is_valid_identifier, validate_friend_labels, validate_friend_remark
 from ..data_source import normalize_data_source
 from ..chat_helpers import (
     _build_avatar_url,
@@ -25,12 +42,34 @@ from ..chat_helpers import (
     _pick_display_name,
     _resolve_msg_table_name_by_map,
 )
-from ..sqlite_diagnostics import is_usable_sqlite_db
-from ..snapshot_registry import resolve_account_database_dir
+from ..anti_revoke import get_anti_revoke_db_path
+from ..contact_labels import (
+    ContactLabelError,
+    read_contact_label_catalog,
+    resolve_contact_label_members,
+)
+from ..sqlite_diagnostics import is_usable_sqlite_db, open_sqlite_readonly
+from ..snapshot_registry import account_work, resolve_account_database_dir, snapshot_generation
 
 router = APIRouter()
 
 _MAX_LIMIT = 500
+_JS_MAX_SAFE_INTEGER = (1 << 53) - 1
+_SQLITE_INT64_MIN = -(1 << 63)
+_SQLITE_INT64_MAX = (1 << 63) - 1
+
+
+def _json_safe_int(value: Any, default: int = 0) -> int | str:
+    iv = _safe_int(value, default)
+    if abs(iv) > _JS_MAX_SAFE_INTEGER:
+        return str(iv)
+    return iv
+
+
+def _sqlite_int_param(value: int) -> int | str:
+    if _SQLITE_INT64_MIN <= value <= _SQLITE_INT64_MAX:
+        return value
+    return str(value)
 
 
 def _clamp_limit(value: int | None, default: int = 80) -> int:
@@ -70,8 +109,11 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def _quote_ident(ident: str) -> str:
-    return '"' + str(ident or "").replace('"', '""') + '"'
+from ..shared_utils import (
+    decode_protobuf_varint as _decode_varint,
+    quote_sql_ident as _quote_ident,
+    safe_int as _safe_int,
+)
 
 
 
@@ -94,6 +136,9 @@ class _SQLiteSource:
 
     def execute(self, *args: Any, **kwargs: Any):
         return self._conn.execute(*args, **kwargs)
+
+    def executemany(self, *args: Any, **kwargs: Any):
+        return self._conn.executemany(*args, **kwargs)
 
     def close(self) -> None:
         self._conn.close()
@@ -129,15 +174,6 @@ def _open_general_source(ctx: Any, source: str = "auto") -> _SQLiteSource:
 
 def _source_meta(conn: Any) -> dict[str, Any]:
     return {"dataSource": conn.source}
-
-
-def _safe_int(value: Any, default: int = 0) -> int:
-    try:
-        if value is None:
-            return default
-        return int(value)
-    except Exception:
-        return default
 
 
 def _time_text(value: Any) -> str:
@@ -210,69 +246,8 @@ def _coerce_blob_bytes(value: Any) -> bytes:
     return text.encode("utf-8", "replace")
 
 
-def _decode_varint(raw: bytes, idx: int) -> tuple[int | None, int]:
-    shift = 0
-    value = 0
-    start = idx
-    while idx < len(raw) and shift < 70:
-        b = raw[idx]
-        idx += 1
-        value |= (b & 0x7F) << shift
-        if not (b & 0x80):
-            return value, idx
-        shift += 7
-    return None, start
-
-
 def _parse_friend_verification_detail_expired(detail_buffer: Any) -> bool | None:
-    raw = _coerce_blob_bytes(detail_buffer)
-    if not raw:
-        return None
-
-    idx = 0
-    while idx < len(raw):
-        tag, next_idx = _decode_varint(raw, idx)
-        if tag is None or tag == 0 or next_idx <= idx:
-            return None
-        idx = next_idx
-        field_no = tag >> 3
-        wire_type = tag & 0x7
-
-        if wire_type == 0:
-            value, next_idx = _decode_varint(raw, idx)
-            if value is None or next_idx <= idx:
-                return None
-            idx = next_idx
-            if field_no == 4:
-                return bool(value)
-            continue
-
-        if wire_type == 1:
-            if idx + 8 > len(raw):
-                return None
-            idx += 8
-            continue
-
-        if wire_type == 2:
-            size, next_idx = _decode_varint(raw, idx)
-            if size is None or next_idx <= idx:
-                return None
-            idx = next_idx
-            end = idx + int(size)
-            if end > len(raw):
-                return None
-            idx = end
-            continue
-
-        if wire_type == 5:
-            if idx + 4 > len(raw):
-                return None
-            idx += 4
-            continue
-
-        return None
-
-    return None
+    return parse_friend_detail_expired(detail_buffer)
 
 
 def _decode_probable_utf8(raw: bytes) -> str:
@@ -765,28 +740,9 @@ def _load_friend_verification_contact_memberships(
     source: str,
     usernames: list[str],
 ) -> tuple[dict[str, bool], bool]:
-    targets = list(dict.fromkeys([_text(username) for username in usernames if _text(username)]))
-    if not targets:
-        return {}, True
-
-    try:
-        conn = _open_db_source(
-            ctx, source=source, db_group="contact", db_name="contact.db", decrypted_name="contact.db",
-        )
-        with conn:
-            names_sql = ",".join("'" + username.replace("'", "''") + "'" for username in targets)
-            rows = conn.execute(
-                f"SELECT username, local_type FROM contact WHERE username IN ({names_sql})"
-            ).fetchall()
-    except Exception:
-        return {}, False
-
-    out: dict[str, bool] = {}
-    for row in rows:
-        username = _text(row["username"])
-        # Keep this aligned with the contact list: regular address-book friends use local_type=1.
-        out[username] = _safe_int(row["local_type"], 0) == 1
-    return out, True
+    _ = source
+    contact_db = resolve_account_database_dir(ctx.account_dir) / "contact.db"
+    return check_contact_db_friend_status(contact_db, usernames)
 
 
 def _friend_verification_state(
@@ -799,23 +755,15 @@ def _friend_verification_state(
     contact_added: bool,
     now_ts: float,
 ) -> tuple[str, bool]:
-    if type_value != 37 or not contact_membership_available:
-        return "unknown", False
-    if contact_added:
-        return "accepted", False
-    if detail_expired is None:
-        return "unknown", False
-
-    expired = detail_expired is True
-    if timestamp > 0 and now_ts - float(timestamp) > 259200.0:
-        expired = True
-    if expired:
-        return "expired", False
-    if timestamp > 0 and detail_expired is False:
-        if is_sender:
-            return "outgoing", False
-        return "pending", True
-    return "unknown", False
+    return evaluate_friend_verification_state(
+        is_sender=is_sender,
+        type_value=type_value,
+        timestamp=timestamp,
+        detail_expired=detail_expired,
+        contact_membership_available=contact_membership_available,
+        contact_added=contact_added,
+        now_ts=now_ts,
+    )
 
 
 def _attach_contact(
@@ -863,7 +811,12 @@ def _apply_transfer_table_state(item: dict[str, Any], *, now_ts: int | None = No
     item["transferStatus"] = label
 
 
-def _summarize_message_row(row: sqlite3.Row) -> dict[str, Any]:
+def _summarize_message_row(
+    row: sqlite3.Row,
+    *,
+    db_stem: str = "",
+    table_name: str = "",
+) -> dict[str, Any]:
     local_type = _safe_int(row["local_type"], 0)
     base_type = _message_base_type(local_type)
     raw_text = _decode_message_content(row["compress_content"], row["message_content"]).strip()
@@ -915,9 +868,11 @@ def _summarize_message_row(row: sqlite3.Row) -> dict[str, Any]:
             content = _infer_message_brief_by_local_type(base_type)
 
     content = _text(content, max_len=180) or _infer_message_brief_by_local_type(base_type)
-    return {
-        "localId": _safe_int(row["local_id"], 0),
-        "serverId": _safe_int(row["server_id"], 0),
+    local_id = _safe_int(row["local_id"], 0)
+    anchor_id = f"{db_stem}:{table_name}:{local_id}" if db_stem and table_name and local_id > 0 else None
+    out: dict[str, Any] = {
+        "localId": local_id,
+        "serverId": _json_safe_int(row["server_id"], 0),
         "localType": local_type,
         "baseType": base_type,
         "createTime": _safe_int(row["create_time"], 0),
@@ -930,18 +885,21 @@ def _summarize_message_row(row: sqlite3.Row) -> dict[str, Any]:
         "transferStatus": transfer_status,
         "transferId": transfer_id,
         "transferMemo": transfer_memo,
+        "anchorId": anchor_id,
     }
+    if db_stem:
+        out["db"] = db_stem
+    if table_name:
+        out["table"] = table_name
+    return out
 
 
-def _message_lookup_key(username: str, *, server_id: Any = 0, local_id: Any = 0) -> str:
+def _message_lookup_key(username: str, *, server_id: Any = 0, local_id: Any = 0, create_time: Any = 0) -> str:
     u = _text(username)
     sid = _safe_int(server_id, 0)
     lid = _safe_int(local_id, 0)
-    return f"{u}|s:{sid}|l:{lid}"
-
-
-
-
+    ct = _safe_int(create_time, 0) if lid > 0 and sid <= 0 else 0
+    return f"{u}|s:{sid}|l:{lid}|t:{ct}"
 
 
 def _lookup_messages_for_requests(
@@ -950,33 +908,42 @@ def _lookup_messages_for_requests(
     *,
     source: str = "decrypted",
 ) -> dict[str, dict[str, Any]]:
-
+    """Resolve exact, unique message-shard anchors across all shards without text guessing."""
     normalized: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
     for req in requests:
         username = _text(req.get("username"))
         if not username:
             continue
         server_id = _safe_int(req.get("serverId"), 0)
         local_id = _safe_int(req.get("localId"), 0)
+        create_time = _safe_int(req.get("createTime"), 0)
         if server_id <= 0 and local_id <= 0:
             continue
-        normalized.append({"username": username, "serverId": server_id, "localId": local_id, "key": _message_lookup_key(username, server_id=server_id, local_id=local_id)})
+        key = _message_lookup_key(username, server_id=server_id, local_id=local_id, create_time=create_time)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        normalized.append({
+            "username": username,
+            "serverId": server_id,
+            "localId": local_id,
+            "createTime": create_time,
+            "key": key,
+        })
     if not normalized:
         return {}
 
-    pending = {req["key"]: req for req in normalized}
-    out: dict[str, dict[str, Any]] = {}
     grouped: dict[str, list[dict[str, Any]]] = {}
     for req in normalized:
         grouped.setdefault(req["username"], []).append(req)
 
+    candidates_by_key: dict[str, dict[str, dict[str, Any]]] = {req["key"]: {} for req in normalized}
+
     for db_path in _iter_message_db_paths(account_dir):
-        if not pending:
-            break
-        conn = sqlite3.connect(str(db_path))
-        conn.row_factory = sqlite3.Row
-        conn.text_factory = bytes
-        try:
+        with closing(open_sqlite_readonly(db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.text_factory = bytes
             lower_to_actual: dict[str, str] = {}
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
                 name = _text(row[0])
@@ -984,86 +951,248 @@ def _lookup_messages_for_requests(
                     lower_to_actual[name.lower()] = name
 
             for username, reqs in grouped.items():
-                active_reqs = [req for req in reqs if req["key"] in pending]
-                if not active_reqs:
-                    continue
                 table_name = _resolve_msg_table_name_by_map(lower_to_actual, username)
                 if not table_name:
                     continue
+                quoted_table = _quote_ident(table_name)
 
-                server_ids = sorted({int(req["serverId"]) for req in active_reqs if int(req["serverId"]) > 0})
-                local_ids = sorted({int(req["localId"]) for req in active_reqs if int(req["localId"]) > 0})
-                rows: list[sqlite3.Row] = []
-                if server_ids:
-                    placeholders = ",".join(["?"] * len(server_ids))
-                    try:
-                        rows.extend(conn.execute(
-                            f'SELECT local_id, server_id, local_type, create_time, message_content, compress_content FROM "{table_name}" WHERE server_id IN ({placeholders})',
-                            server_ids,
-                        ).fetchall())
-                    except Exception:
-                        pass
-                if local_ids:
-                    placeholders = ",".join(["?"] * len(local_ids))
-                    try:
-                        rows.extend(conn.execute(
-                            f'SELECT local_id, server_id, local_type, create_time, message_content, compress_content FROM "{table_name}" WHERE local_id IN ({placeholders})',
-                            local_ids,
-                        ).fetchall())
-                    except Exception:
-                        pass
+                server_ids = sorted({int(req["serverId"]) for req in reqs if int(req["serverId"]) > 0})
+                local_ids = sorted({int(req["localId"]) for req in reqs if int(req["localId"]) > 0})
+                rows_by_local: dict[int, sqlite3.Row] = {}
 
-                if not rows:
+                for chunk_start in range(0, len(server_ids), 500):
+                    chunk = [_sqlite_int_param(sid) for sid in server_ids[chunk_start:chunk_start + 500]]
+                    placeholders = ",".join("?" for _ in chunk)
+                    fetched = conn.execute(
+                        f"SELECT local_id, server_id, local_type, create_time, message_content, compress_content "
+                        f"FROM {quoted_table} WHERE server_id IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                    for r in fetched:
+                        lid_i = _safe_int(r["local_id"], 0)
+                        if lid_i > 0:
+                            rows_by_local[lid_i] = r
+
+                for chunk_start in range(0, len(local_ids), 500):
+                    chunk = [_sqlite_int_param(lid) for lid in local_ids[chunk_start:chunk_start + 500]]
+                    placeholders = ",".join("?" for _ in chunk)
+                    fetched = conn.execute(
+                        f"SELECT local_id, server_id, local_type, create_time, message_content, compress_content "
+                        f"FROM {quoted_table} WHERE local_id IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                    for r in fetched:
+                        lid_i = _safe_int(r["local_id"], 0)
+                        if lid_i > 0:
+                            rows_by_local[lid_i] = r
+
+                if not rows_by_local:
                     continue
-                summarized = [_summarize_message_row(row) for row in rows]
-                for req in active_reqs:
-                    if req["key"] not in pending:
-                        continue
+
+                summarized = [
+                    _summarize_message_row(row, db_stem=db_path.stem, table_name=table_name)
+                    for row in rows_by_local.values()
+                ]
+                for req in reqs:
                     sid = int(req["serverId"])
                     lid = int(req["localId"])
-                    match = None
-                    if sid > 0:
-                        match = next((m for m in summarized if int(m.get("serverId") or 0) == sid), None)
-                    if match is None and lid > 0:
-                        match = next((m for m in summarized if int(m.get("localId") or 0) == lid), None)
-                    if match is not None:
-                        out[req["key"]] = match
-                        pending.pop(req["key"], None)
-        finally:
-            conn.close()
+                    bucket = candidates_by_key[req["key"]]
+                    for m in summarized:
+                        matched = False
+                        if sid > 0:
+                            matched = _safe_int(m.get("serverId"), 0) == sid
+                        elif lid > 0:
+                            matched = _safe_int(m.get("localId"), 0) == lid
+                        if matched and m.get("anchorId"):
+                            bucket[str(m["anchorId"])] = m
 
+    out: dict[str, dict[str, Any]] = {}
+    for req in normalized:
+        matches = list(candidates_by_key[req["key"]].values())
+        if len(matches) > 1 and req["serverId"] <= 0 and req["localId"] > 0 and req["createTime"] > 0:
+            exact_time = [m for m in matches if _safe_int(m.get("createTime"), 0) == int(req["createTime"])]
+            if exact_time:
+                matches = exact_time
+        if len(matches) == 1:
+            out[req["key"]] = {"status": "available", "detail": matches[0], "reason": ""}
+        elif len(matches) > 1:
+            reason = (
+                "消息库中存在多条相同服务端 ID 的记录，无法唯一定位原消息。"
+                if req["serverId"] > 0
+                else "多个消息分片存在相同的 local_id，无法唯一定位原消息。"
+            )
+            out[req["key"]] = {"status": "ambiguous", "detail": None, "reason": reason}
+        else:
+            out[req["key"]] = {"status": "missing", "detail": None, "reason": ""}
+    return out
+
+
+def _summarize_anti_revoke_row(row: sqlite3.Row, *, fallback_username: str, col_names: set[str]) -> dict[str, Any]:
+    local_type = _safe_int(row["local_type"], 0)
+    base_type = _message_base_type(local_type)
+    raw_content = _text(row["content"])
+    extra: dict[str, Any] = {}
+    if "extra_json" in col_names and row["extra_json"]:
+        parsed_extra = _json_obj(row["extra_json"])
+        if parsed_extra:
+            extra = parsed_extra
+    render_type = _text(extra.get("renderType")) or "text"
+    content = _text(extra.get("content")) or raw_content
+    if content and "<appmsg" in content.lower():
+        parsed_app = _parse_app_message(content)
+        if parsed_app:
+            if parsed_app.get("renderType"):
+                render_type = _text(parsed_app.get("renderType")) or render_type
+            content = _text(parsed_app.get("content")) or _text(parsed_app.get("title")) or content
+    if not content:
+        content = _infer_message_brief_by_local_type(base_type)
+    content = _text(content, max_len=180) or _infer_message_brief_by_local_type(base_type)
+    local_id = _safe_int(row["local_id"], 0)
+    server_id_int = _safe_int(row["server_id"], 0)
+    create_time = _safe_int(row["create_time"], 0)
+    uname = _text(row["username"]) or fallback_username
+    source_db = _text(row["source_db"]) if "source_db" in col_names else ""
+    source_table = _text(row["source_table"]) if "source_table" in col_names else ""
+    source_id = (
+        str(server_id_int)
+        if server_id_int > 0
+        else (f"{source_db}:{source_table}:{local_id}" if source_db and source_table else str(local_id))
+    )
+    return {
+        "localId": local_id,
+        "serverId": _json_safe_int(server_id_int, 0),
+        "localType": local_type,
+        "baseType": base_type,
+        "createTime": create_time,
+        "createTimeText": _time_text(create_time),
+        "renderType": render_type,
+        "content": content,
+        "source": "anti_revoke",
+        "isRevoked": True,
+        "anchorId": None,
+        "antiRevokeId": f"anti_revoke:{uname}:{source_id}",
+    }
+
+
+def _lookup_anti_revoke_for_requests(
+    account_dir: Path,
+    account_name: str,
+    requests: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Read-only lookup in anti_revoke.db for revoked records missing from message shards."""
+    if not requests:
+        return {}
+    db_path = get_anti_revoke_db_path(account_dir)
+    if not db_path.is_file():
+        return {}
+
+    out: dict[str, dict[str, Any]] = {}
+    with closing(open_sqlite_readonly(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.text_factory = lambda b: b.decode("utf-8", "replace")
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='revoked_messages'"
+        ).fetchone()
+        if not table_exists:
+            return {}
+        col_names = {str(r[1] or "").strip().lower() for r in conn.execute("PRAGMA table_info(revoked_messages)").fetchall()}
+        if not {"username", "server_id", "local_id", "create_time", "is_revoked", "local_type", "content"} <= col_names:
+            return {}
+
+        has_account_col = "account" in col_names
+        account_clause = " AND (account = ? OR account = '')" if has_account_col else ""
+
+        for req in requests:
+            key = req["key"]
+            if key in out:
+                continue
+            username = _text(req.get("username"))
+            server_id = _safe_int(req.get("serverId"), 0)
+            local_id = _safe_int(req.get("localId"), 0)
+            create_time = _safe_int(req.get("createTime"), 0)
+            if not username or (server_id <= 0 and local_id <= 0):
+                continue
+
+            params: list[Any] = []
+            if has_account_col:
+                params.append(account_name)
+            if server_id > 0:
+                sql = (
+                    "SELECT * FROM revoked_messages "
+                    f"WHERE is_revoked = 1 AND local_type != 10000{account_clause} "
+                    "AND server_id = ? AND (username = ? OR username = '')"
+                )
+                params.extend([str(server_id), username])
+            else:
+                sql = (
+                    "SELECT * FROM revoked_messages "
+                    f"WHERE is_revoked = 1 AND local_type != 10000{account_clause} "
+                    "AND local_id = ? AND username = ?"
+                )
+                params.extend([local_id, username])
+
+            raw_rows = conn.execute(sql, params).fetchall()
+            valid_rows = [
+                r for r in raw_rows
+                if _text(r["content"]) not in ("你撤回了一条消息", "对方撤回了一条消息")
+                and not _text(r["content"]).startswith("<sysmsg")
+            ]
+            exact_user_rows = [r for r in valid_rows if _text(r["username"]) == username]
+            candidates = exact_user_rows or valid_rows
+            if len(candidates) > 1 and server_id <= 0 and create_time > 0:
+                exact_time = [r for r in candidates if _safe_int(r["create_time"], 0) == create_time]
+                if exact_time:
+                    candidates = exact_time
+
+            if len(candidates) == 1:
+                out[key] = {
+                    "status": "available",
+                    "detail": _summarize_anti_revoke_row(
+                        candidates[0], fallback_username=username, col_names=col_names
+                    ),
+                }
+            elif len(candidates) > 1:
+                out[key] = {"status": "ambiguous", "detail": None}
+            else:
+                out[key] = {"status": "missing", "detail": None}
     return out
 
 
 def _attach_payment_message_details(account_dir: Path, items: list[dict[str, Any]], *, source: str = "decrypted") -> None:
     requests: list[dict[str, Any]] = []
-    request_targets: list[tuple[dict[str, Any], str, str]] = []
+    item_keys: list[tuple[dict[str, Any], str, str | None, str | None]] = []
     for item in items:
+        item["anchorId"] = None
+        item["anchorStatus"] = "missing"
+        item["anchorSource"] = "none"
+        item["anchorReason"] = ""
+        item["canSaveSource"] = False
         session_name = _text(item.get("sessionName"))
+        primary_sid = _safe_int(item.get("messageServerId"), 0)
+        secondary_sid = _safe_int(item.get("secondMessageServerId"), 0) if item.get("kind") == "transfer" else 0
         if not session_name:
+            item["anchorReason"] = "该记录缺少所属会话标识，无法定位原消息。"
             continue
-        candidates: list[int] = []
-        if item.get("kind") == "transfer":
-            candidates = [_safe_int(item.get("messageServerId"), 0), _safe_int(item.get("secondMessageServerId"), 0)]
-        else:
-            candidates = [_safe_int(item.get("messageServerId"), 0)]
-        for index, server_id in enumerate(candidates):
-            if server_id <= 0:
-                continue
-            key = _message_lookup_key(session_name, server_id=server_id)
-            requests.append({"username": session_name, "serverId": server_id, "localId": 0})
-            request_targets.append((item, key, "initial" if index == 0 else "status"))
+        primary_key: str | None = None
+        secondary_key: str | None = None
+        if primary_sid > 0:
+            primary_key = _message_lookup_key(session_name, server_id=primary_sid)
+            requests.append({"username": session_name, "serverId": primary_sid, "localId": 0, "createTime": 0})
+        if secondary_sid > 0:
+            secondary_key = _message_lookup_key(session_name, server_id=secondary_sid)
+            requests.append({"username": session_name, "serverId": secondary_sid, "localId": 0, "createTime": 0})
+        if primary_key is None and secondary_key is None:
+            item["anchorReason"] = "该记录缺少服务端消息 ID，无法定位原消息。"
+            continue
+        item_keys.append((item, session_name, primary_key, secondary_key))
 
-    details = _lookup_messages_for_requests(account_dir, requests, source=source)
-    for item, key, role in request_targets:
-        detail = details.get(key)
-        if not detail:
-            if item.get("kind") == "redpacket":
-                item["amountUnavailableReason"] = "redEnvelopeTable 未包含金额字段，且未在消息库中找到对应红包 XML。"
-            continue
-        if role == "status":
-            item["statusMessage"] = detail
-        else:
+    results = _lookup_messages_for_requests(account_dir, requests, source=source)
+    for item, session_name, primary_key, secondary_key in item_keys:
+        primary_res = results.get(primary_key) if primary_key else None
+        secondary_res = results.get(secondary_key) if secondary_key else None
+
+        if primary_res and primary_res["status"] == "available" and primary_res["detail"]:
+            detail = primary_res["detail"]
             item["initialMessage"] = detail
             item["message"] = detail
             item["messageSummary"] = _text(detail.get("content"), max_len=180)
@@ -1073,18 +1202,50 @@ def _attach_payment_message_details(account_dir: Path, items: list[dict[str, Any
                 item["messageCreateTimeText"] = _text(detail.get("createTimeText")) or _time_text(message_create_time)
                 if item.get("kind") == "redpacket":
                     item["sortTime"] = message_create_time
-        amount = _format_amount_text(detail.get("amount"))
-        if amount and not item.get("amount"):
-            item["amount"] = amount
-            item["amountText"] = amount
+            amount = _format_amount_text(detail.get("amount"))
+            if amount and not item.get("amount"):
+                item["amount"] = amount
+                item["amountText"] = amount
+            elif item.get("kind") == "redpacket":
+                item["amountUnavailableReason"] = "红包金额未保存在 redEnvelopeTable/native_url/消息 XML 中。"
+            if detail.get("transferStatus") and not item.get("transferStatus"):
+                item["transferStatus"] = detail.get("transferStatus")
+            if detail.get("transferMemo"):
+                item["transferMemo"] = detail.get("transferMemo")
         elif item.get("kind") == "redpacket":
-            item["amountUnavailableReason"] = "红包金额未保存在 redEnvelopeTable/native_url/消息 XML 中。"
-        if role == "status" and detail.get("transferStatus"):
-            item["transferStatus"] = detail.get("transferStatus")
-        elif role == "initial" and detail.get("transferStatus") and not item.get("transferStatus"):
-            item["transferStatus"] = detail.get("transferStatus")
-        if role == "initial" and detail.get("transferMemo"):
-            item["transferMemo"] = detail.get("transferMemo")
+            item["amountUnavailableReason"] = "redEnvelopeTable 未包含金额字段，且未在消息库中找到对应红包 XML。"
+
+        if secondary_res and secondary_res["status"] == "available" and secondary_res["detail"]:
+            detail = secondary_res["detail"]
+            item["statusMessage"] = detail
+            amount = _format_amount_text(detail.get("amount"))
+            if amount and not item.get("amount"):
+                item["amount"] = amount
+                item["amountText"] = amount
+            if detail.get("transferStatus"):
+                item["transferStatus"] = detail.get("transferStatus")
+
+        if primary_res and primary_res["status"] == "available" and primary_res["detail"].get("anchorId"):
+            item["anchorId"] = primary_res["detail"]["anchorId"]
+            item["anchorStatus"] = "available"
+            item["anchorSource"] = "message_db"
+            item["anchorReason"] = ""
+            item["canSaveSource"] = bool(session_name and item["anchorId"])
+        elif primary_res and primary_res["status"] == "ambiguous":
+            item["anchorStatus"] = "ambiguous"
+            item["anchorReason"] = primary_res["reason"]
+        elif secondary_res and secondary_res["status"] == "available" and secondary_res["detail"].get("anchorId"):
+            item["anchorId"] = secondary_res["detail"]["anchorId"]
+            item["anchorStatus"] = "available"
+            item["anchorSource"] = "message_db"
+            item["anchorReason"] = ""
+            item["canSaveSource"] = bool(session_name and item["anchorId"])
+        elif secondary_res and secondary_res["status"] == "ambiguous":
+            item["anchorStatus"] = "ambiguous"
+            item["anchorReason"] = secondary_res["reason"]
+        else:
+            item["anchorStatus"] = "missing"
+            item["anchorReason"] = "当前快照的消息库中未找到该记录对应的唯一原消息。"
 
     now_ts = int(datetime.now().timestamp())
     for item in items:
@@ -1120,32 +1281,103 @@ def _hydrate_and_sort_payment_items(
     )
 
 
-def _attach_revoke_message_details(account_dir: Path, items: list[dict[str, Any]], *, source: str = "decrypted") -> None:
+def _attach_revoke_message_details(
+    account_dir: Path,
+    items: list[dict[str, Any]],
+    *,
+    account_name: str = "",
+    source: str = "decrypted",
+) -> None:
     requests: list[dict[str, Any]] = []
-    request_targets: list[tuple[dict[str, Any], str]] = []
+    request_targets: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
     for item in items:
+        item["anchorId"] = None
+        item["anchorStatus"] = "missing"
+        item["anchorSource"] = "none"
+        item["anchorReason"] = ""
+        item["canSaveSource"] = False
         if item.get("kind") == "batch":
             username = _text(item.get("sessionName"))
             local_id = _safe_int(item.get("msgLocalId"), 0)
+            create_time = _safe_int(item.get("msgCreateTime"), 0)
             if username and local_id > 0:
-                key = _message_lookup_key(username, local_id=local_id)
-                requests.append({"username": username, "serverId": 0, "localId": local_id})
-                request_targets.append((item, key))
+                key = _message_lookup_key(username, local_id=local_id, create_time=create_time)
+                req = {"username": username, "serverId": 0, "localId": local_id, "createTime": create_time, "key": key}
+                requests.append(req)
+                request_targets.append((item, username, req))
+            else:
+                item["anchorReason"] = "该撤回候选缺少会话或本地消息 ID，无法定位原消息。"
         else:
             username = _text(item.get("toUserName"))
             server_id = _safe_int(item.get("svrId"), 0)
             if username and server_id > 0:
                 key = _message_lookup_key(username, server_id=server_id)
-                requests.append({"username": username, "serverId": server_id, "localId": 0})
-                request_targets.append((item, key))
+                req = {"username": username, "serverId": server_id, "localId": 0, "createTime": 0, "key": key}
+                requests.append(req)
+                request_targets.append((item, username, req))
+            else:
+                item["anchorReason"] = "该撤回记录缺少会话或服务端消息 ID，无法定位原消息。"
 
-    details = _lookup_messages_for_requests(account_dir, requests, source=source)
-    for item, key in request_targets:
-        detail = details.get(key)
-        if not detail:
-            continue
-        item["message"] = detail
-        item["messageSummary"] = _text(detail.get("content"), max_len=180)
+    results = _lookup_messages_for_requests(account_dir, requests, source=source)
+
+    anti_revoke_requests: list[dict[str, Any]] = []
+    for item, _username, req in request_targets:
+        res = results.get(req["key"])
+        if not res or res["status"] == "missing":
+            anti_revoke_requests.append(req)
+        elif res["status"] == "available" and res["detail"] and _safe_int(res["detail"].get("baseType"), 0) == 10000:
+            anti_revoke_requests.append(req)
+
+    anti_revoke_results = _lookup_anti_revoke_for_requests(
+        account_dir, account_name or account_dir.name, anti_revoke_requests
+    )
+
+    for item, username, req in request_targets:
+        key = req["key"]
+        res = results.get(key)
+        ar_res = anti_revoke_results.get(key)
+        if res and res["status"] == "available" and res["detail"]:
+            detail = res["detail"]
+            item["message"] = detail
+            item["messageSummary"] = _text(detail.get("content"), max_len=180)
+            item["anchorId"] = detail.get("anchorId")
+            item["anchorStatus"] = "available"
+            item["anchorSource"] = "message_db"
+            item["anchorReason"] = ""
+            item["canSaveSource"] = bool(username and item["anchorId"])
+            if (
+                _safe_int(detail.get("baseType"), 0) == 10000
+                and ar_res
+                and ar_res["status"] == "available"
+                and ar_res["detail"]
+            ):
+                archived_text = _text(ar_res["detail"].get("content"), max_len=180)
+                if archived_text:
+                    item["archivedSummary"] = archived_text
+                    if not item["messageSummary"]:
+                        item["messageSummary"] = archived_text
+        elif res and res["status"] == "ambiguous":
+            item["anchorStatus"] = "ambiguous"
+            item["anchorReason"] = res["reason"]
+        elif ar_res and ar_res["status"] == "available" and ar_res["detail"]:
+            ar_detail = ar_res["detail"]
+            item["message"] = ar_detail
+            item["messageSummary"] = _text(ar_detail.get("content"), max_len=180)
+            item["anchorId"] = None
+            item["anchorStatus"] = "anti_revoke_only"
+            item["anchorSource"] = "anti_revoke"
+            item["antiRevokeId"] = ar_detail.get("antiRevokeId")
+            item["anchorReason"] = (
+                "原消息仅保存在防撤回归档（anti_revoke.db）中，已不在当前微信消息库分片内，"
+                "无法按原消息锚点定位或直接存为可溯源事项/资料夹。"
+            )
+            item["canSaveSource"] = False
+        elif ar_res and ar_res["status"] == "ambiguous":
+            item["anchorStatus"] = "ambiguous"
+            item["anchorReason"] = "防撤回归档中存在多条相同标识的记录，无法唯一定位原消息。"
+        else:
+            item["anchorStatus"] = "missing"
+            item["anchorReason"] = "当前快照的消息库及防撤回归档中均未找到该记录对应的唯一原消息。"
 
 
 @router.get("/api/general/overview", summary="general.db 概览")
@@ -1167,7 +1399,54 @@ def get_general_overview(
     }
 
 
-@router.get("/api/general/friend-verifications", summary="好友验证/陌生人验证记录")
+class FriendVerificationProbeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    account: Optional[str] = Field(None, description="微信账号标识")
+
+
+class FriendVerificationAcceptRequest(BaseModel):
+    """Strict accept payload (Spec Section 7.1): NEVER accepts raw client ticket or encrypt_user_name."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    account: str = Field(..., min_length=1, max_length=256)
+    request_id: str = Field(..., min_length=1, max_length=256)
+    fingerprint: str = Field(..., min_length=64, max_length=64)
+    operation_id: Optional[str] = Field(None, min_length=1, max_length=128)
+    remark: str = Field(default="", max_length=512)
+    labels: list[str] = Field(default_factory=list)
+
+    @field_validator("account", "request_id", "fingerprint")
+    @classmethod
+    def _non_empty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("字段不能为空")
+        return cleaned
+
+    @field_validator("remark")
+    @classmethod
+    def _validate_remark(cls, value: str) -> str:
+        try:
+            return validate_friend_remark(value)
+        except NativeValidationError as exc:
+            raise ValueError(exc.detail) from exc
+
+    @field_validator("labels")
+    @classmethod
+    def _validate_labels(cls, value: list[str]) -> list[str]:
+        try:
+            return list(validate_friend_labels(value))
+        except NativeValidationError as exc:
+            raise ValueError(exc.detail) from exc
+
+
+@router.get(
+    "/api/general/friend-verifications",
+    dependencies=[Depends(local_only)],
+    summary="好友验证/陌生人验证记录",
+)
 def list_friend_verifications(
     request: Request,
     account: Optional[str] = None,
@@ -1183,24 +1462,27 @@ def list_friend_verifications(
     offset = _clamp_offset(offset)
     items: list[dict[str, Any]] = []
     usernames: list[str] = []
-    verification_details: list[tuple[dict[str, Any], bool | None]] = []
+    verification_details: list[tuple[dict[str, Any], bool | None, int, str, str]] = []
     meta: dict[str, str] = {}
     with _open_general_source(ctx, source) as conn:
         meta = _source_meta(conn)
         rows = conn.execute(
             """
-            SELECT user_name_, type_, timestamp_, encrypt_user_name_, content_, is_sender_,
+            SELECT rowid AS row_id_, user_name_, type_, timestamp_, encrypt_user_name_, content_, is_sender_,
                    ticket_, scene_, length(CAST(fmessage_detail_buf_ AS BLOB)) AS fmessage_detail_size_,
                    hex(CAST(fmessage_detail_buf_ AS BLOB)) AS fmessage_detail_hex_,
                    remark_, label_ids_
             FROM FMessageTable
-            ORDER BY timestamp_ DESC
+            ORDER BY timestamp_ DESC, rowid DESC
             """
         ).fetchall()
         for r in rows:
             user_name = _text(r["user_name_"])
             if user_name:
                 usernames.append(user_name)
+            row_id = _safe_int(r["row_id_"], 0)
+            encrypt_user_raw = _text(r["encrypt_user_name_"])
+            ticket_raw = _text(r["ticket_"])
             item = {
                 "userName": user_name,
                 "type": _safe_int(r["type_"], 0),
@@ -1214,10 +1496,12 @@ def list_friend_verifications(
                 "detailSize": _safe_int(r["fmessage_detail_size_"], 0),
                 "remark": _text(r["remark_"]),
                 "labelIds": _text(r["label_ids_"]),
+                "requestId": None,
+                "fingerprint": None,
             }
             items.append(item)
             verification_details.append(
-                (item, _parse_friend_verification_detail_expired(r["fmessage_detail_hex_"]))
+                (item, parse_friend_detail_expired(r["fmessage_detail_hex_"]), row_id, encrypt_user_raw, ticket_raw)
             )
 
     contact_memberships, contact_membership_available = (
@@ -1227,21 +1511,39 @@ def list_friend_verifications(
             usernames=usernames,
         )
     )
+    contact_rows = _load_contact_rows(resolve_account_database_dir(ctx.account_dir) / "contact.db", usernames)
     now_ts = datetime.now().timestamp()
-    for item, detail_expired in verification_details:
+    for item, detail_expired, row_id, encrypt_user_raw, ticket_raw in verification_details:
+        uname = _text(item.get("userName"))
         verification_state, is_pending = _friend_verification_state(
             is_sender=bool(item.get("isSender")),
             type_value=_safe_int(item.get("type"), 0),
             timestamp=_safe_int(item.get("timestamp"), 0),
             detail_expired=detail_expired,
-            contact_membership_available=(
-                contact_membership_available and _text(item.get("userName")) in contact_memberships
-            ),
-            contact_added=contact_memberships.get(_text(item.get("userName")), False),
+            contact_membership_available=contact_membership_available,
+            contact_added=contact_memberships.get(uname, False),
             now_ts=now_ts,
         )
         item["verificationState"] = verification_state
         item["isPending"] = is_pending
+        if is_pending and _safe_int(item.get("type"), 0) == 37 and not bool(item.get("isSender")) and uname:
+            nickname = resolve_friend_nickname(contact_rows.get(uname), uname)
+            req_id, fp = compute_row_friend_identity(
+                account=account_name,
+                row_id=row_id,
+                username=uname,
+                encrypt_user_name=encrypt_user_raw,
+                timestamp=_safe_int(item.get("timestamp"), 0),
+                nickname=nickname,
+                verification=_text(item.get("content")),
+                ticket=ticket_raw,
+                scene=_safe_int(item.get("scene"), 0),
+                remark=_text(item.get("remark")),
+                label_ids=_text(item.get("labelIds")),
+            )
+            item["requestId"] = req_id
+            item["fingerprint"] = fp
+
     if pendingOnly:
         items = [item for item in items if item.get("isPending")]
 
@@ -1256,6 +1558,145 @@ def list_friend_verifications(
     items = [item for item in items if _contains_keyword(item, q, ["userName", "content", "remark", "scene", "contact"])]
     sliced, has_more = _page(items, limit=limit, offset=offset)
     return {"status": "success", "account": account_name, "total": len(items), "hasMore": has_more, "items": sliced, **meta}
+
+
+@router.post(
+    "/api/general/friend-verifications/probe",
+    dependencies=[Depends(local_only)],
+    summary="探测原生好友通过通道（只读自检，不通过好友）",
+)
+async def probe_friend_verification_channel(
+    req: Optional[FriendVerificationProbeRequest] = Body(default=None),
+):
+    account = req.account if req is not None else None
+    report = await get_native_friend_service().probe(account=account)
+    return report.to_dict()
+
+
+@router.get(
+    "/api/general/contact-labels",
+    dependencies=[Depends(local_only)],
+    summary="获取联系人标签字典（来自本地 contact.db）",
+)
+def list_contact_labels(
+    account: Optional[str] = None,
+    source: str = Query("auto", pattern="^(auto|decrypted)$"),
+):
+    ctx = resolve_chat_account_context(account)
+    account_name = ctx.name
+    labels: list[dict[str, Any]] = []
+    meta: dict[str, str] = {}
+
+    with _open_db_source(
+        ctx,
+        source=source,
+        db_group="contact",
+        db_name="contact.db",
+        decrypted_name="contact.db",
+    ) as conn:
+        meta = _source_meta(conn)
+        try:
+            labels, _by_id, _tables = read_contact_label_catalog(
+                conn._conn,
+                require_label_table=False,
+            )
+        except ContactLabelError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail=exc.message,
+            ) from exc
+
+    return {
+        "status": "success",
+        "account": account_name,
+        "total": len(labels),
+        "labels": labels,
+        **meta,
+    }
+
+
+@router.get(
+    "/api/general/contact-labels/{label_id}/members",
+    dependencies=[Depends(local_only)],
+    summary="按稳定标签 ID 读取当前成员及可导出私聊交集（来自本地 contact.db）",
+)
+def list_contact_label_members(
+    label_id: str,
+    request: Request,
+    account: Optional[str] = None,
+    source: str = Query("auto", pattern="^(auto|decrypted)$"),
+    include_hidden: bool = Query(True),
+    include_official: bool = Query(False),
+    q: Optional[str] = Query(None),
+    chat_type: str = Query("all", pattern="^(all|singles|groups)$"),
+    limit: int = Query(200, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    normalize_data_source(source)
+    try:
+        ctx = resolve_chat_account_context(account)
+        account_dir = ctx.account_dir
+    except HTTPException as exc:
+        clean_acct = str(account or "").strip()
+        if (
+            exc.status_code == 404
+            and clean_acct
+            and clean_acct not in {".", ".."}
+            and "/" not in clean_acct
+            and "\\" not in clean_acct
+        ):
+            databases_root = (get_output_dir() / "databases").resolve()
+            candidate = (databases_root / clean_acct).resolve()
+            if candidate.parent == databases_root and candidate.is_dir():
+                account_dir = candidate
+            else:
+                raise
+        else:
+            raise
+    base_url = str(request.base_url).rstrip("/")
+    try:
+        return resolve_contact_label_members(
+            account_dir=account_dir,
+            label_id=label_id,
+            include_hidden=bool(include_hidden),
+            include_official=bool(include_official),
+            q=q,
+            chat_type=chat_type,
+            limit=limit,
+            offset=offset,
+            base_url=base_url,
+        )
+    except ContactLabelError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=exc.to_http_detail(),
+        ) from exc
+
+
+@router.post(
+    "/api/general/friend-verifications/accept",
+    dependencies=[Depends(local_only)],
+    summary="通过待处理的好友验证请求（服务端实时重读凭证）",
+)
+async def accept_friend_verification(req: FriendVerificationAcceptRequest):
+    receipt = await get_native_friend_service().accept(
+        account=req.account,
+        request_id=req.request_id,
+        fingerprint=req.fingerprint,
+        operation_id=req.operation_id,
+        remark=req.remark if "remark" in req.model_fields_set else None,
+        labels=req.labels if "labels" in req.model_fields_set else None,
+    )
+    if (
+        not isinstance(receipt, FriendAcceptReceipt)
+        or receipt.account != req.account or receipt.request_id != req.request_id
+        or not is_valid_identifier(receipt.operation_id) or not is_valid_identifier(receipt.username)
+        or (req.operation_id is not None and receipt.operation_id != req.operation_id.strip())
+        or (receipt.state != "outcome_unknown" and receipt.needs_review is not False)
+        or (receipt.state in ("confirmed_contact", "server_accepted") and receipt.error_code)
+    ):
+        raise NativeFriendOutcomeUnknownError("回执与好友验证申请不一致，请人工核对", stage="receipt.validate")
+    return receipt.to_dict()
 
 
 def _extract_weapp_summary(external_info: Any) -> dict[str, Any]:
@@ -1304,6 +1745,27 @@ def _extract_weapp_summary(external_info: Any) -> dict[str, Any]:
     }
 
 
+def _build_mini_program_item(r: sqlite3.Row) -> dict[str, Any]:
+    summary = _extract_weapp_summary(r["external_info"])
+    titles = [x.get("title", "") for x in summary.get("bindEntries", []) if x.get("title")]
+    titles.extend([x.get("title", "") for x in summary.get("wxaEntries", []) if x.get("title")])
+    return {
+        "userName": _text(r["user_name"]),
+        "type": _safe_int(r["type"], 0),
+        "brandIconUrl": _text(r["brand_icon_url"]),
+        "externalInfoSize": _blob_len(r["external_info"]),
+        "contactPackDataSize": _blob_len(r["contact_pack_data"]),
+        "wxAppOpt": _safe_int(r["wx_app_opt"], 0),
+        "headImageStatus": _text(r["head_image_status"]),
+        "appId": _text(r["app_id"]),
+        "lastUpdateTime": _safe_int(r["last_update_time"], 0),
+        "lastUpdateText": _time_text(r["last_update_time"]),
+        "versionSize": _safe_int(r["version_size"], 0),
+        "summary": summary,
+        "titles": titles[:8],
+    }
+
+
 @router.get("/api/general/mini-programs", summary="小程序/WA 联系人信息")
 def list_mini_programs(
     account: Optional[str] = None,
@@ -1316,43 +1778,144 @@ def list_mini_programs(
     account_name = ctx.name
     limit = _clamp_limit(limit)
     offset = _clamp_offset(offset)
-    items: list[dict[str, Any]] = []
+    kw = str(q or "").strip()
+    base_sql = """
+        SELECT w.user_name, w.type, w.brand_icon_url, w.external_info, w.contact_pack_data,
+               w.wx_app_opt, w.head_image_status, w.app_id,
+               a.last_update_time, length(a.version) AS version_size
+        FROM wacontact w
+        LEFT JOIN WeAppBizAttrSyncBufferTableV02 a ON a.user_name = w.user_name
+        ORDER BY COALESCE(a.last_update_time, 0) DESC, w.user_name ASC
+    """
+    sliced: list[dict[str, Any]] = []
+    total = 0
+    has_more = False
     meta: dict[str, str] = {}
     with _open_general_source(ctx, source) as conn:
         meta = _source_meta(conn)
-        rows = conn.execute(
-            """
-            SELECT w.user_name, w.type, w.brand_icon_url, w.external_info, w.contact_pack_data,
-                   w.wx_app_opt, w.head_image_status, w.app_id,
-                   a.last_update_time, length(a.version) AS version_size
-            FROM wacontact w
-            LEFT JOIN WeAppBizAttrSyncBufferTableV02 a ON a.user_name = w.user_name
-            ORDER BY COALESCE(a.last_update_time, 0) DESC, w.user_name ASC
-            """
-        ).fetchall()
-        for r in rows:
-            summary = _extract_weapp_summary(r["external_info"])
-            titles = [x.get("title", "") for x in summary.get("bindEntries", []) if x.get("title")]
-            titles.extend([x.get("title", "") for x in summary.get("wxaEntries", []) if x.get("title")])
-            item = {
-                "userName": _text(r["user_name"]),
-                "type": _safe_int(r["type"], 0),
-                "brandIconUrl": _text(r["brand_icon_url"]),
-                "externalInfoSize": _blob_len(r["external_info"]),
-                "contactPackDataSize": _blob_len(r["contact_pack_data"]),
-                "wxAppOpt": _safe_int(r["wx_app_opt"], 0),
-                "headImageStatus": _text(r["head_image_status"]),
-                "appId": _text(r["app_id"]),
-                "lastUpdateTime": _safe_int(r["last_update_time"], 0),
-                "lastUpdateText": _time_text(r["last_update_time"]),
-                "versionSize": _safe_int(r["version_size"], 0),
-                "summary": summary,
-                "titles": titles[:8],
-            }
-            if _contains_keyword(item, q, ["userName", "appId", "brandIconUrl", "titles", "summary"]):
-                items.append(item)
-    sliced, has_more = _page(items, limit=limit, offset=offset)
-    return {"status": "success", "account": account_name, "total": len(items), "hasMore": has_more, "items": sliced, **meta}
+        if not kw:
+            total = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM wacontact w
+                    LEFT JOIN WeAppBizAttrSyncBufferTableV02 a ON a.user_name = w.user_name
+                    """
+                ).fetchone()[0]
+                or 0
+            )
+            rows = conn.execute(base_sql + " LIMIT ? OFFSET ?", (limit + 1, offset)).fetchall()
+            has_more = len(rows) > limit
+            sliced = [_build_mini_program_item(r) for r in rows[:limit]]
+        else:
+            matched = 0
+            for r in conn.execute(base_sql):
+                item = _build_mini_program_item(r)
+                if not _contains_keyword(item, kw, ["userName", "appId", "brandIconUrl", "titles", "summary"]):
+                    continue
+                if offset <= matched < offset + limit:
+                    sliced.append(item)
+                matched += 1
+            total = matched
+            has_more = offset + limit < total
+    return {"status": "success", "account": account_name, "total": total, "hasMore": has_more, "items": sliced, **meta}
+
+
+def _build_finder_live_item(r: sqlite3.Row) -> dict[str, Any]:
+    finder_username = _text(r["finder_username"])
+    finder_export_id = _text(r["finder_export_id"], max_len=260)
+    live_url = _finder_live_url(finder_export_id)
+    return {
+        "kind": "live",
+        "finderLiveId": _safe_int(r["finder_live_id"], 0),
+        "finderUsername": finder_username,
+        "finderExportId": finder_export_id,
+        "liveUrl": live_url,
+        "jumpUrl": live_url,
+        "canOpenLive": bool(live_url),
+        "openLiveHint": "可通过 finder_export_id 打开直播页" if live_url else "该记录未保存 finder_export_id，无法可靠构造直播页直达链接",
+        "profileUrl": _finder_profile_url(finder_username),
+        "liveStatus": _safe_int(r["live_status"], 0),
+        "replayStatus": _safe_int(r["replay_status"], 0),
+        "chargeFlag": _safe_int(r["charge_flag"], 0),
+    }
+
+
+def _enrich_finder_live_items(
+    items: list[dict[str, Any]],
+    *,
+    ctx: Any,
+    account_name: str,
+    base_url: str,
+    data_source: str,
+    page_finder_map: dict[str, dict[str, Any]],
+    page_usernames: list[str],
+) -> None:
+    if not items:
+        return
+    sns_finder_map, sns_live_map = _load_finder_sns_maps(ctx, source=data_source)
+    finder_map: dict[str, dict[str, Any]] = dict(page_finder_map)
+    for username, identity in sns_finder_map.items():
+        finder_map[username] = _merge_finder_identity(identity, finder_map.get(username)) or identity
+
+    contact_map = _resolve_general_contacts(
+        account_dir=ctx.account_dir,
+        account_name=account_name,
+        usernames=page_usernames,
+        base_url=base_url,
+    )
+    for item in items:
+        live_info = sns_live_map.get(_safe_int(item.get("finderLiveId"), 0), {})
+        if live_info:
+            item["liveInfo"] = live_info
+            if not _text(item.get("finderUsername")) and _text(live_info.get("finderUsername")):
+                item["finderUsername"] = _text(live_info.get("finderUsername"))
+            if _text(live_info.get("desc")):
+                item["description"] = _text(live_info.get("desc"), max_len=220)
+            if _text(live_info.get("coverUrl")):
+                item["coverUrl"] = _text(live_info.get("coverUrl"))
+            if _text(live_info.get("objectId")):
+                item["objectId"] = _text(live_info.get("objectId"))
+        finder_username = _text(item.get("finderUsername"))
+        identity = finder_map.get(finder_username)
+        if not identity and live_info:
+            identity = _finder_identity_from_parts(
+                username=finder_username or _text(live_info.get("finderUsername")),
+                display_name=_text(live_info.get("nickname")),
+                avatar=_text(live_info.get("headUrl")),
+                description=_text(live_info.get("desc"), max_len=220),
+                source=_text(live_info.get("source")) or "sns.finderLive",
+            )
+        if identity:
+            item["contact"] = identity
+            if not _text(item.get("profileUrl")):
+                item["profileUrl"] = _text(identity.get("profileUrl"))
+        else:
+            _attach_contact(item, contact_map, "finderUsername", "contact")
+
+
+def _load_finder_userpage_maps(conn: Any) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    page_finder_map: dict[str, dict[str, Any]] = {}
+    usernames: list[str] = []
+    for r in conn.execute("SELECT username, extra_buffer FROM wcfinderuserpage ORDER BY username ASC").fetchall():
+        username = _text(r["username"])
+        if username:
+            usernames.append(username)
+        profile = _parse_finder_userpage_extra_buffer(r["extra_buffer"])
+        finder_username = _text(profile.get("finderUsername"))
+        if finder_username:
+            page_finder_map[finder_username] = _finder_identity_from_parts(
+                username=finder_username,
+                display_name=_text(profile.get("nickname")),
+                profile_url=_text(profile.get("profileUrl")),
+                description=_compact_parts(
+                    _text(profile.get("signature")),
+                    _text(profile.get("description")),
+                ),
+                source="general.wcfinderuserpage",
+                owner_username=username,
+            )
+    return page_finder_map, usernames
 
 
 @router.get("/api/general/finder", summary="视频号/直播缓存")
@@ -1364,74 +1927,25 @@ def list_finder_records(
     limit: int = Query(100, ge=1, le=_MAX_LIMIT),
     offset: int = Query(0, ge=0),
 ):
-    ctx, db_path = _general_context(account)
+    ctx, _db_path = _general_context(account)
     account_name = ctx.name
     limit = _clamp_limit(limit, 100)
     offset = _clamp_offset(offset)
-    usernames: list[str] = []
-    finder_usernames: list[str] = []
-    page_finder_map: dict[str, dict[str, Any]] = {}
+    kw = str(q or "").strip()
+    base_url = str(request.base_url).rstrip("/")
     meta: dict[str, str] = {}
+    counts: list[dict[str, Any]] = []
+    page_finder_map: dict[str, dict[str, Any]] = {}
+    page_usernames: list[str] = []
+
+    live_select = """
+        SELECT finder_live_id, finder_username, finder_export_id, live_status, replay_status, charge_flag
+        FROM wcfinderlivestatus
+        WHERE live_status IN (1, 2)
+        ORDER BY finder_live_id DESC
+    """
     with _open_general_source(ctx, source) as conn:
         meta = _source_meta(conn)
-        lives = []
-        for r in conn.execute(
-            """
-            SELECT finder_live_id, finder_username, finder_export_id, live_status, replay_status, charge_flag
-            FROM wcfinderlivestatus
-            WHERE live_status IN (1, 2)
-            ORDER BY finder_live_id DESC
-            """
-        ).fetchall():
-            finder_username = _text(r["finder_username"])
-            if finder_username:
-                finder_usernames.append(finder_username)
-            finder_export_id = _text(r["finder_export_id"], max_len=260)
-            live_url = _finder_live_url(finder_export_id)
-            item = {
-                "finderLiveId": _safe_int(r["finder_live_id"], 0),
-                "finderUsername": finder_username,
-                "finderExportId": finder_export_id,
-                "liveUrl": live_url,
-                "jumpUrl": live_url,
-                "canOpenLive": bool(live_url),
-                "openLiveHint": "可通过 finder_export_id 打开直播页" if live_url else "该记录未保存 finder_export_id，无法可靠构造直播页直达链接",
-                "profileUrl": _finder_profile_url(finder_username),
-                "liveStatus": _safe_int(r["live_status"], 0),
-                "replayStatus": _safe_int(r["replay_status"], 0),
-                "chargeFlag": _safe_int(r["charge_flag"], 0),
-            }
-            lives.append(item)
-
-        pages = []
-        for r in conn.execute("SELECT username, extra_buffer FROM wcfinderuserpage ORDER BY username ASC").fetchall():
-            username = _text(r["username"])
-            if username:
-                usernames.append(username)
-            profile = _parse_finder_userpage_extra_buffer(r["extra_buffer"])
-            finder_username = _text(profile.get("finderUsername"))
-            if finder_username:
-                finder_usernames.append(finder_username)
-                page_finder_map[finder_username] = _finder_identity_from_parts(
-                    username=finder_username,
-                    display_name=_text(profile.get("nickname")),
-                    profile_url=_text(profile.get("profileUrl")),
-                    description=_compact_parts(
-                        _text(profile.get("signature")),
-                        _text(profile.get("description")),
-                    ),
-                    source="general.wcfinderuserpage",
-                    owner_username=username,
-                )
-            item = {
-                "username": username,
-                "finderUsername": finder_username,
-                "profileUrl": _text(profile.get("profileUrl")),
-                "profile": profile,
-                "extraBufferSize": _blob_len(r["extra_buffer"]),
-            }
-            pages.append(item)
-
         counts = [dict(row) for row in conn.execute(
             """
             SELECT live_status AS liveStatus, replay_status AS replayStatus, charge_flag AS chargeFlag, COUNT(*) AS count
@@ -1441,66 +1955,68 @@ def list_finder_records(
             ORDER BY count DESC
             """
         ).fetchall()]
+        if not kw:
+            agg = conn.execute(
+                """
+                SELECT COUNT(*) AS total,
+                       COALESCE(SUM(
+                           CASE WHEN trim(replace(COALESCE(CAST(finder_export_id AS TEXT), ''), char(0), '')) <> ''
+                           THEN 1 ELSE 0 END
+                       ), 0) AS openable_total
+                FROM wcfinderlivestatus
+                WHERE live_status IN (1, 2)
+                """
+            ).fetchone()
+            total = int(agg["total"] or 0)
+            openable_total = int(agg["openable_total"] or 0)
+            rows = conn.execute(live_select + " LIMIT ? OFFSET ?", (limit + 1, offset)).fetchall()
+            has_more = len(rows) > limit
+            sliced = [_build_finder_live_item(r) for r in rows[:limit]]
+            if sliced:
+                page_finder_map, page_usernames = _load_finder_userpage_maps(conn)
+        else:
+            rows = conn.execute(live_select).fetchall()
+            combined = [_build_finder_live_item(r) for r in rows]
+            if combined:
+                page_finder_map, page_usernames = _load_finder_userpage_maps(conn)
 
-    sns_finder_map, sns_live_map = _load_finder_sns_maps(ctx, source=meta["dataSource"])
-    finder_map: dict[str, dict[str, Any]] = dict(page_finder_map)
-    for username, identity in sns_finder_map.items():
-        finder_map[username] = _merge_finder_identity(identity, finder_map.get(username)) or identity
+    if not kw:
+        _enrich_finder_live_items(
+            sliced,
+            ctx=ctx,
+            account_name=account_name,
+            base_url=base_url,
+            data_source=meta["dataSource"],
+            page_finder_map=page_finder_map,
+            page_usernames=page_usernames,
+        )
+        live_total = total
+    else:
+        _enrich_finder_live_items(
+            combined,
+            ctx=ctx,
+            account_name=account_name,
+            base_url=base_url,
+            data_source=meta["dataSource"],
+            page_finder_map=page_finder_map,
+            page_usernames=page_usernames,
+        )
+        combined = [
+            item for item in combined
+            if _contains_keyword(item, kw, [
+                "finderUsername", "finderExportId", "finderLiveId", "username", "contact",
+                "profile", "profileUrl", "description", "liveInfo",
+            ])
+        ]
+        total = len(combined)
+        live_total = total
+        openable_total = sum(1 for item in combined if item.get("canOpenLive"))
+        sliced, has_more = _page(combined, limit=limit, offset=offset)
 
-    combined = [{"kind": "live", **x} for x in lives]
-    contact_map = _resolve_general_contacts(
-        account_dir=ctx.account_dir,
-        account_name=account_name,
-        usernames=usernames,
-        base_url=str(request.base_url).rstrip("/"),
-    )
-    for item in combined:
-        if item.get("kind") == "live":
-            live_info = sns_live_map.get(_safe_int(item.get("finderLiveId"), 0), {})
-            if live_info:
-                item["liveInfo"] = live_info
-                if not _text(item.get("finderUsername")) and _text(live_info.get("finderUsername")):
-                    item["finderUsername"] = _text(live_info.get("finderUsername"))
-                if _text(live_info.get("desc")):
-                    item["description"] = _text(live_info.get("desc"), max_len=220)
-                if _text(live_info.get("coverUrl")):
-                    item["coverUrl"] = _text(live_info.get("coverUrl"))
-                if _text(live_info.get("objectId")):
-                    item["objectId"] = _text(live_info.get("objectId"))
-            finder_username = _text(item.get("finderUsername"))
-            identity = finder_map.get(finder_username)
-            if not identity and live_info:
-                identity = _finder_identity_from_parts(
-                    username=finder_username or _text(live_info.get("finderUsername")),
-                    display_name=_text(live_info.get("nickname")),
-                    avatar=_text(live_info.get("headUrl")),
-                    description=_text(live_info.get("desc"), max_len=220),
-                    source=_text(live_info.get("source")) or "sns.finderLive",
-                )
-            if identity:
-                item["contact"] = identity
-                if not _text(item.get("profileUrl")):
-                    item["profileUrl"] = _text(identity.get("profileUrl"))
-            else:
-                _attach_contact(item, contact_map, "finderUsername", "contact")
-    combined = [
-        item for item in combined
-        if _safe_int(item.get("liveStatus"), 0) in {1, 2}
-    ]
-    combined = [
-        item for item in combined
-        if _contains_keyword(item, q, [
-            "finderUsername", "finderExportId", "finderLiveId", "username", "contact",
-            "profile", "profileUrl", "description", "liveInfo",
-        ])
-    ]
-    live_total = sum(1 for item in combined if item.get("kind") == "live")
-    openable_total = sum(1 for item in combined if item.get("canOpenLive"))
-    sliced, has_more = _page(combined, limit=limit, offset=offset)
     return {
         "status": "success",
         "account": account_name,
-        "total": len(combined),
+        "total": total,
         "hasMore": has_more,
         "counts": counts,
         "liveTotal": live_total,
@@ -1509,6 +2025,128 @@ def list_finder_records(
         "items": sliced,
         **meta,
     }
+
+
+def _transfer_status_sql(status: str, now_ts: int) -> tuple[str, list[Any]]:
+    if status == "returned":
+        return "COALESCE(CAST(pay_sub_type AS INTEGER), 0) = 4", []
+    if status == "received":
+        return "COALESCE(CAST(pay_sub_type AS INTEGER), 0) = 3", []
+    if status == "expired":
+        return (
+            "COALESCE(CAST(pay_sub_type AS INTEGER), 0) = 2 "
+            "AND COALESCE(CAST(invalid_time AS INTEGER), 0) > 0 "
+            "AND COALESCE(CAST(invalid_time AS INTEGER), 0) <= ?",
+            [now_ts],
+        )
+    if status == "pending":
+        return (
+            "COALESCE(CAST(pay_sub_type AS INTEGER), 0) = 2 "
+            "AND (COALESCE(CAST(invalid_time AS INTEGER), 0) <= 0 "
+            "OR COALESCE(CAST(invalid_time AS INTEGER), 0) > ?)",
+            [now_ts],
+        )
+    if status == "unknown":
+        return "COALESCE(CAST(pay_sub_type AS INTEGER), 0) NOT IN (2, 3, 4)", []
+    return "", []
+
+
+def _lookup_redpacket_create_times(
+    account_dir: Path,
+    pairs: list[tuple[str, int]],
+) -> dict[tuple[str, int], int]:
+    """Fetch only integer create_time for red-packet rows so SQLite UNION ALL can order without XML parsing."""
+    grouped: dict[str, set[int]] = {}
+    for session_name, server_id in pairs:
+        u = _text(session_name)
+        sid = _safe_int(server_id, 0)
+        if u and sid > 0:
+            grouped.setdefault(u, set()).add(sid)
+    if not grouped:
+        return {}
+
+    pending = {(u, sid) for u, sids in grouped.items() for sid in sids}
+    out: dict[tuple[str, int], int] = {}
+    for db_path in _iter_message_db_paths(account_dir):
+        if not pending:
+            break
+        with closing(open_sqlite_readonly(db_path)) as conn:
+            conn.text_factory = lambda b: b.decode("utf-8", "replace")
+            lower_to_actual: dict[str, str] = {}
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+                name = _text(row[0])
+                if name:
+                    lower_to_actual[name.lower()] = name
+            for username, sids in grouped.items():
+                wanted = [sid for sid in sids if (username, sid) in pending]
+                if not wanted:
+                    continue
+                table_name = _resolve_msg_table_name_by_map(lower_to_actual, username)
+                if not table_name:
+                    continue
+                quoted_table = _quote_ident(table_name)
+                for chunk_start in range(0, len(wanted), 500):
+                    chunk = [_sqlite_int_param(sid) for sid in wanted[chunk_start:chunk_start + 500]]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT server_id, create_time FROM {quoted_table} WHERE server_id IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                    for r_sid, r_ct in rows:
+                        sid_i = _safe_int(r_sid, 0)
+                        ct_i = _safe_int(r_ct, 0)
+                        if (username, sid_i) in pending:
+                            out[(username, sid_i)] = ct_i
+                            pending.discard((username, sid_i))
+    return out
+
+
+def _build_payment_item(r: sqlite3.Row, *, now_ts: int) -> tuple[dict[str, Any], list[str]]:
+    if r["kind"] == "transfer":
+        session_name = _text(r["session_name"])
+        pay_receiver = _text(r["pay_receiver"])
+        pay_payer = _text(r["pay_payer"])
+        item = {
+            "kind": "transfer",
+            "transferId": _text(r["transfer_id"]),
+            "transactionId": _text(r["transcation_id"]),
+            "messageServerId": _json_safe_int(r["message_server_id"], 0),
+            "secondMessageServerId": _json_safe_int(r["second_message_server_id"], 0),
+            "sessionName": session_name,
+            "paySubType": _safe_int(r["pay_sub_type"], 0),
+            "payReceiver": pay_receiver,
+            "payPayer": pay_payer,
+            "beginTransferTime": _safe_int(r["begin_transfer_time"], 0),
+            "beginTransferTimeText": _time_text(r["begin_transfer_time"]),
+            "lastModifiedTime": _safe_int(r["last_modified_time"], 0),
+            "lastModifiedTimeText": _time_text(r["last_modified_time"]),
+            "invalidTime": _safe_int(r["invalid_time"], 0),
+            "invalidTimeText": _time_text(r["invalid_time"]),
+            "lastUpdateTime": _safe_int(r["last_update_time"], 0),
+            "lastUpdateTimeText": _time_text(r["last_update_time"]),
+            "delayConfirmFlag": _safe_int(r["delay_confirm_flag"], 0),
+            "bubbleClickedFlag": r["bubble_clicked_flag"] if r["bubble_clicked_flag"] is not None else None,
+            "sortTime": _safe_int(r["sort_time"], 0),
+        }
+        _apply_transfer_table_state(item, now_ts=now_ts)
+        return item, [session_name, pay_receiver, pay_payer]
+
+    session_name = _text(r["session_name"])
+    sender_user_name = _text(r["sender_user_name"])
+    item = {
+        "kind": "redpacket",
+        "messageServerId": _json_safe_int(r["message_server_id"], 0),
+        "sessionName": session_name,
+        "senderUserName": sender_user_name,
+        "nativeUrl": _text(r["native_url"], max_len=260),
+        "sendId": _text(r["send_id"]),
+        "sceneId": _safe_int(r["scene_id"], 0),
+        "hbStatus": _safe_int(r["hb_status"], 0),
+        "hbType": _safe_int(r["hb_type"], 0),
+        "receiveStatus": _safe_int(r["receive_status"], 0),
+        "sortTime": _safe_int(r["sort_time"], 0),
+    }
+    return item, [session_name, sender_user_name]
 
 
 @router.get("/api/general/payments", summary="转账和红包记录")
@@ -1524,133 +2162,199 @@ def list_payment_records(
 ):
     if not isinstance(status, str) or status not in {"all", "pending", "received", "returned", "expired", "unknown"}:
         status = "all"
-    ctx, db_path = _general_context(account)
+    ctx, _db_path = _general_context(account)
     account_name = ctx.name
     limit = _clamp_limit(limit, 120)
     offset = _clamp_offset(offset)
-    items: list[dict[str, Any]] = []
-    usernames: list[str] = []
+    kw = str(q or "").strip()
+    now_ts = int(datetime.now().timestamp())
+    include_transfer = kind in {"all", "transfer"}
+    include_redpacket = kind in {"all", "redpacket"} and status == "all"
     stats: dict[str, Any] = {}
     meta: dict[str, str] = {}
-    with _open_general_source(ctx, source) as conn:
-        meta = _source_meta(conn)
-        if kind in {"all", "transfer"}:
-            for r in conn.execute(
-                """
-                SELECT transfer_id, transcation_id, message_server_id, second_message_server_id,
-                       session_name, pay_sub_type, pay_receiver, pay_payer, begin_transfer_time,
-                       last_modified_time, invalid_time, last_update_time, delay_confirm_flag, bubble_clicked_flag
-                FROM transferTable
-                ORDER BY begin_transfer_time DESC
-                """
-            ).fetchall():
-                session_name = _text(r["session_name"])
-                pay_receiver = _text(r["pay_receiver"])
-                pay_payer = _text(r["pay_payer"])
-                usernames.extend([session_name, pay_receiver, pay_payer])
-                item = {
-                    "kind": "transfer",
-                    "transferId": _text(r["transfer_id"]),
-                    "transactionId": _text(r["transcation_id"]),
-                    "messageServerId": _safe_int(r["message_server_id"], 0),
-                    "secondMessageServerId": _safe_int(r["second_message_server_id"], 0),
-                    "sessionName": session_name,
-                    "paySubType": _safe_int(r["pay_sub_type"], 0),
-                    "payReceiver": pay_receiver,
-                    "payPayer": pay_payer,
-                    "beginTransferTime": _safe_int(r["begin_transfer_time"], 0),
-                    "beginTransferTimeText": _time_text(r["begin_transfer_time"]),
-                    "lastModifiedTime": _safe_int(r["last_modified_time"], 0),
-                    "lastModifiedTimeText": _time_text(r["last_modified_time"]),
-                    "invalidTime": _safe_int(r["invalid_time"], 0),
-                    "invalidTimeText": _time_text(r["invalid_time"]),
-                    "lastUpdateTime": _safe_int(r["last_update_time"], 0),
-                    "lastUpdateTimeText": _time_text(r["last_update_time"]),
-                    "delayConfirmFlag": _safe_int(r["delay_confirm_flag"], 0),
-                    "bubbleClickedFlag": r["bubble_clicked_flag"] if r["bubble_clicked_flag"] is not None else None,
-                    "sortTime": _safe_int(r["begin_transfer_time"], 0),
-                }
-                items.append(item)
-        if kind in {"all", "redpacket"}:
-            for r in conn.execute(
-                """
-                SELECT message_server_id, session_name, sender_user_name, native_url, send_id,
-                       scene_id, hb_status, hb_type, receive_status
-                FROM redEnvelopeTable
-                ORDER BY message_server_id DESC
-                """
-            ).fetchall():
-                session_name = _text(r["session_name"])
-                sender_user_name = _text(r["sender_user_name"])
-                usernames.extend([session_name, sender_user_name])
-                item = {
-                    "kind": "redpacket",
-                    "messageServerId": _safe_int(r["message_server_id"], 0),
-                    "sessionName": session_name,
-                    "senderUserName": sender_user_name,
-                    "nativeUrl": _text(r["native_url"], max_len=260),
-                    "sendId": _text(r["send_id"]),
-                    "sceneId": _safe_int(r["scene_id"], 0),
-                    "hbStatus": _safe_int(r["hb_status"], 0),
-                    "hbType": _safe_int(r["hb_type"], 0),
-                    "receiveStatus": _safe_int(r["receive_status"], 0),
-                    "sortTime": 0,
-                }
-                items.append(item)
-        try:
-            stats["transferCount"] = int(conn.execute("SELECT COUNT(*) FROM transferTable").fetchone()[0] or 0)
-            stats["redPacketCount"] = int(conn.execute("SELECT COUNT(*) FROM redEnvelopeTable").fetchone()[0] or 0)
-            stats["transferSessions"] = int(conn.execute("SELECT COUNT(DISTINCT session_name) FROM transferTable").fetchone()[0] or 0)
-            stats["redPacketSessions"] = int(conn.execute("SELECT COUNT(DISTINCT session_name) FROM redEnvelopeTable").fetchone()[0] or 0)
-        except Exception:
-            pass
-    contact_map = _resolve_general_contacts(
-        account_dir=ctx.account_dir,
-        account_name=account_name,
-        usernames=usernames,
-        base_url=str(request.base_url).rstrip("/"),
-    )
-    for item in items:
-        _attach_contact(item, contact_map, "sessionName", "sessionContact")
-        if item.get("kind") == "transfer":
-            _attach_contact(item, contact_map, "payPayer", "payerContact")
-            _attach_contact(item, contact_map, "payReceiver", "receiverContact")
-        else:
-            _attach_contact(item, contact_map, "senderUserName", "senderContact")
-    now_ts = int(datetime.now().timestamp())
-    for item in items:
-        if item.get("kind") == "transfer":
-            _apply_transfer_table_state(item, now_ts=now_ts)
-    items = [
-        item for item in items
-        if _contains_keyword(
-            item,
-            q,
-            [
-                "transferId", "transactionId", "sessionName", "payReceiver", "payPayer",
-                "senderUserName", "sendId", "nativeUrl", "sessionContact", "payerContact",
-                "receiverContact", "senderContact",
-            ],
+    items: list[dict[str, Any]] = []
+    usernames: list[str] = []
+    total = 0
+    has_more = False
+
+    with account_work(ctx.account_dir):
+        generation = snapshot_generation(ctx.account_dir)
+        with _open_general_source(ctx, source) as conn:
+            meta = _source_meta(conn)
+            try:
+                stats["transferCount"] = int(conn.execute("SELECT COUNT(*) FROM transferTable").fetchone()[0] or 0)
+                stats["redPacketCount"] = int(conn.execute("SELECT COUNT(*) FROM redEnvelopeTable").fetchone()[0] or 0)
+                stats["transferSessions"] = int(conn.execute("SELECT COUNT(DISTINCT session_name) FROM transferTable").fetchone()[0] or 0)
+                stats["redPacketSessions"] = int(conn.execute("SELECT COUNT(DISTINCT session_name) FROM redEnvelopeTable").fetchone()[0] or 0)
+            except sqlite3.Error as exc:
+                logger.warning("Failed to query payment summary stats for account=%s: %s", ctx.name, exc)
+
+            arms: list[str] = []
+            arm_params: list[Any] = []
+            count_total = 0
+
+            if include_transfer:
+                st_clause, st_params = _transfer_status_sql(status, now_ts)
+                where_sql = f"WHERE {st_clause}" if st_clause else ""
+                if not kw:
+                    count_total += int(conn.execute(f"SELECT COUNT(*) FROM transferTable {where_sql}", st_params).fetchone()[0] or 0)
+                arms.append(
+                    f"""
+                    SELECT 'transfer' AS kind,
+                           COALESCE(CAST(begin_transfer_time AS INTEGER), 0) AS sort_time,
+                           COALESCE(CAST(message_server_id AS INTEGER), 0) AS sort_server_id,
+                           transfer_id, transcation_id, message_server_id, second_message_server_id,
+                           session_name, pay_sub_type, pay_receiver, pay_payer, begin_transfer_time,
+                           last_modified_time, invalid_time, last_update_time, delay_confirm_flag, bubble_clicked_flag,
+                           NULL AS sender_user_name, NULL AS native_url, NULL AS send_id,
+                           NULL AS scene_id, NULL AS hb_status, NULL AS hb_type, NULL AS receive_status
+                    FROM transferTable
+                    {where_sql}
+                    """
+                )
+                arm_params.extend(st_params)
+
+            if include_redpacket:
+                rp_pairs = [
+                    (_text(r[0]), _safe_int(r[1], 0))
+                    for r in conn.execute("SELECT session_name, message_server_id FROM redEnvelopeTable").fetchall()
+                ]
+                if not kw:
+                    count_total += len(rp_pairs)
+                conn.execute(
+                    "CREATE TEMP TABLE IF NOT EXISTS _general_rp_times("
+                    "session_name TEXT NOT NULL, server_id TEXT NOT NULL, create_time INTEGER NOT NULL, "
+                    "PRIMARY KEY(session_name, server_id)) WITHOUT ROWID"
+                )
+                conn.execute("DELETE FROM _general_rp_times")
+                if rp_pairs:
+                    rp_times = _lookup_redpacket_create_times(ctx.account_dir, rp_pairs)
+                    if rp_times:
+                        conn.executemany(
+                            "INSERT OR REPLACE INTO _general_rp_times VALUES(?,?,?)",
+                            [(u, str(sid), ct) for (u, sid), ct in rp_times.items() if ct > 0],
+                        )
+                arms.append(
+                    """
+                    SELECT 'redpacket' AS kind,
+                           COALESCE(t.create_time, 0) AS sort_time,
+                           COALESCE(CAST(r.message_server_id AS INTEGER), 0) AS sort_server_id,
+                           NULL AS transfer_id, NULL AS transcation_id, r.message_server_id, NULL AS second_message_server_id,
+                           r.session_name, NULL AS pay_sub_type, NULL AS pay_receiver, NULL AS pay_payer, NULL AS begin_transfer_time,
+                           NULL AS last_modified_time, NULL AS invalid_time, NULL AS last_update_time, NULL AS delay_confirm_flag,
+                           NULL AS bubble_clicked_flag,
+                           r.sender_user_name, r.native_url, r.send_id,
+                           r.scene_id, r.hb_status, r.hb_type, r.receive_status
+                    FROM redEnvelopeTable r
+                    LEFT JOIN temp._general_rp_times t
+                      ON t.session_name = trim(replace(COALESCE(CAST(r.session_name AS TEXT), ''), char(0), ''))
+                     AND t.server_id = trim(replace(COALESCE(CAST(r.message_server_id AS TEXT), ''), char(0), ''))
+                    """
+                )
+
+            if arms:
+                union_sql = (
+                    "SELECT * FROM ("
+                    + " UNION ALL ".join(arms)
+                    + ") ORDER BY sort_time DESC, sort_server_id DESC"
+                )
+                if not kw:
+                    rows = conn.execute(union_sql + " LIMIT ? OFFSET ?", [*arm_params, limit + 1, offset]).fetchall()
+                    has_more = len(rows) > limit
+                    total = count_total
+                    for r in rows[:limit]:
+                        item, names = _build_payment_item(r, now_ts=now_ts)
+                        items.append(item)
+                        usernames.extend(names)
+                else:
+                    for r in conn.execute(union_sql, arm_params).fetchall():
+                        item, names = _build_payment_item(r, now_ts=now_ts)
+                        items.append(item)
+                        usernames.extend(names)
+
+        contact_map = _resolve_general_contacts(
+            account_dir=ctx.account_dir,
+            account_name=account_name,
+            usernames=usernames,
+            base_url=str(request.base_url).rstrip("/"),
         )
-    ]
-    if status != "all":
-        items = [
-            item for item in items
-            if item.get("kind") == "transfer" and item.get("transferState") == status
-        ]
-    _hydrate_and_sort_payment_items(
-        ctx.account_dir,
-        items,
-        source=meta["dataSource"],
-    )
-    sliced, has_more = _page(items, limit=limit, offset=offset)
-    visible_transfers = [item for item in sliced if item.get("kind") == "transfer"]
-    _attach_payment_message_details(
-        ctx.account_dir,
-        visible_transfers,
-        source=meta["dataSource"],
-    )
-    return {"status": "success", "account": account_name, "total": len(items), "hasMore": has_more, "stats": stats, "items": sliced, **meta}
+        for item in items:
+            _attach_contact(item, contact_map, "sessionName", "sessionContact")
+            if item.get("kind") == "transfer":
+                _attach_contact(item, contact_map, "payPayer", "payerContact")
+                _attach_contact(item, contact_map, "payReceiver", "receiverContact")
+            else:
+                _attach_contact(item, contact_map, "senderUserName", "senderContact")
+
+        if kw:
+            items = [
+                item for item in items
+                if _contains_keyword(
+                    item,
+                    kw,
+                    [
+                        "transferId", "transactionId", "messageServerId", "secondMessageServerId",
+                        "sessionName", "payReceiver", "payPayer",
+                        "senderUserName", "sendId", "nativeUrl", "sessionContact", "payerContact",
+                        "receiverContact", "senderContact",
+                    ],
+                )
+            ]
+            total = len(items)
+            sliced, has_more = _page(items, limit=limit, offset=offset)
+        else:
+            sliced = items
+
+        _attach_payment_message_details(
+            ctx.account_dir,
+            sliced,
+            source=meta["dataSource"],
+        )
+    return {
+        "status": "success",
+        "account": account_name,
+        "snapshotGeneration": generation,
+        "total": total,
+        "hasMore": has_more,
+        "stats": stats,
+        "items": sliced,
+        **meta,
+    }
+
+
+def _build_revoke_item(r: sqlite3.Row) -> tuple[dict[str, Any], str]:
+    if r["kind"] == "batch":
+        session_name = _text(r["session_name"])
+        return {
+            "kind": "batch",
+            "recordType": "batch_revoke_candidate",
+            "recordTypeLabel": "可批量撤回缓存",
+            "semantic": "revokebatchmessage 记录的是本机发送消息的批量撤回候选/索引，不等同于已经撤回。",
+            "isActualRevoke": False,
+            "localId": _safe_int(r["local_id"], 0),
+            "batchId": _safe_int(r["batch_id"], 0),
+            "msgUniqueId": _text(r["msg_unique_id"]),
+            "sessionName": session_name,
+            "msgLocalId": _safe_int(r["msg_local_id"], 0),
+            "msgCreateTime": _safe_int(r["msg_create_time"], 0),
+            "msgCreateTimeText": _time_text(r["msg_create_time"]),
+        }, session_name
+
+    to_user_name = _text(r["to_user_name"])
+    return {
+        "kind": "single",
+        "recordType": "actual_revoke",
+        "recordTypeLabel": "已撤回",
+        "semantic": "revokemessage 记录实际撤回通知。",
+        "isActualRevoke": True,
+        "toUserName": to_user_name,
+        "svrId": _json_safe_int(r["svr_id"], 0),
+        "messageType": _safe_int(r["message_type"], 0),
+        "revokeTime": _safe_int(r["revoke_time"], 0),
+        "revokeTimeText": _time_text(r["revoke_time"]),
+        "content": _text(r["content"], max_len=320),
+        "atUserList": _text(r["at_user_list"], max_len=320),
+    }, to_user_name
 
 
 @router.get("/api/general/revokes", summary="撤回/可撤回缓存")
@@ -1662,93 +2366,101 @@ def list_revoke_records(
     limit: int = Query(100, ge=1, le=_MAX_LIMIT),
     offset: int = Query(0, ge=0),
 ):
-    ctx, db_path = _general_context(account)
+    ctx, _db_path = _general_context(account)
     account_name = ctx.name
     limit = _clamp_limit(limit, 100)
     offset = _clamp_offset(offset)
+    kw = str(q or "").strip()
     items: list[dict[str, Any]] = []
     usernames: list[str] = []
     meta: dict[str, str] = {}
-    with _open_general_source(ctx, source) as conn:
-        meta = _source_meta(conn)
-        for r in conn.execute(
-            """
-            SELECT local_id, batch_id, msg_unique_id, session_name, msg_local_id, msg_create_time
+    total = actual_total = candidate_total = 0
+    has_more = False
+
+    union_sql = """
+        SELECT kind, sort_time, tie_id,
+               local_id, batch_id, msg_unique_id, session_name, msg_local_id, msg_create_time,
+               to_user_name, svr_id, message_type, revoke_time, content, at_user_list
+        FROM (
+            SELECT 'batch' AS kind,
+                   COALESCE(CAST(msg_create_time AS INTEGER), 0) AS sort_time,
+                   COALESCE(CAST(local_id AS INTEGER), 0) AS tie_id,
+                   local_id, batch_id, msg_unique_id, session_name, msg_local_id, msg_create_time,
+                   NULL AS to_user_name, NULL AS svr_id, NULL AS message_type,
+                   NULL AS revoke_time, NULL AS content, NULL AS at_user_list
             FROM revokebatchmessage
-            ORDER BY msg_create_time DESC, local_id DESC
-            """
-        ).fetchall():
-            session_name = _text(r["session_name"])
-            if session_name:
-                usernames.append(session_name)
-            item = {
-                "kind": "batch",
-                "recordType": "batch_revoke_candidate",
-                "recordTypeLabel": "可批量撤回缓存",
-                "semantic": "revokebatchmessage 记录的是本机发送消息的批量撤回候选/索引，不等同于已经撤回。",
-                "isActualRevoke": False,
-                "localId": _safe_int(r["local_id"], 0),
-                "batchId": _safe_int(r["batch_id"], 0),
-                "msgUniqueId": _text(r["msg_unique_id"]),
-                "sessionName": session_name,
-                "msgLocalId": _safe_int(r["msg_local_id"], 0),
-                "msgCreateTime": _safe_int(r["msg_create_time"], 0),
-                "msgCreateTimeText": _time_text(r["msg_create_time"]),
-            }
-            items.append(item)
-        for r in conn.execute(
-            """
-            SELECT to_user_name, svr_id, message_type, revoke_time, content, at_user_list
+            UNION ALL
+            SELECT 'single' AS kind,
+                   COALESCE(CAST(revoke_time AS INTEGER), 0) AS sort_time,
+                   COALESCE(CAST(svr_id AS INTEGER), 0) AS tie_id,
+                   NULL AS local_id, NULL AS batch_id, NULL AS msg_unique_id,
+                   NULL AS session_name, NULL AS msg_local_id, NULL AS msg_create_time,
+                   to_user_name, svr_id, message_type, revoke_time, content, at_user_list
             FROM revokemessage
-            ORDER BY revoke_time DESC
-            """
-        ).fetchall():
-            to_user_name = _text(r["to_user_name"])
-            if to_user_name:
-                usernames.append(to_user_name)
-            item = {
-                "kind": "single",
-                "recordType": "actual_revoke",
-                "recordTypeLabel": "已撤回",
-                "semantic": "revokemessage 记录实际撤回通知。",
-                "isActualRevoke": True,
-                "toUserName": to_user_name,
-                "svrId": _safe_int(r["svr_id"], 0),
-                "messageType": _safe_int(r["message_type"], 0),
-                "revokeTime": _safe_int(r["revoke_time"], 0),
-                "revokeTimeText": _time_text(r["revoke_time"]),
-                "content": _text(r["content"], max_len=320),
-                "atUserList": _text(r["at_user_list"], max_len=320),
-            }
-            items.append(item)
-    contact_map = _resolve_general_contacts(
-        account_dir=ctx.account_dir,
-        account_name=account_name,
-        usernames=usernames,
-        base_url=str(request.base_url).rstrip("/"),
-    )
-    for item in items:
-        if item.get("kind") == "batch":
-            _attach_contact(item, contact_map, "sessionName", "sessionContact")
-        else:
-            _attach_contact(item, contact_map, "toUserName", "sessionContact")
-    items = [
-        item for item in items
-        if _contains_keyword(
-            item,
-            q,
-            ["msgUniqueId", "sessionName", "batchId", "msgLocalId", "toUserName", "svrId", "content", "atUserList", "sessionContact"],
         )
-    ]
-    items.sort(key=lambda x: _safe_int(x.get("msgCreateTime") or x.get("revokeTime"), 0), reverse=True)
-    sliced, has_more = _page(items, limit=limit, offset=offset)
-    _attach_revoke_message_details(ctx.account_dir, sliced, source=meta["dataSource"])
-    actual_total = sum(1 for item in items if item.get("isActualRevoke"))
-    candidate_total = sum(1 for item in items if item.get("recordType") == "batch_revoke_candidate")
+        ORDER BY sort_time DESC, CASE kind WHEN 'batch' THEN 0 ELSE 1 END ASC, tie_id DESC
+    """
+    with account_work(ctx.account_dir):
+        generation = snapshot_generation(ctx.account_dir)
+        with _open_general_source(ctx, source) as conn:
+            meta = _source_meta(conn)
+            if not kw:
+                candidate_total = int(conn.execute("SELECT COUNT(*) FROM revokebatchmessage").fetchone()[0] or 0)
+                actual_total = int(conn.execute("SELECT COUNT(*) FROM revokemessage").fetchone()[0] or 0)
+                total = candidate_total + actual_total
+                rows = conn.execute(union_sql + " LIMIT ? OFFSET ?", (limit + 1, offset)).fetchall()
+                has_more = len(rows) > limit
+                for r in rows[:limit]:
+                    item, uname = _build_revoke_item(r)
+                    items.append(item)
+                    if uname:
+                        usernames.append(uname)
+            else:
+                for r in conn.execute(union_sql).fetchall():
+                    item, uname = _build_revoke_item(r)
+                    items.append(item)
+                    if uname:
+                        usernames.append(uname)
+
+        contact_map = _resolve_general_contacts(
+            account_dir=ctx.account_dir,
+            account_name=account_name,
+            usernames=usernames,
+            base_url=str(request.base_url).rstrip("/"),
+        )
+        for item in items:
+            if item.get("kind") == "batch":
+                _attach_contact(item, contact_map, "sessionName", "sessionContact")
+            else:
+                _attach_contact(item, contact_map, "toUserName", "sessionContact")
+
+        if kw:
+            items = [
+                item for item in items
+                if _contains_keyword(
+                    item,
+                    kw,
+                    ["msgUniqueId", "sessionName", "batchId", "msgLocalId", "toUserName", "svrId", "content", "atUserList", "sessionContact"],
+                )
+            ]
+            total = len(items)
+            actual_total = sum(1 for item in items if item.get("isActualRevoke"))
+            candidate_total = sum(1 for item in items if item.get("recordType") == "batch_revoke_candidate")
+            sliced, has_more = _page(items, limit=limit, offset=offset)
+        else:
+            sliced = items
+
+        _attach_revoke_message_details(
+            ctx.account_dir,
+            sliced,
+            account_name=account_name,
+            source=meta["dataSource"],
+        )
     return {
         "status": "success",
         "account": account_name,
-        "total": len(items),
+        "snapshotGeneration": generation,
+        "total": total,
         "actualTotal": actual_total,
         "candidateTotal": candidate_total,
         "hasMore": has_more,

@@ -107,6 +107,11 @@ def init_anti_revoke_db(db_path: Path) -> None:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_revoked_is_revoked ON revoked_messages(account, username, is_revoked)"
             )
+            # Chat refresh reads confirmed originals across current and legacy account labels.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_revoked_confirmed ON revoked_messages(is_revoked) "
+                "WHERE is_revoked = 1 AND local_type != 10000"
+            )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_revoked_create_time ON revoked_messages(account, username, create_time)"
             )

@@ -13,7 +13,11 @@ const contacts = [{ username: 'wxid_teamlead', name: '周明' }, { username: 'pr
 const source = { source:'aaaaaaaaaaaaaaaaaaaaaaaa', username:'project@chatroom', anchor:'message-plan', name:'产品项目群', sender:'周明', time:1791181800, text:'这周先确认排期和验收标准，下周三再一起核对进展。' }
 const answer = `最近的项目讨论有两件事需要跟进：\n\n1. **确认排期和验收标准**，目前还没有最终结论。\n2. **下周三核对进展**，群里已经提过这个安排。[[${source.source}]]\n\n可以继续查找具体负责人，或缩小到项目群核对上下文。`
 const clone = value => structuredClone(value)
-let threads = [], runs = {}, selectedModel = { profile_id:'fixture', model_id:'Qwen3.5', reasoning_effort:'medium' }, callback
+import { agentModelFixture } from './agent-routing'
+let threads = [], runs = {}, callback
+const models = agentModelFixture([{ id:'fixture', name:'合成本地服务', model:'Qwen3.5', saved_models:['合成备用模型'],
+  model_metadata:{reasoning_controls:{efforts:['low','medium','high']}} }],
+  { profile_id:'fixture', model_id:'Qwen3.5', reasoning_effort:'medium' })
 const baseRun = (status, id = 'sample-run', threadId = 'sample-thread') => ({ id, thread_id:threadId, account:account.value, version:1, status, stage:'正在查找相关聊天记录', stage_started_at:Date.now()/1000-5, segment_started:Date.now()/1000-8, elapsed_seconds:8, updated_at:Date.now()/1000, timeline:status === 'running' ? [] : [{id:'searched',kind:'tool',seq:1,revision:1,status:'completed',text:'查找项目待办',action:'search_messages',query:'排期 验收',username:'project@chatroom',started_at:1,finished_at:3,result:{returned:12,retrieval_mode:'hybrid'}}], answer:status === 'completed' ? answer : '', citations:[source], references:[], read_count:12, usage:{input_tokens:2400,output_tokens:350}, context_budget:{used:3600,input_capacity:60000,percent:6,description:'合成验收预算'}, ...(status === 'failed' ? {error:'示例错误：本地模型服务连接失败。请检查服务后重试。',can_resume:true} : {}) })
 const reset = value => {
   scenario.value = value; callback = null; located.value = null
@@ -29,10 +33,8 @@ globalThis.useSettingsDialog = () => ({ openDialog: () => { located.value = { te
 globalThis.useAiApi = () => ({
   agentEvents: (activeAccount, receive, ready) => { callback = receive; queueMicrotask(() => ready?.({reconnected:false})); return () => { if (callback === receive) callback = null } },
   request: async (path, options = {}) => {
-    if (path === '/settings') return { selected_model:selectedModel, profiles:[{id:'fixture',name:'合成本地服务',model:'Qwen3.5',model_metadata:{reasoning_controls:{efforts:['low','medium','high']}}}] }
-    if (path === '/selected-model') { selectedModel = clone(options.body); return selectedModel }
+    if (['/settings', '/settings/preview', '/permissions'].includes(path)) return models(path, options)
     if (path.includes('/model-capabilities')) return {metadata:{reasoning_controls:{efforts:['low','medium','high']}}}
-    if (path.endsWith('/models')) return {model_details:[{id:'Qwen3.5'},{id:'合成备用模型'}]}
     if (path === '/conversations') return clone(contacts)
     if (path === '/agent/threads') {
       if (options.method === 'POST') { const item = {id:crypto.randomUUID(),...options.body,title:'新的对话',messages:[],latest_run:''}; threads.unshift(item); return clone(item) }

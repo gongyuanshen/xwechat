@@ -138,6 +138,19 @@
 
           <!-- 搜索输入区域（整合所有筛选条件） -->
           <div class="search-sidebar-input-section">
+            <div v-if="selectedContact" class="mb-2 flex flex-wrap items-center gap-2 text-xs" role="group" aria-label="浏览本会话">
+              <span>浏览本会话</span>
+              <button type="button" class="search-session-type-btn" :disabled="isLoadingMessages" @click="toggleTimeSidebar">按日期定位</button>
+              <select
+                v-model="messageTypeFilter"
+                class="message-filter-select"
+                aria-label="筛选本会话消息类型"
+                :disabled="isLoadingMessages || searchContext.active"
+                :title="searchContext.active ? '上下文模式下暂不可筛选' : '筛选本会话消息类型'"
+              >
+                <option v-for="opt in messageTypeFilterOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+              </select>
+            </div>
             <div class="search-session-type-row" role="group" aria-label="搜索方式">
               <button type="button" class="search-session-type-btn" :class="{'search-session-type-btn-active':messageSearchMode==='keyword'}" @click="changeSearchMode('keyword')">关键词</button>
               <button type="button" class="search-session-type-btn" :class="{'search-session-type-btn-active':messageSearchMode==='hybrid'}" @click="changeSearchMode('hybrid')">智能搜索</button>
@@ -180,9 +193,9 @@
                 :class="{ 'privacy-blur': privacyMode }"
                 @focus="searchInputFocused = true"
                 @blur="searchInputFocused = false"
-                @keydown.enter.exact.prevent="runMessageSearch({ reset: true, source: 'input-enter' })"
-                @keydown.enter.shift.prevent="onSearchPrev"
-                @keydown.escape="closeMessageSearch('input-escape')"
+                @keydown.enter.exact="onMessageSearchInputEnter($event, false)"
+                @keydown.enter.shift="onMessageSearchInputEnter($event, true)"
+                @keydown.escape="onMessageSearchInputEscape($event)"
               />
 
               <!-- 清除按钮 -->
@@ -379,7 +392,7 @@
           </div>
 
           <!-- 搜索历史 -->
-          <SavedSearches :account="selectedAccount" :range-days="messageSearchRangeDays" :get-criteria="getSavedSearchCriteria" :apply-criteria="applySavedSearch" />
+          <AsyncSavedSearches :account="selectedAccount" :range-days="messageSearchRangeDays" :get-criteria="getSavedSearchCriteria" :apply-criteria="applySavedSearch" />
           <p v-if="savedSearchFixedBounds && (savedSearchFixedBounds.start_time !== null || savedSearchFixedBounds.end_time !== null)" class="mx-3 my-1 text-xs text-[var(--app-text-secondary)]">已应用保存时的固定起止时间；修改日期后按所选日期搜索。</p>
           <div v-if="!messageSearchHasCriteria && searchHistory.length > 0" class="search-sidebar-history">
             <div class="sidebar-section-header">
@@ -429,6 +442,9 @@
               <div v-if="messageSearchBackendStatus !== 'index_building' && messageSearchIndexText" class="sidebar-status-detail mt-0.5">
                 {{ messageSearchIndexText }}
               </div>
+              <button v-if="minutesSearchCount" type="button" class="sidebar-index-btn mt-1.5" @click="$emit('open-search-minutes')">
+                生成已加载的前 {{ minutesSearchCount }} 条结果纪要
+              </button>
             </div>
           </div>
 
@@ -445,7 +461,7 @@
                 @click="onSearchHitClick(hit, idx, $event)"
               >
                 <div class="sidebar-result-row">
-                  <div class="sidebar-result-avatar" :class="{ 'privacy-blur': privacyMode }">
+                  <div class="sidebar-result-avatar" :class="{ 'privacy-blur': isSearchHitBlurred(hit) }">
                     <img
                       v-if="getMessageSearchHitAvatarUrl(hit)"
                       :src="getMessageSearchHitAvatarUrl(hit)"
@@ -456,7 +472,7 @@
                       {{ getMessageSearchHitAvatarInitial(hit) }}
                     </div>
                   </div>
-                  <div class="sidebar-result-body" :class="{ 'privacy-blur': privacyMode }">
+                  <div class="sidebar-result-body" :class="{ 'privacy-blur': isSearchHitBlurred(hit) }">
                     <div class="sidebar-result-header">
                       <span v-if="messageSearchScope === 'global'" class="sidebar-result-contact">
                         {{ hit.conversationName || hit.username }}
@@ -530,7 +546,7 @@
       </transition>
 
     <!-- 图片预览弹窗 (全局固定定位) -->
-    <div v-if="previewImageUrl" 
+    <div v-if="previewImageUrl || previewStatus"
       class="fixed inset-0 z-[13000] bg-black/90 flex items-center justify-center cursor-zoom-out overflow-hidden"
       title="滚轮缩放图片，双击重置"
       @click="closeImagePreview"
@@ -540,7 +556,9 @@
         class="relative max-w-[96vw] max-h-[96vh] flex items-center justify-center cursor-default"
         @click.stop
       >
+        <p v-if="previewStatus" role="status" class="text-sm text-white">{{ previewStatus }}</p>
         <img
+          v-else
           :src="previewImageUrl"
           alt="预览"
           class="max-w-[90vw] max-h-[90vh] object-contain select-none transition-transform duration-100 ease-out"
@@ -575,7 +593,7 @@
       </button>
 
       <div
-        class="absolute top-4 left-1/2 -translate-x-1/2 flex items-center gap-1 rounded-full bg-black/45 px-2 py-1.5 text-white/90 shadow-lg backdrop-blur"
+        class="absolute top-4 left-1/2 -translate-x-1/2 flex w-max max-w-[96vw] flex-wrap justify-center items-center gap-1 rounded-2xl bg-black/70 px-2 py-1.5 text-white/90 shadow-lg"
         @click.stop
       >
         <span
@@ -584,7 +602,14 @@
         >
           {{ previewImageCounterText }}
         </span>
-        <div v-if="previewImageCounterText" class="mx-1 h-5 w-px bg-white/20"></div>
+        <span
+          v-if="previewQualityLabel"
+          data-testid="lightbox-image-quality"
+          class="rounded-full bg-white/15 px-2 py-0.5 text-[11px] text-white/95"
+        >
+          {{ previewQualityLabel }}
+        </span>
+        <div v-if="previewImageCounterText || previewQualityLabel" class="mx-1 h-5 w-px bg-white/20"></div>
         <button
           type="button"
           class="rounded-full px-2.5 py-1 text-[13px] hover:bg-white/15 transition-colors disabled:opacity-40"
@@ -634,6 +659,51 @@
             <path d="M5.6 13A7 7 0 1 0 8 5.1" />
           </svg>
         </button>
+        <div class="mx-1 h-5 w-px bg-white/20"></div>
+        <button
+          type="button"
+          data-testid="lightbox-copy-image"
+          class="rounded-full px-2.5 py-1 text-[12px] hover:bg-white/15 transition-colors disabled:opacity-40"
+          :disabled="mediaActionBusy || !previewImageUrl"
+          title="复制图片到剪贴板"
+          @click="onLightboxCopyImageClick"
+        >
+          复制图片
+        </button>
+        <button
+          type="button"
+          data-testid="lightbox-save-image"
+          class="rounded-full px-2.5 py-1 text-[12px] hover:bg-white/15 transition-colors disabled:opacity-40"
+          :disabled="mediaActionBusy || !previewImageUrl"
+          title="将图片另存到本地"
+          @click="onLightboxSaveImageClick"
+        >
+          {{ previewSaveLabel }}
+        </button>
+        <template v-if="canOpenMediaPreviewWindow">
+          <div class="mx-1 h-5 w-px bg-white/20"></div>
+          <button
+            type="button"
+            data-testid="lightbox-open-media-window"
+            class="rounded-full px-2.5 py-1 text-[12px] hover:bg-white/15 transition-colors disabled:opacity-40"
+            :disabled="mediaPreviewPopoutBusy || !previewImageItems?.length"
+            title="在独立桌面窗口中打开以便对照聊天阅读"
+            @click="onOpenMediaPreviewWindow('image')"
+          >
+            {{ mediaPreviewPopoutBusy ? '打开中...' : '独立窗口打开' }}
+          </button>
+        </template>
+      </div>
+
+      <div
+        v-if="mediaActionNotice"
+        role="status"
+        aria-live="polite"
+        data-testid="lightbox-media-notice"
+        class="absolute bottom-6 left-1/2 -translate-x-1/2 rounded-full bg-black/70 px-3.5 py-1.5 text-xs text-white shadow-lg"
+        @click.stop
+      >
+        {{ mediaActionNotice }}
       </div>
 
       <button 
@@ -694,6 +764,22 @@
           >取消生成</button>
         </div>
       </div>
+      <div
+        v-if="canOpenMediaPreviewWindow"
+        class="absolute top-4 left-1/2 -translate-x-1/2 flex items-center gap-1 rounded-2xl bg-black/70 px-2.5 py-1.5 text-white/90 shadow-lg"
+        @click.stop
+      >
+        <button
+          type="button"
+          data-testid="video-preview-open-media-window"
+          class="rounded-full px-2.5 py-1 text-[12px] hover:bg-white/15 transition-colors disabled:opacity-40"
+          :disabled="mediaPreviewPopoutBusy || !previewVideoUrl"
+          title="在独立桌面窗口中播放以便对照聊天阅读"
+          @click="onOpenMediaPreviewWindow('video')"
+        >
+          {{ mediaPreviewPopoutBusy ? '打开中...' : '独立窗口打开' }}
+        </button>
+      </div>
       <button
         class="absolute top-4 right-4 text-white/80 hover:text-white p-2 rounded-full bg-black/30 hover:bg-black/50 transition-colors"
         @click.stop="closeVideoPreview"
@@ -704,7 +790,7 @@
       </button>
     </div>
 
-    <ChatHistoryFloatingWindows :state="state" />
+    <AsyncChatHistoryFloatingWindows v-if="Array.isArray(floatingWindows) && floatingWindows.length > 0" :state="state" />
 
     <div
       v-if="chatHistoryModalVisible"
@@ -744,20 +830,54 @@
           </button>
         </div>
 
-        <div class="chat-history-modal-body flex-1 overflow-auto">
+        <ChatHistoryToolbar
+          :keyword="modalForwardKeyword"
+          :sender="modalForwardSender"
+          :senders="modalForwardSenders"
+          :total-count="modalForwardFilterResult.totalCount"
+          :nested-count="modalForwardFilterResult.nestedCount"
+          :has-filter="modalForwardFilterResult.hasFilter"
+          :matched-count="modalForwardFilterResult.matchedCount"
+          :active-match-index="modalForwardActiveMatchIndex"
+          :privacy-mode="modalIsPrivacyMode"
+          :can-popout="canOpenModalForwardPopout"
+          :popout-busy="modalForwardPopoutBusy"
+          @update:keyword="onModalForwardKeywordChange"
+          @update:sender="onModalForwardSenderChange"
+          @prev-match="stepModalForwardMatch(-1)"
+          @next-match="stepModalForwardMatch(1)"
+          @clear-filter="clearModalForwardFilter"
+          @export-markdown="exportModalChatHistory('markdown')"
+          @export-txt="exportModalChatHistory('txt')"
+          @open-popout="openModalChatHistoryPopout"
+        />
+
+        <div ref="chatHistoryModalBodyRef" class="chat-history-modal-body flex-1 overflow-auto">
           <div v-if="!chatHistoryModalRecords.length" class="chat-history-modal-empty text-sm text-center py-10">
             没有可显示的聊天记录
           </div>
+          <div
+            v-else-if="modalForwardFilterResult.hasFilter && !modalForwardFilterResult.items.length"
+            data-testid="forward-empty-match"
+            class="chat-history-modal-empty text-sm text-center py-10"
+          >
+            没有匹配筛选条件的子消息
+          </div>
           <template v-else>
             <div
-              v-for="(rec, idx) in chatHistoryModalRecords"
-              :key="rec.id || idx"
+              v-for="(node, idx) in modalForwardFilterResult.items"
+              :key="node.record.id || node.path || idx"
               class="chat-history-modal-row px-4 py-3 flex gap-3 border-b"
+              :class="{
+                'chat-history-row--active-match': node.directMatch && node.matchIndex === modalForwardActiveMatchIndex
+              }"
+              :data-forward-path="node.path"
+              :data-forward-match-index="node.directMatch ? node.matchIndex : undefined"
             >
               <div class="w-9 h-9 rounded-md overflow-hidden bg-gray-200 flex-shrink-0" :class="{ 'privacy-blur': privacyMode }">
                 <img
-                  v-if="rec.senderAvatar"
-                  :src="rec.senderAvatar"
+                  v-if="node.record.senderAvatar"
+                  :src="node.record.senderAvatar"
                   alt="头像"
                   class="w-full h-full object-cover"
                   referrerpolicy="no-referrer"
@@ -765,7 +885,7 @@
                   decoding="async"
                 />
                 <div v-else class="w-full h-full flex items-center justify-center text-xs font-bold text-gray-600">
-                  {{ (rec.senderDisplayName || rec.sourcename || '?').charAt(0) }}
+                  {{ (node.record.senderDisplayName || node.record.sourcename || '?').charAt(0) }}
                 </div>
               </div>
 
@@ -773,177 +893,195 @@
                 <div class="flex items-start gap-2">
                   <div class="min-w-0 flex-1">
                     <div
-                      v-if="chatHistoryModalInfo?.isChatRoom && (rec.senderDisplayName || rec.sourcename)"
+                      v-if="node.sender"
                       class="chat-history-modal-sender text-xs leading-none truncate mb-1"
                     >
-                      {{ rec.senderDisplayName || rec.sourcename }}
+                      <ChatHistoryHighlightedText :text="node.sender" :keyword="modalForwardKeyword" />
                     </div>
                   </div>
-                  <div v-if="rec.fullTime || rec.sourcetime" class="chat-history-modal-time text-xs flex-shrink-0 leading-none">
-                    {{ rec.fullTime || rec.sourcetime }}
+                  <div v-if="node.record.fullTime || node.record.sourcetime" class="chat-history-modal-time text-xs flex-shrink-0 leading-none">
+                    {{ node.record.fullTime || node.record.sourcetime }}
                   </div>
                 </div>
 
                   <div class="mt-1">
                   <!-- 合并转发聊天记录（Chat History） -->
-                  <div
-                    v-if="rec.renderType === 'chatHistory'"
-                    class="wechat-chat-history-card wechat-special-card msg-radius cursor-pointer"
-                    @click.stop="openNestedChatHistory(rec)"
-                  >
-                    <div class="wechat-chat-history-body">
-                      <div class="wechat-chat-history-title">{{ rec.title || '聊天记录' }}</div>
-                      <div class="wechat-chat-history-preview" v-if="getChatHistoryPreviewLines(rec).length">
-                        <div
-                          v-for="(line, lidx) in getChatHistoryPreviewLines(rec)"
-                          :key="lidx"
-                          class="wechat-chat-history-line"
-                        >
-                          {{ line }}
+                  <template v-if="node.record.renderType === 'chatHistory'">
+                    <div
+                      class="wechat-chat-history-card wechat-special-card msg-radius cursor-pointer"
+                      @click.stop="openNestedChatHistory(node.record)"
+                    >
+                      <div class="wechat-chat-history-body">
+                        <div class="wechat-chat-history-title">
+                          <ChatHistoryHighlightedText :text="node.record.title || '聊天记录'" :keyword="modalForwardKeyword" />
+                        </div>
+                        <div class="wechat-chat-history-preview" v-if="getChatHistoryPreviewLines(node.record).length">
+                          <div
+                            v-for="(line, lidx) in getChatHistoryPreviewLines(node.record)"
+                            :key="lidx"
+                            class="wechat-chat-history-line"
+                          >
+                            <ChatHistoryHighlightedText :text="line" :keyword="modalForwardKeyword" />
+                          </div>
                         </div>
                       </div>
+                      <div class="wechat-chat-history-bottom">
+                        <span>聊天记录</span>
+                      </div>
                     </div>
-                    <div class="wechat-chat-history-bottom">
-                      <span>聊天记录</span>
-                    </div>
-                  </div>
+                    <ChatHistoryNestedMatches
+                      v-if="node.matchedChildren && node.matchedChildren.length"
+                      :items="node.matchedChildren"
+                      :keyword="modalForwardKeyword"
+                      :active-match-index="modalForwardActiveMatchIndex"
+                    />
+                  </template>
 
                   <!-- 链接卡片 -->
                   <div
-                    v-else-if="rec.renderType === 'link'"
+                    v-else-if="node.record.renderType === 'link'"
                     class="wechat-link-card wechat-special-card msg-radius cursor-pointer"
-                    @click.stop="openChatHistoryLinkWindow(rec)"
-                    @contextmenu="openMediaContextMenu($event, rec, 'message')"
+                    @click.stop="openChatHistoryLinkWindow(node.record)"
+                    @contextmenu="openMediaContextMenu($event, node.record, 'message')"
                   >
                     <div class="wechat-link-content">
-                      <div class="wechat-link-title">{{ rec.title || rec.content || rec.url || '链接' }}</div>
-                      <div v-if="rec.content || rec.preview" class="wechat-link-summary">
-                        <div v-if="rec.content" class="wechat-link-desc">{{ rec.content }}</div>
-                        <div v-if="rec.preview" class="wechat-link-thumb">
-                          <img :src="rec.preview" :alt="rec.title || '链接预览'" class="wechat-link-thumb-img" referrerpolicy="no-referrer" loading="lazy" decoding="async" @error="onChatHistoryLinkPreviewError(rec)" />
+                      <div class="wechat-link-title">
+                        <ChatHistoryHighlightedText :text="node.record.title || node.record.content || node.record.url || '链接'" :keyword="modalForwardKeyword" />
+                      </div>
+                      <div v-if="node.record.content || node.record.preview" class="wechat-link-summary">
+                        <div v-if="node.record.content" class="wechat-link-desc">
+                          <ChatHistoryHighlightedText :text="node.record.content" :keyword="modalForwardKeyword" />
+                        </div>
+                        <div v-if="node.record.preview" class="wechat-link-thumb">
+                          <img :src="node.record.preview" :alt="node.record.title || '链接预览'" class="wechat-link-thumb-img" referrerpolicy="no-referrer" loading="lazy" decoding="async" @error="onChatHistoryLinkPreviewError(node.record)" />
                         </div>
                       </div>
                     </div>
                     <div class="wechat-link-from">
-                      <div class="wechat-link-from-avatar" :style="rec._fromAvatarImgOk ? { background: '#fff', color: 'transparent' } : null" aria-hidden="true">
-                        <span v-if="(!rec.fromAvatar) || (!rec._fromAvatarImgOk)">{{ getChatHistoryLinkFromAvatarText(rec) || '\u200B' }}</span>
+                      <div class="wechat-link-from-avatar" :style="node.record._fromAvatarImgOk ? { background: '#fff', color: 'transparent' } : null" aria-hidden="true">
+                        <span v-if="(!node.record.fromAvatar) || (!node.record._fromAvatarImgOk)">{{ getChatHistoryLinkFromAvatarText(node.record) || '\u200B' }}</span>
                         <img
-                          v-if="rec.fromAvatar && !rec._fromAvatarImgError"
-                          :src="rec.fromAvatar"
+                          v-if="node.record.fromAvatar && !node.record._fromAvatarImgError"
+                          :src="node.record.fromAvatar"
                           alt=""
                           class="wechat-link-from-avatar-img"
                           referrerpolicy="no-referrer"
                           loading="lazy"
                           decoding="async"
-                          @load="onChatHistoryFromAvatarLoad(rec)"
-                          @error="onChatHistoryFromAvatarError(rec)"
+                          @load="onChatHistoryFromAvatarLoad(node.record)"
+                          @error="onChatHistoryFromAvatarError(node.record)"
                         />
                       </div>
-                      <div class="wechat-link-from-name">{{ getChatHistoryLinkFromText(rec) || '\u200B' }}</div>
+                      <div class="wechat-link-from-name">{{ getChatHistoryLinkFromText(node.record) || '\u200B' }}</div>
                     </div>
                   </div>
 
                   <!-- 视频 -->
                   <div
-                    v-else-if="rec.renderType === 'video'"
+                    v-else-if="node.record.renderType === 'video'"
                     class="msg-radius overflow-hidden relative bg-black/5 inline-block"
-                    @contextmenu="openMediaContextMenu($event, rec, 'video')"
+                    @contextmenu="openMediaContextMenu($event, node.record, 'video')"
                   >
                     <img
-                      v-if="rec.videoThumbUrl && !rec._videoThumbError"
-                      :src="rec.videoThumbUrl"
+                      v-if="node.record.videoThumbUrl && !node.record._videoThumbError"
+                      :src="node.record.videoThumbUrl"
                       alt="视频"
                       class="block w-[220px] max-w-[260px] h-auto max-h-[260px] object-cover"
-                      @error="onChatHistoryVideoThumbError(rec)"
+                      @error="onChatHistoryVideoThumbError(node.record)"
                     />
-                    <div v-else class="px-3 py-2 text-sm text-gray-700">{{ rec.content || '[视频]' }}</div>
+                    <div v-else class="px-3 py-2 text-sm text-gray-700">{{ node.record.content || '[视频]' }}</div>
 
                     <button
-                      v-if="rec.videoUrl"
+                      v-if="node.record.videoUrl"
                       type="button"
                       class="absolute inset-0 flex items-center justify-center"
-                      @click.stop="openVideoPreview(rec.videoUrl, rec.videoThumbUrl)"
+                      @click.stop="openVideoPreview(node.record.videoUrl, node.record.videoThumbUrl)"
                     >
                       <div class="w-12 h-12 rounded-full bg-black/45 flex items-center justify-center">
                         <svg class="w-6 h-6 text-white" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
                       </div>
                     </button>
-                    <div class="absolute inset-0 flex items-center justify-center" v-else-if="rec.videoThumbUrl">
+                    <div class="absolute inset-0 flex items-center justify-center" v-else-if="node.record.videoThumbUrl">
                       <div class="w-12 h-12 rounded-full bg-black/45 flex items-center justify-center">
                         <svg class="w-6 h-6 text-white" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
                       </div>
                     </div>
                     <div
-                      v-if="rec.videoDuration"
+                      v-if="node.record.videoDuration"
                       class="absolute bottom-2 right-2 text-xs text-white bg-black/55 px-1.5 py-0.5 rounded"
                     >
-                      {{ formatChatHistoryVideoDuration(rec.videoDuration) }}
+                      {{ formatChatHistoryVideoDuration(node.record.videoDuration) }}
                     </div>
                   </div>
 
                   <!-- 图片 -->
                   <div
-                    v-else-if="rec.renderType === 'image'"
+                    v-else-if="node.record.renderType === 'image'"
                     class="msg-radius overflow-hidden cursor-pointer inline-block"
-                    @click="rec.imageUrl && openImagePreview(rec.imageUrl)"
-                    @contextmenu="openMediaContextMenu($event, rec, 'image')"
+                    @click="node.record.imageUrl && openImagePreview(node.record.imageUrl)"
+                    @contextmenu="openMediaContextMenu($event, node.record, 'image')"
                   >
                     <img
-                      v-if="rec.imageUrl"
-                      :src="rec.imageUrl"
+                      v-if="node.record.imageUrl"
+                      :src="node.record.imageUrl"
                       alt="图片"
                       class="max-w-[240px] max-h-[240px] object-cover hover:opacity-90 transition-opacity"
                     />
-                    <div v-else class="px-3 py-2 text-sm text-gray-700">{{ rec.content || '[图片]' }}</div>
+                    <div v-else class="px-3 py-2 text-sm text-gray-700">{{ node.record.content || '[图片]' }}</div>
                   </div>
 
                   <!-- 表情 -->
                   <div
-                    v-else-if="rec.renderType === 'emoji'"
+                    v-else-if="node.record.renderType === 'emoji'"
                     class="inline-block"
-                    :class="rec.emojiUrl ? 'cursor-pointer' : ''"
-                    @click="rec.emojiUrl && openImagePreview(rec.emojiUrl)"
-                    @contextmenu="openMediaContextMenu($event, rec, 'emoji')"
+                    :class="node.record.emojiUrl ? 'cursor-pointer' : ''"
+                    @click="node.record.emojiUrl && openImagePreview(node.record.emojiUrl, null, 'emoji')"
+                    @contextmenu="openMediaContextMenu($event, node.record, 'emoji')"
                   >
-                    <img v-if="rec.emojiUrl" :src="rec.emojiUrl" alt="表情" class="w-24 h-24 object-contain hover:opacity-90 transition-opacity" />
-                    <div v-else class="px-3 py-2 text-sm text-gray-700">{{ rec.content || '[表情]' }}</div>
+                    <img v-if="node.record.emojiUrl" :src="node.record.emojiUrl" alt="表情" class="w-24 h-24 object-contain hover:opacity-90 transition-opacity" />
+                    <div v-else class="px-3 py-2 text-sm text-gray-700">{{ node.record.content || '[表情]' }}</div>
                   </div>
 
                   <!-- 引用（回复） -->
-                  <div v-else-if="rec.renderType === 'quote'" class="max-w-[420px]">
+                  <div v-else-if="node.record.renderType === 'quote'" class="max-w-[420px]">
                     <div
                       class="px-2 text-xs text-neutral-700 rounded max-w-[404px] flex items-center bg-[#e1e1e1] cursor-pointer select-none"
-                      @click="openChatHistoryQuote(rec)"
-                      @contextmenu="openMediaContextMenu($event, rec.quoteMedia || rec, rec.quote?.kind || 'message')"
+                      @click="openChatHistoryQuote(node.record)"
+                      @contextmenu="openMediaContextMenu($event, node.record.quoteMedia || node.record, node.record.quote?.kind || 'message')"
                     >
                       <div class="w-10 h-10 rounded overflow-hidden bg-neutral-300 flex-shrink-0 mr-2">
                         <img
-                          v-if="rec.quote?.thumbUrl && !rec._quoteThumbError"
-                          :src="rec.quote.thumbUrl"
+                          v-if="node.record.quote?.thumbUrl && !node.record._quoteThumbError"
+                          :src="node.record.quote.thumbUrl"
                           alt="引用"
                           class="w-full h-full object-cover"
-                          @error="onChatHistoryQuoteThumbError(rec)"
+                          @error="onChatHistoryQuoteThumbError(node.record)"
                         />
                         <div v-else class="w-full h-full flex items-center justify-center text-[10px] text-neutral-600">
-                          {{ rec.quote?.kind === 'video' ? '视频' : (rec.quote?.kind === 'image' ? '图片' : '表情') }}
+                          {{ node.record.quote?.kind === 'video' ? '视频' : (node.record.quote?.kind === 'image' ? '图片' : '表情') }}
                         </div>
                       </div>
                       <div class="min-w-0 flex-1 py-2">
                         <div class="line-clamp-2">
-                          {{ rec.quote?.label || (rec.quote?.kind === 'video' ? '[视频]' : (rec.quote?.kind === 'image' ? '[图片]' : '[表情]')) }}
+                          <ChatHistoryHighlightedText
+                            :text="node.record.quote?.label || (node.record.quote?.kind === 'video' ? '[视频]' : (node.record.quote?.kind === 'image' ? '[图片]' : '[表情]'))"
+                            :keyword="modalForwardKeyword"
+                          />
                         </div>
                       </div>
-                      <div v-if="rec.quote?.kind === 'video' && rec.quote?.duration" class="ml-2 flex-shrink-0 text-[11px] text-neutral-600">
-                        {{ formatChatHistoryVideoDuration(rec.quote.duration) }}
+                      <div v-if="node.record.quote?.kind === 'video' && node.record.quote?.duration" class="ml-2 flex-shrink-0 text-[11px] text-neutral-600">
+                        {{ formatChatHistoryVideoDuration(node.record.quote.duration) }}
                       </div>
                     </div>
 
                     <div
                       class="mt-1 text-sm text-gray-900 whitespace-pre-wrap break-words leading-relaxed"
-                      @contextmenu="openMediaContextMenu($event, rec, 'message')"
+                      @contextmenu="openMediaContextMenu($event, node.record, 'message')"
                     >
-                      <span v-for="(seg, sidx) in parseTextWithEmoji(rec.content)" :key="sidx">
-                        <span v-if="seg.type === 'text'">{{ seg.content }}</span>
+                      <span v-for="(seg, sidx) in parseTextWithEmoji(node.record.content)" :key="sidx">
+                        <span v-if="seg.type === 'text'">
+                          <ChatHistoryHighlightedText :text="seg.content" :keyword="modalForwardKeyword" />
+                        </span>
                         <img v-else :src="seg.emojiSrc" :alt="seg.content" class="inline-block w-[1.25em] h-[1.25em] align-text-bottom mx-px">
                       </span>
                     </div>
@@ -953,10 +1091,12 @@
                   <div
                     v-else
                     class="text-sm text-gray-900 whitespace-pre-wrap break-words leading-relaxed"
-                    @contextmenu="openMediaContextMenu($event, rec, 'message')"
+                    @contextmenu="openMediaContextMenu($event, node.record, 'message')"
                   >
-                    <span v-for="(seg, sidx) in parseTextWithEmoji(rec.content)" :key="sidx">
-                      <span v-if="seg.type === 'text'">{{ seg.content }}</span>
+                    <span v-for="(seg, sidx) in parseTextWithEmoji(node.record.content)" :key="sidx">
+                      <span v-if="seg.type === 'text'">
+                        <ChatHistoryHighlightedText :text="seg.content" :keyword="modalForwardKeyword" />
+                      </span>
                       <img v-else :src="seg.emojiSrc" :alt="seg.content" class="inline-block w-[1.25em] h-[1.25em] align-text-bottom mx-px">
                     </span>
                   </div>
@@ -976,6 +1116,24 @@
       @click.stop
     >
       <button
+        v-if="canQuoteMessage(contextMenu.message)"
+        data-testid="ctx-quote-message"
+        class="chat-context-menu__item block w-full text-left px-3 py-2"
+        type="button"
+        @click="onQuoteMessageClick"
+      >
+        引用回复
+      </button>
+      <button
+        v-if="canMentionMessageSender(contextMenu.message)"
+        data-testid="ctx-mention-member"
+        class="chat-context-menu__item block w-full text-left px-3 py-2"
+        type="button"
+        @click="onMentionMemberClick"
+      >
+        @Ta
+      </button>
+      <button
         class="chat-context-menu__item block w-full text-left px-3 py-2"
         type="button"
         @click="onCopyMessageTextClick"
@@ -983,11 +1141,55 @@
         复制文本
       </button>
       <button
+        v-if="canCopyContextImage(contextMenu)"
+        data-testid="ctx-copy-image"
+        class="chat-context-menu__item block w-full text-left px-3 py-2"
+        type="button"
+        :disabled="mediaActionBusy"
+        @click="onCopyContextImageClick"
+      >
+        复制图片
+      </button>
+      <button
+        v-if="contextMenu.message?.renderType === 'file' && !contextMenu.message.isSent && canSaveLibraryMessage(contextMenu.message)"
+        type="button" data-testid="ctx-verify-file" class="chat-context-menu__item block w-full text-left px-3 py-2"
+        @click="onVerifyFile"
+      >核对并另存</button>
+      <button
+        v-if="contextSaveTarget"
+        data-testid="ctx-save-media"
+        class="chat-context-menu__item block w-full text-left px-3 py-2"
+        type="button"
+        :disabled="mediaActionBusy"
+        @click="onSaveContextMediaClick(contextSaveTarget)"
+      >
+        {{ contextSaveTarget.kind === 'image' ? '预览画质并另存' : contextSaveTarget.kind === 'video' ? '视频另存为...' : '另存为...' }}
+      </button>
+      <button
+        v-if="contextCoverTarget"
+        data-testid="ctx-save-video-cover"
+        class="chat-context-menu__item block w-full text-left px-3 py-2"
+        type="button"
+        :disabled="mediaActionBusy"
+        @click="onSaveContextMediaClick(contextCoverTarget)"
+      >
+        封面另存为...
+      </button>
+      <button
         class="chat-context-menu__item block w-full text-left px-3 py-2"
         type="button"
         @click="onCopyMessageJsonClick"
       >
         复制消息 JSON
+      </button>
+      <button
+        v-if="contextMenu.message"
+        data-testid="ctx-message-info"
+        class="chat-context-menu__item block w-full text-left px-3 py-2"
+        type="button"
+        @click="onOpenMessageInfoClick"
+      >
+        查看消息信息
       </button>
       <button v-if="canSaveLibraryMessage(contextMenu.message)" class="chat-context-menu__item block w-full text-left px-3 py-2" type="button" @click="onSaveLibraryMessage('message')">保存原文到资料夹</button>
       <button v-if="canSaveLibraryMessage(contextMenu.message)" class="chat-context-menu__item block w-full text-left px-3 py-2" type="button" @click="onSaveMatter">保存事项 / 更新期限</button>
@@ -1020,25 +1222,110 @@
 
     </div>
 
+    <div
+      v-if="mediaActionNotice && !previewImageUrl"
+      role="status"
+      aria-live="polite"
+      data-testid="chat-media-action-toast"
+      class="fixed bottom-6 left-1/2 z-[12500] -translate-x-1/2 rounded-full bg-black/75 px-3.5 py-1.5 text-xs text-white shadow-lg"
+    >
+      {{ mediaActionNotice }}
+    </div>
 
-    <LibrarySaveDialog v-if="libraryMessageItem" :open="true" :account="libraryMessageAccount" :item="libraryMessageItem" @close="libraryMessageItem = null" @saved="libraryMessageItem = null" />
-    <MatterSaveDialog v-if="matterSource" :account="matterAccount" :source="matterSource" @close="matterSource = null" @saved="matterSource = null" />
+    <AsyncMessageInfoDialog
+      v-if="inspectedMessage"
+      :open="true"
+      :message="inspectedMessage"
+      :account="inspectedMessageAccount"
+      :conversation-username="inspectedMessageConversation"
+      @close="inspectedMessage = null"
+    />
+    <AsyncLibrarySaveDialog v-if="libraryMessageItem" :open="true" :account="libraryMessageAccount" :item="libraryMessageItem" @close="libraryMessageItem = null" @saved="libraryMessageItem = null" />
+    <AsyncVerifyFileDialog v-if="fileSource" :account="fileSource.account" :source="fileSource.source"
+      @close="fileSource = null" @saved="showMediaNotice($event); fileSource = null" />
+    <AsyncMatterSaveDialog v-if="matterSource" :account="matterAccount" :source="matterSource" @close="matterSource = null" @saved="matterSource = null" />
     <!-- 导出弹窗 -->
-    <ChatExportDialog v-if="exportModalOpen" :state="state" />
+    <AsyncChatExportDialog v-if="exportModalOpen" :state="state" />
 </template>
 
 <script>
-import { computed, defineComponent, ref, watch } from 'vue'
-import SavedSearches from '~/components/library/SavedSearches.vue'
-import LibrarySaveDialog from '~/components/library/LibrarySaveDialog.vue'
-import MatterSaveDialog from '~/components/chat/MatterSaveDialog.vue'
+import { computed, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { isImeComposing } from '~/utils/ime'
+import { hasBlockingModal, isEditableOrMediaKeyTarget } from '~/utils/modal'
+import { defineNamedAsyncComponent } from '~/utils/asyncComponent'
+import ChatHistoryToolbar from '~/components/chat/ChatHistoryToolbar.vue'
+import ChatHistoryHighlightedText from '~/components/chat/ChatHistoryHighlightedText.vue'
+import ChatHistoryNestedMatches from '~/components/chat/ChatHistoryNestedMatches.vue'
 import { buildLibraryMessageSource, canSaveLibraryMessage } from '~/composables/chat/savedSearchCriteria'
-import ChatExportDialog from '~/components/chat/ChatExportDialog.vue'
-import ChatHistoryFloatingWindows from '~/components/chat/ChatHistoryFloatingWindows.vue'
+import { formatPreviewImageSaveLabel } from '~/composables/chat/useChatMessages'
+import { useApiBase } from '~/composables/useApiBase'
+import { showErrorAlert } from '~/composables/useErrorNotice'
+import { usePrivacyText } from '~/composables/usePrivacyText'
+import {
+  collectChatHistorySenders,
+  downloadChatHistoryExport,
+  filterChatHistoryRecords,
+  serializeForwardViewerPayload
+} from '~/lib/chat/chat-history-tools'
+import {
+  copyImageFromSource,
+  inferExtensionFromUrl,
+  resolveMessageImageSource,
+  resolveMessageSaveTarget,
+  saveMediaFromSource,
+} from '~/utils/chatMediaActions'
+
+const SavedSearches = defineNamedAsyncComponent('SavedSearches', () => import('~/components/library/SavedSearches.vue'))
+const ChatHistoryFloatingWindows = defineNamedAsyncComponent('ChatHistoryFloatingWindows', () => import('~/components/chat/ChatHistoryFloatingWindows.vue'))
+const LibrarySaveDialog = defineNamedAsyncComponent('LibrarySaveDialog', () => import('~/components/library/LibrarySaveDialog.vue'))
+const VerifyFileDialog = defineNamedAsyncComponent('VerifyFileDialog', () => import('./VerifyFileDialog.vue'))
+const MatterSaveDialog = defineNamedAsyncComponent('MatterSaveDialog', () => import('~/components/chat/MatterSaveDialog.vue'))
+const MessageInfoDialog = defineNamedAsyncComponent('MessageInfoDialog', () => import('~/components/chat/MessageInfoDialog.vue'))
+const ChatExportDialog = defineNamedAsyncComponent('ChatExportDialog', () => import('~/components/chat/ChatExportDialog.vue'))
 
 const PREVIEW_IMAGE_MIN_SCALE = 0.2
 const PREVIEW_IMAGE_MAX_SCALE = 8
 const PREVIEW_IMAGE_WHEEL_STEP = 1.12
+const IMAGE_MIME_EXTENSION_MAP = Object.freeze({
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/png': 'png',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/bmp': 'bmp',
+  'image/x-ms-bmp': 'bmp',
+  'image/avif': 'avif',
+  'image/heic': 'heic',
+  'image/heif': 'heif',
+  'image/tiff': 'tiff',
+  'image/svg+xml': 'svg',
+  'image/x-icon': 'ico',
+  'image/vnd.microsoft.icon': 'ico',
+})
+
+const extensionFromImageMime = (mime, fallbackExt = 'png') => {
+  const normalized = String(mime || '').split(';', 1)[0].trim().toLowerCase()
+  return Object.hasOwn(IMAGE_MIME_EXTENSION_MAP, normalized)
+    ? IMAGE_MIME_EXTENSION_MAP[normalized]
+    : fallbackExt
+}
+const SYSTEM_SENDER_USERNAMES = new Set([
+  'weixin',
+  'filehelper',
+  'fmessage',
+  'medianote',
+  'floatbottle',
+  'newsapp',
+  'qmessage',
+  'tmessage',
+  'weibo',
+  'qqmail',
+  'lbsapp',
+  'shakeapp',
+  'system',
+  'notify@all',
+  '@all',
+])
 
 const clampPreviewImageScale = (value) => {
   const n = Number(value)
@@ -1053,15 +1340,282 @@ const readMaybeRef = (value) => {
 
 export default defineComponent({
   name: 'ChatOverlays',
-  components: { SavedSearches, LibrarySaveDialog, MatterSaveDialog, ChatExportDialog, ChatHistoryFloatingWindows },
-  props: {
-    state: { type: Object, required: true }
+  components: {
+    AsyncSavedSearches: SavedSearches,
+    AsyncVerifyFileDialog: VerifyFileDialog,
+    AsyncLibrarySaveDialog: LibrarySaveDialog,
+    AsyncMatterSaveDialog: MatterSaveDialog,
+    AsyncMessageInfoDialog: MessageInfoDialog,
+    AsyncChatExportDialog: ChatExportDialog,
+    AsyncChatHistoryFloatingWindows: ChatHistoryFloatingWindows,
+    ChatHistoryToolbar,
+    ChatHistoryHighlightedText,
+    ChatHistoryNestedMatches
   },
-  setup(props) {
+  props: {
+    state: { type: Object, required: true },
+    minutesSearchCount: { type: Number, default: 0 }
+  },
+  emits: ['quote-message', 'mention-member', 'open-search-minutes'],
+  setup(props, { emit }) {
+    const { isContactWhitelisted } = usePrivacyText()
     const libraryMessageItem = ref(null)
     const libraryMessageAccount = ref('')
+    const fileSource = ref(null)
     const matterSource = ref(null)
     const matterAccount = ref('')
+    const inspectedMessage = ref(null)
+    const inspectedMessageAccount = ref('')
+    const inspectedMessageConversation = ref('')
+    const mediaActionBusy = ref(false)
+    const mediaActionNotice = ref('')
+    let mediaNoticeTimer = null
+
+    const showMediaNotice = (text) => {
+      mediaActionNotice.value = String(text || '').trim()
+      if (mediaNoticeTimer) clearTimeout(mediaNoticeTimer)
+      if (!mediaActionNotice.value) {
+        mediaNoticeTimer = null
+        return
+      }
+      mediaNoticeTimer = setTimeout(() => {
+        mediaActionNotice.value = ''
+        mediaNoticeTimer = null
+      }, 2400)
+    }
+
+    const isGroupConversation = (contact, message) => {
+      const contactUsername = String(contact?.username || '').trim()
+      const msgUsername = String(message?.username || message?.chatUsername || '').trim()
+      return Boolean(
+        contact?.isGroup
+        || contactUsername.endsWith('@chatroom')
+        || message?.isGroup
+        || msgUsername.endsWith('@chatroom')
+      )
+    }
+
+    const canQuoteMessage = (message) => {
+      if (!message || typeof message !== 'object') return false
+      const contact = readMaybeRef(props.state?.selectedContact)
+      if (isGroupConversation(contact, message)) return false
+      if (message._optimistic || message.isRevoked) return false
+      if (String(message.renderType || '').trim() === 'system') return false
+      const localType = Number(message.localType ?? message.type ?? 0)
+      if (localType !== 1) return false
+      if (!String(message.content || '').trim()) return false
+      if (!(Number(message.createTime || 0) > 0)) return false
+      if (!(Number(message.localId || 0) > 0)) return false
+      const serverId = String(message.serverIdStr || message.serverId || '').trim()
+      return /^[1-9]\d*$/.test(serverId)
+    }
+
+    const canMentionMessageSender = (message) => {
+      if (!message || typeof message !== 'object') return false
+      const contact = readMaybeRef(props.state?.selectedContact)
+      if (!isGroupConversation(contact, message)) return false
+      if (message.isSent || message._optimistic) return false
+      if (
+        String(message.renderType || '').trim() === 'system'
+        || Number(message.localType ?? message.type ?? 0) === 10000
+      ) return false
+      const senderUsername = String(message.senderUsername || '').trim()
+      if (!senderUsername) return false
+      const lower = senderUsername.toLowerCase()
+      if (SYSTEM_SENDER_USERNAMES.has(lower) || lower.endsWith('@chatroom') || lower.startsWith('gh_')) {
+        return false
+      }
+      const account = String(readMaybeRef(props.state?.selectedAccount) || '').trim().toLowerCase()
+      const canonicalAccount = account.replace(/_[0-9a-f]{4}$/i, '')
+      if (account && (lower === account || (canonicalAccount && lower === canonicalAccount))) return false
+      return true
+    }
+
+    const onQuoteMessageClick = () => {
+      const menu = readMaybeRef(props.state?.contextMenu)
+      const message = menu?.message
+      if (!canQuoteMessage(message)) return
+      props.state?.closeContextMenu?.()
+      emit('quote-message', message)
+    }
+
+    const onMentionMemberClick = () => {
+      const menu = readMaybeRef(props.state?.contextMenu)
+      const message = menu?.message
+      if (!canMentionMessageSender(message)) return
+      const senderUsername = String(message.senderUsername || '').trim()
+      const displayName = String(message.senderDisplayName || message.sender || senderUsername).trim() || senderUsername
+      props.state?.closeContextMenu?.()
+      emit('mention-member', {
+        memberId: senderUsername,
+        username: senderUsername,
+        displayName,
+        avatar: String(message.avatar || '').trim(),
+        message,
+      })
+    }
+
+    const onOpenMessageInfoClick = () => {
+      const menu = readMaybeRef(props.state?.contextMenu)
+      const message = menu?.message
+      if (!message) return
+      const resolvedReceipt = message.sendReceipt || props.state?.getMessageSendReceipt?.(message) || null
+      inspectedMessageAccount.value = String(readMaybeRef(props.state?.selectedAccount) || '').trim()
+      inspectedMessageConversation.value = String(readMaybeRef(props.state?.selectedContact)?.username || '').trim()
+      inspectedMessage.value = resolvedReceipt && !message.sendReceipt
+        ? { ...message, sendReceipt: resolvedReceipt }
+        : message
+      props.state?.closeContextMenu?.()
+    }
+
+    const resolveApiBase = () => {
+      const fromState = String(readMaybeRef(props.state?.apiBase) || '').trim()
+      if (fromState) return fromState
+      return useApiBase()
+    }
+
+    const canCopyContextImage = (menu) => {
+      const resolvedMenu = readMaybeRef(menu)
+      return Boolean(resolveMessageImageSource(resolvedMenu?.message, resolvedMenu?.kind))
+    }
+
+    const contextSaveTarget = computed(() => {
+      const menu = readMaybeRef(props.state.contextMenu)
+      return resolveMessageSaveTarget(menu.message, {
+        // Folder lookup can use the cover's identifier even when the video URL is available.
+        kind: menu.kind === 'video_thumb' ? 'video' : menu.kind,
+        account: String(readMaybeRef(props.state?.selectedAccount) || '').trim(),
+        conversationUsername: String(readMaybeRef(props.state?.selectedContact)?.username || '').trim(),
+        apiBase: resolveApiBase(),
+      })
+    })
+
+    const contextCoverTarget = computed(() => {
+      const { message, kind } = readMaybeRef(props.state.contextMenu)
+      if (message?.renderType !== 'video' && kind !== 'video' && kind !== 'video_thumb') return null
+      return resolveMessageSaveTarget(message, { kind: 'video_thumb' })
+    })
+
+    const runCopyImage = async (sourceUrl, options = undefined) => {
+      if (mediaActionBusy.value) return
+      mediaActionBusy.value = true
+      try {
+        await copyImageFromSource(sourceUrl, options)
+        if (options?.preview?.signal.aborted) return
+        showMediaNotice('图片已复制到剪贴板')
+      } catch (error) {
+        if (!options?.preview?.signal.aborted) showErrorAlert(`复制图片失败：${error?.message || error}`)
+      } finally {
+        mediaActionBusy.value = false
+      }
+    }
+
+    const runSaveMedia = async (target) => {
+      if (mediaActionBusy.value || !target?.sourceUrl) return
+      mediaActionBusy.value = true
+      try {
+        const result = await saveMediaFromSource(target)
+        if (result?.canceled || target.preview?.signal.aborted) return
+        showMediaNotice(result?.path ? `已保存至：${result.path}` : '已开始下载文件')
+      } catch (error) {
+        if (!target.preview?.signal.aborted) showErrorAlert(`另存为失败：${error?.message || error}`)
+      } finally {
+        mediaActionBusy.value = false
+      }
+    }
+
+    const onCopyContextImageClick = async () => {
+      const menu = readMaybeRef(props.state?.contextMenu)
+      const sourceUrl = resolveMessageImageSource(menu?.message, menu?.kind)
+      props.state?.closeContextMenu?.()
+      if (!sourceUrl) return
+      await runCopyImage(sourceUrl)
+    }
+
+    const onSaveContextMediaClick = async (target) => {
+      const message = readMaybeRef(props.state.contextMenu).message
+      props.state?.closeContextMenu?.()
+      if (target?.kind === 'image' && message?.renderType !== 'video') {
+        return props.state.openImagePreview(target.sourceUrl, null, 'image', message?.imageUrl ? message.id : '')
+      }
+      await runSaveMedia(target)
+    }
+
+    const onLightboxCopyImageClick = async () => {
+      const url = String(readMaybeRef(props.state?.previewImageUrl) || '').trim()
+      if (!url) return
+      const item = readMaybeRef(props.state.previewImageItems)?.[readMaybeRef(props.state.previewImageIndex)]
+      const preview = readMaybeRef(props.state.previewImageAsset)
+      if (preview && (preview.id !== item?.id || preview.url !== url || preview.signal.aborted)) return
+      await runCopyImage(url, preview ? { preview } : undefined)
+    }
+
+    const previewStatus = computed(() => readMaybeRef(props.state.previewImageLoading)
+      ? '正在读取图片…' : readMaybeRef(props.state.previewImageError))
+    const previewQualityLabel = computed(() => String(readMaybeRef(props.state.previewImageAsset)?.label || '').trim())
+    const previewSaveLabel = computed(() => formatPreviewImageSaveLabel(previewQualityLabel.value))
+    const canOpenMediaPreviewWindow = computed(() => (
+      typeof window !== 'undefined'
+      && typeof window.wechatDesktop?.openMediaPreviewWindow === 'function'
+      && window.wechatDesktop?.isMediaPreviewWindow !== true
+    ))
+    const mediaPreviewPopoutBusy = ref(false)
+    const onOpenMediaPreviewWindow = async (mode = 'image') => {
+      if (!canOpenMediaPreviewWindow.value || mediaPreviewPopoutBusy.value) return
+      if (typeof props.state?.buildMediaPreviewPayload !== 'function') {
+        showErrorAlert('当前页面暂不支持独立媒体预览窗口')
+        return
+      }
+      mediaPreviewPopoutBusy.value = true
+      try {
+        const payload = props.state.buildMediaPreviewPayload({ mode })
+        await window.wechatDesktop.openMediaPreviewWindow(payload)
+        if (mode === 'video') props.state?.closeVideoPreview?.()
+        else props.state?.closeImagePreview?.()
+      } catch (error) {
+        showErrorAlert(`打开独立媒体预览窗口失败：${error?.message || error}`)
+      } finally {
+        mediaPreviewPopoutBusy.value = false
+      }
+    }
+    const onLightboxSaveImageClick = async () => {
+      const url = String(readMaybeRef(props.state?.previewImageUrl) || '').trim()
+      if (!url) return
+      const item = readMaybeRef(props.state.previewImageItems)?.[readMaybeRef(props.state.previewImageIndex)]
+      const kind = item?.kind === 'emoji' ? 'emoji' : 'image'
+      const preview = readMaybeRef(props.state.previewImageAsset)
+      if (preview && (preview.id !== item?.id || preview.url !== url || preview.signal.aborted)) return
+      const fallbackExt = kind === 'emoji' ? 'gif' : 'png'
+      const ext = preview
+        ? extensionFromImageMime(preview.blob?.type, fallbackExt)
+        : inferExtensionFromUrl(url, fallbackExt)
+      await runSaveMedia({
+        sourceUrl: url,
+        preview,
+        kind,
+        defaultFileName: `wechat_${kind}.${ext}`,
+      })
+    }
+
+    const isSearchHitBlurred = (hit) => {
+      if (!readMaybeRef(props.state?.privacyMode)) return false
+      const account = String(readMaybeRef(props.state?.selectedAccount) || '').trim()
+      const conversationUsername = String(
+        hit?.username || readMaybeRef(props.state?.selectedContact)?.username || ''
+      ).trim()
+      if (!conversationUsername) return true
+      return !isContactWhitelisted(conversationUsername, account)
+    }
+
+    const onVerifyFile = () => {
+      mediaActionNotice.value = ''
+      const menu = readMaybeRef(props.state.contextMenu)
+      fileSource.value = {
+        account: readMaybeRef(props.state.selectedAccount),
+        source: buildLibraryMessageSource(readMaybeRef(props.state.selectedContact).username, menu.message)
+      }
+      props.state.closeContextMenu()
+    }
     const onSaveMatter = () => {
       const menu = readMaybeRef(props.state.contextMenu)
       matterAccount.value = readMaybeRef(props.state.selectedAccount)
@@ -1076,6 +1630,82 @@ export default defineComponent({
     }
     watch(() => readMaybeRef(props.state.selectedAccount), () => {libraryMessageItem.value = null}, {flush:'sync'})
     watch(() => readMaybeRef(props.state.selectedAccount), () => {matterSource.value = null}, {flush:'sync'})
+    watch([() => readMaybeRef(props.state.selectedAccount), () => readMaybeRef(props.state.selectedContact)?.username],
+      () => { inspectedMessage.value = fileSource.value = null }, { flush: 'sync' })
+    const onMessageSearchInputEnter = (event, isShift) => {
+      if (isImeComposing(event)) return
+      event.preventDefault()
+      if (isShift) {
+        props.state.onSearchPrev?.()
+      } else {
+        props.state.runMessageSearch?.({ reset: true, source: 'input-enter' })
+      }
+    }
+
+    const onMessageSearchInputEscape = (event) => {
+      if (isImeComposing(event)) return
+      event.preventDefault()
+      event.stopPropagation()
+      props.state.closeMessageSearch?.('input-escape')
+    }
+
+    const onLightboxKeydown = (event) => {
+      if (event.defaultPrevented || isImeComposing(event)) return
+      const previewUrl = readMaybeRef(props.state?.previewImageUrl)
+      if (!previewUrl) return
+      if (readMaybeRef(props.state?.librarySaveDialogOpen) || hasBlockingModal()) return
+      if (isEditableOrMediaKeyTarget(event.target)) {
+        return
+      }
+      if (event.ctrlKey || event.metaKey || event.altKey) return
+      const key = String(event.key || '')
+      if (key === 'ArrowLeft') {
+        if (readMaybeRef(props.state?.canSwitchPreviewImage)) {
+          event.preventDefault()
+          event.stopPropagation()
+          props.state.showPrevPreviewImage?.()
+        }
+      } else if (key === 'ArrowRight') {
+        if (readMaybeRef(props.state?.canSwitchPreviewImage)) {
+          event.preventDefault()
+          event.stopPropagation()
+          props.state.showNextPreviewImage?.()
+        }
+      } else if (key === '+' || key === '=') {
+        event.preventDefault()
+        event.stopPropagation()
+        zoomPreviewImageIn()
+      } else if (key === '-') {
+        event.preventDefault()
+        event.stopPropagation()
+        zoomPreviewImageOut()
+      } else if (key === '0') {
+        event.preventDefault()
+        event.stopPropagation()
+        resetPreviewImageTransform()
+      } else if (key.toLowerCase() === 'r') {
+        event.preventDefault()
+        event.stopPropagation()
+        if (event.shiftKey) rotatePreviewImageLeft()
+        else rotatePreviewImageRight()
+      }
+    }
+
+    onMounted(() => {
+      if (typeof window !== 'undefined') {
+        window.addEventListener('keydown', onLightboxKeydown)
+      }
+    })
+
+    onBeforeUnmount(() => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', onLightboxKeydown)
+      }
+      if (mediaNoticeTimer) {
+        clearTimeout(mediaNoticeTimer)
+        mediaNoticeTimer = null
+      }
+    })
     const previewImageScale = ref(1)
     const previewImageRotation = ref(0)
 
@@ -1147,6 +1777,118 @@ export default defineComponent({
       void transcribe(message, { force: status === 'error' })
     }
 
+    const modalForwardKeyword = ref('')
+    const modalForwardSender = ref('')
+    const modalForwardRawActiveIndex = ref(0)
+    const modalForwardPopoutBusy = ref(false)
+    const chatHistoryModalBodyRef = ref(null)
+
+    const modalIsPrivacyMode = computed(() => Boolean(readMaybeRef(props.state?.privacyMode)))
+    const canOpenModalForwardPopout = computed(() => (
+      typeof window !== 'undefined'
+      && typeof window.wechatDesktop?.openForwardViewerWindow === 'function'
+      && window.wechatDesktop?.isForwardWindow !== true
+    ))
+    const modalRecordsList = computed(() => {
+      const list = readMaybeRef(props.state?.chatHistoryModalRecords)
+      return Array.isArray(list) ? list : []
+    })
+    const modalForwardSenders = computed(() => collectChatHistorySenders(modalRecordsList.value))
+    const modalForwardFilterResult = computed(() => filterChatHistoryRecords(modalRecordsList.value, {
+      keyword: modalForwardKeyword.value,
+      sender: modalForwardSender.value
+    }))
+    const modalForwardActiveMatchIndex = computed(() => {
+      const count = modalForwardFilterResult.value.matchedCount
+      if (count <= 0) return -1
+      return Math.min(Math.max(0, modalForwardRawActiveIndex.value), count - 1)
+    })
+
+    const scrollModalMatchIntoView = (matchIndex) => {
+      if (matchIndex < 0) return
+      const container = chatHistoryModalBodyRef.value
+      if (!container || typeof container.querySelector !== 'function') return
+      const target = container.querySelector(`[data-forward-match-index="${matchIndex}"]`)
+      if (target && typeof target.scrollIntoView === 'function') {
+        target.scrollIntoView({ block: 'nearest' })
+      }
+    }
+
+    const onModalForwardKeywordChange = (value) => {
+      modalForwardKeyword.value = String(value ?? '')
+      modalForwardRawActiveIndex.value = 0
+      if (modalForwardActiveMatchIndex.value >= 0) {
+        void nextTick(() => scrollModalMatchIntoView(modalForwardActiveMatchIndex.value))
+      }
+    }
+
+    const onModalForwardSenderChange = (value) => {
+      modalForwardSender.value = String(value ?? '')
+      modalForwardRawActiveIndex.value = 0
+      if (modalForwardActiveMatchIndex.value >= 0) {
+        void nextTick(() => scrollModalMatchIntoView(modalForwardActiveMatchIndex.value))
+      }
+    }
+
+    const stepModalForwardMatch = (delta) => {
+      const count = modalForwardFilterResult.value.matchedCount
+      if (count <= 0) return
+      const current = modalForwardActiveMatchIndex.value >= 0 ? modalForwardActiveMatchIndex.value : 0
+      const next = (current + delta + count) % count
+      modalForwardRawActiveIndex.value = next
+      void nextTick(() => scrollModalMatchIntoView(next))
+    }
+
+    const clearModalForwardFilter = () => {
+      modalForwardKeyword.value = ''
+      modalForwardSender.value = ''
+      modalForwardRawActiveIndex.value = 0
+    }
+
+    const exportModalChatHistory = (format) => {
+      try {
+        downloadChatHistoryExport({
+          title: String(readMaybeRef(props.state?.chatHistoryModalTitle) || '聊天记录'),
+          records: modalRecordsList.value,
+          format,
+          privacyMode: modalIsPrivacyMode.value
+        })
+      } catch (error) {
+        showErrorAlert(`导出失败：${error?.message || error}`)
+      }
+    }
+
+    const openModalChatHistoryPopout = async () => {
+      if (!canOpenModalForwardPopout.value || modalForwardPopoutBusy.value) return
+      modalForwardPopoutBusy.value = true
+      try {
+        const payload = serializeForwardViewerPayload({
+          account: String(readMaybeRef(props.state?.selectedAccount) || '').trim(),
+          title: String(readMaybeRef(props.state?.chatHistoryModalTitle) || '聊天记录'),
+          info: readMaybeRef(props.state?.chatHistoryModalInfo),
+          records: modalRecordsList.value,
+          privacyMode: modalIsPrivacyMode.value
+        })
+        await window.wechatDesktop.openForwardViewerWindow(payload)
+      } catch (error) {
+        showErrorAlert(`打开独立窗口失败：${error?.message || error}`)
+      } finally {
+        modalForwardPopoutBusy.value = false
+      }
+    }
+
+    watch(
+      [
+        () => readMaybeRef(props.state?.chatHistoryModalVisible),
+        () => readMaybeRef(props.state?.selectedAccount),
+        () => readMaybeRef(props.state?.selectedContact)?.username
+      ],
+      () => {
+        clearModalForwardFilter()
+      },
+      { flush: 'sync' }
+    )
+
     watch(
       () => readMaybeRef(props.state.previewImageUrl),
       () => {
@@ -1156,11 +1898,50 @@ export default defineComponent({
 
     return {
       ...props.state,
+      modalForwardKeyword,
+      modalForwardSender,
+      modalForwardSenders,
+      modalForwardFilterResult,
+      modalForwardActiveMatchIndex,
+      modalForwardPopoutBusy,
+      modalIsPrivacyMode,
+      canOpenModalForwardPopout,
+      chatHistoryModalBodyRef,
+      onModalForwardKeywordChange,
+      onModalForwardSenderChange,
+      stepModalForwardMatch,
+      clearModalForwardFilter,
+      exportModalChatHistory,
+      openModalChatHistoryPopout,
       libraryMessageItem,
       libraryMessageAccount,
       matterSource,
       matterAccount,
-      onSaveMatter,
+      inspectedMessage,
+      inspectedMessageAccount,
+      inspectedMessageConversation,
+      mediaActionBusy,
+      mediaActionNotice,
+      canQuoteMessage,
+      canMentionMessageSender,
+      onQuoteMessageClick,
+      onMentionMemberClick,
+      onOpenMessageInfoClick,
+      canCopyContextImage,
+      contextSaveTarget,
+      contextCoverTarget,
+      onCopyContextImageClick,
+      onSaveContextMediaClick,
+      onLightboxCopyImageClick,
+      onLightboxSaveImageClick,
+      previewStatus,
+      previewQualityLabel,
+      previewSaveLabel,
+      canOpenMediaPreviewWindow,
+      mediaPreviewPopoutBusy,
+      onOpenMediaPreviewWindow,
+      isSearchHitBlurred,
+      onSaveMatter, fileSource, onVerifyFile, showMediaNotice,
       onSaveLibraryMessage,
       canSaveLibraryMessage,
       previewImageScale,
@@ -1173,9 +1954,24 @@ export default defineComponent({
       onPreviewImageWheel,
       rotatePreviewImageLeft,
       rotatePreviewImageRight,
+      onMessageSearchInputEnter,
+      onMessageSearchInputEscape,
       canShowVoiceContextAction,
       onTranscribeVoiceClick,
     }
   }
 })
 </script>
+
+<style scoped>
+.chat-history-modal-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 84px;
+}
+
+.chat-history-row--active-match {
+  outline: 2px solid #07c160;
+  outline-offset: -2px;
+  background-color: rgba(7, 193, 96, 0.08);
+}
+</style>

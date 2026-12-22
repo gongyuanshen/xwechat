@@ -23,10 +23,7 @@ const formatError = (error) => {
 const logDesktopDebug = (phase, details = {}) => {
   if (!isDesktopShell()) return
   try {
-    window.wechatDesktop?.logDebug?.('nuxt-bootstrap', phase, {
-      href: String(window.location?.href || ''),
-      ...details
-    })
+    window.wechatDesktop?.logDebug?.('nuxt-bootstrap', phase, details)
   } catch {}
   try {
     console.info(`[nuxt-bootstrap] ${phase}`, details)

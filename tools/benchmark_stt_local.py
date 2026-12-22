@@ -68,7 +68,7 @@ def main():
         if device == 'cuda':
             # CUDA DLL 仅添加到测试进程，不修改系统 PATH。
             torch_lib = Path(sys.prefix) / 'Lib/site-packages/torch/lib'
-            handles = [os.add_dll_directory(str(torch_lib))] if torch_lib.exists() else []
+            handles = [os.add_dll_directory(str(torch_lib))] if torch_lib.exists() else []  # noqa: F841 - keeps the DLL directory registered
             os.environ['PATH'] = str(torch_lib) + os.pathsep + os.environ['PATH']
         model = WhisperModel(str(root / 'models' / ('whisper-' + name)), device=device,
                              compute_type='int8' if device == 'cpu' else 'float16',
@@ -173,7 +173,7 @@ def main():
     load_seconds = time.perf_counter() - load_start
     # 第一条单独预热；所有模型使用相同样本，不计入热运行速度。
     started = time.perf_counter()
-    warmup_text = transcribe(audio[samples[0]['id']])
+    transcribe(audio[samples[0]['id']])
     sync()
     warmup_seconds = time.perf_counter() - started
     print(json.dumps(dict(event='loaded', model=key, load_seconds=load_seconds,

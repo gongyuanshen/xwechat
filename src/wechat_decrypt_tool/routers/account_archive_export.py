@@ -23,9 +23,8 @@ from ..export_crypto import (
     erase_export_content_key,
 )
 
-from ..path_fix import PathFixRoute
 
-router = APIRouter(route_class=PathFixRoute)
+router = APIRouter()
 
 
 class AccountArchiveExportRequest(BaseModel):
@@ -459,7 +458,7 @@ def _run_account_archive_export(export_id: str, payload: dict[str, Any]) -> None
 
 
 @router.post("/api/account/archive_export", summary="Create account archive export job")
-async def export_account_archive(req: AccountArchiveExportRequest):
+def export_account_archive(req: AccountArchiveExportRequest):
     account_dir = _resolve_account_dir(req.account)
     if not req.include_databases and not req.include_resources:
         raise HTTPException(status_code=400, detail="Please select at least one export option.")
@@ -500,7 +499,7 @@ async def export_account_archive(req: AccountArchiveExportRequest):
 
 
 @router.get("/api/account/archive_export/download", summary="Download account archive by file path")
-async def download_account_archive(path: str):
+def download_account_archive(path: str):
     zip_path = Path(str(path or "").strip()).expanduser().resolve()
     if not zip_path.exists() or not zip_path.is_file():
         raise HTTPException(status_code=404, detail="Export file not found.")
@@ -514,7 +513,7 @@ async def download_account_archive(path: str):
 
 
 @router.get("/api/account/archive_export/{export_id}", summary="Get account archive export job")
-async def get_account_archive_export(export_id: str):
+def get_account_archive_export(export_id: str):
     job = _get_job(export_id)
     if not job:
         raise HTTPException(status_code=404, detail="Export not found.")
@@ -522,7 +521,7 @@ async def get_account_archive_export(export_id: str):
 
 
 @router.delete("/api/account/archive_export/{export_id}", summary="Cancel account archive export job")
-async def cancel_account_archive_export(export_id: str):
+def cancel_account_archive_export(export_id: str):
     job = _get_job(export_id)
     if not job:
         raise HTTPException(status_code=404, detail="Export not found.")

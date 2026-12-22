@@ -3,6 +3,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import Preview from './LocalSearchPreview.vue'
 import LocalSearchSettings from '../../components/LocalSearchSettings.vue'
 import { useChatAccountsStore } from '../../stores/chatAccounts'
+import { useApplicationAccountsStore } from '../../stores/applicationAccounts'
 import '@fortawesome/fontawesome-free/css/all.min.css'
 import '../../assets/css/ai-settings.css'
 // 独立交互验收页，只使用虚构数据，不连接用户账号或模型服务。
@@ -70,9 +71,18 @@ globalThis.useAiApi=()=>({request:async(path,options={})=>{
     }
     return usageRows.filter(row=>!row.history_hidden)
   }
-  if(path==='/settings')return {profiles:usagePreview?[]:[{id:'preview',name:'日常对话',provider:'deepseek',model:'preview-model',protocol:'openai',base_url:'https://api.deepseek.com/v1',vision:false,context_window:128000,model_metadata:modelMetadata}],presets:[],defaults:{text:'preview'}}
+  if(path==='/chatgpt')return {accounts:[]}
+  if(path==='/permissions')return {...options.query,targets:[],grants:[]}
+  if(path==='/settings'){
+    const current={profile_id:'preview',revision:1,model_id:'preview-model'}
+    const profiles=usagePreview?[]:[{id:'preview',revision:1,name:'日常对话',provider:'deepseek',model:'preview-model',protocol:'openai',base_url:'https://api.deepseek.com/v1',vision:false,context_window:128000,model_metadata:modelMetadata}]
+    const routing={version:1,features:{agent:{label:'Agent 对话',disclosure:'合成对话'}},
+      bindings:usagePreview?{}:{default:current},effective:usagePreview?{}:{agent:current},errors:usagePreview?{agent:'请先选择模型'}:{}}
+    return {profiles,presets:[],routing}
+  }
   if(path==='/models')return {models:['preview-model'],model_details:[modelMetadata]}
   return []
 }})
 const pinia=createPinia();setActivePinia(pinia);useChatAccountsStore().selectedAccount='演示账号'
+useApplicationAccountsStore().$patch({loaded:true,accounts:['演示账号'],chatAccounts:['演示账号'],selectedAccount:'演示账号'})
 createApp(Preview).use(pinia).component('LocalSearchSettings',LocalSearchSettings).mount('#app')

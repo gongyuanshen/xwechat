@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import struct
 
+from .snapshot_file_protection import open_snapshot_file
 from .sqlite_wal import _checksum
 
 
@@ -20,6 +21,32 @@ class WalCaptureError(RuntimeError):
     def __init__(self, stage: str, message: str):
         super().__init__(message)
         self.stage = stage
+
+
+def open_source_file(path: Path):
+    try:
+        return open_snapshot_file(path)
+    except OSError as exc:
+        # A conflicting writer may release its handle; an ACL denial must still stop the task.
+        if getattr(exc, 'winerror', None) in (32, 33):
+            raise WalCaptureError('source_busy', f'Source file is busy: {path.name} (WinError {exc.winerror})') from exc
+        raise
+
+
+def session_hint_changed(path: Path, identity: tuple[int, int], mx_frame: int) -> bool:
+    """An untrusted wake-up hint. Only a subsequent locked probe can attest to a commit."""
+    try:
+        stream = open_source_file(path)
+    except FileNotFoundError:
+        # Closing the last connection can remove SHM. Recheck the entire inventory now.
+        return True
+    with stream:
+        info = os.fstat(stream.fileno())
+        if (info.st_dev, info.st_ino) != identity:
+            return True
+        # Avoid buffered read-ahead into the SQLite lock bytes. Do not keep SHM open while waiting.
+        header = os.read(stream.fileno(), 20)
+        return header[16:20] != struct.pack('<I', mx_frame)
 
 
 @contextmanager
@@ -110,14 +137,14 @@ def pin_wal_files(database: Path):
     import msvcrt
 
     with ExitStack() as stack:
-        main = stack.enter_context(database.open('rb'))
+        main = stack.enter_context(open_source_file(database))
         main_handle = msvcrt.get_osfhandle(main.fileno())
         # The DB SHARED lock prevents the last owner from deleting WAL/SHM or
         # switching journal mode; PENDING is held only during lock acquisition.
         with _lock(main_handle, 0x40000000):
             stack.enter_context(_lock(main_handle, 0x40000002, 510))
         shm_path = Path(str(database) + '-shm')
-        shm = stack.enter_context(shm_path.open('rb'))
+        shm = stack.enter_context(open_source_file(shm_path))
         shm_handle = msvcrt.get_osfhandle(shm.fileno())
         try:
             stack.enter_context(_lock(shm_handle, 128, exclusive=True))
@@ -138,7 +165,7 @@ def pin_wal_files(database: Path):
                 raise WalCaptureError('source_format', 'WAL-index header is incomplete')
             mapped = stack.enter_context(mmap.mmap(shm.fileno(), 96, access=mmap.ACCESS_READ))
             wal_path = Path(str(database) + '-wal')
-            wal = stack.enter_context(wal_path.open('rb'))
+            wal = stack.enter_context(open_source_file(wal_path))
             streams[wal_path] = wal
         for path, stream in streams.items():
             if not os.path.samestat(os.fstat(stream.fileno()), path.stat()):

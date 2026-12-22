@@ -840,12 +840,17 @@ const WechatEmojiTable: Record<string, string> = {
 
 export default WechatEmojiTable;
 
-// 构建正则表达式匹配所有 emoji key
-const emojiKeys = Object.keys(WechatEmojiTable);
-// 按长度降序排序，确保长的 key 优先匹配
-const sortedKeys = emojiKeys.sort((a, b) => b.length - a.length);
-const escapedKeys = sortedKeys.map(k => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-const emojiRegex = new RegExp(`(${escapedKeys.join('|')})`, 'g');
+// 惰性构建正则表达式匹配所有 emoji key，避免模块加载期阻塞主线程
+let cachedEmojiRegex: RegExp | null = null;
+function getEmojiRegex(): RegExp {
+  if (!cachedEmojiRegex) {
+    // 按长度降序排序，确保长的 key 优先匹配
+    const sortedKeys = Object.keys(WechatEmojiTable).sort((a, b) => b.length - a.length);
+    const escapedKeys = sortedKeys.map(k => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    cachedEmojiRegex = new RegExp(`(${escapedKeys.join('|')})`, 'g');
+  }
+  return cachedEmojiRegex;
+}
 
 export interface TextSegment {
   type: 'text' | 'emoji';
@@ -853,14 +858,35 @@ export interface TextSegment {
   emojiSrc?: string;
 }
 
+const EMOJI_PARSE_CACHE_LIMIT = 512;
+const EMOJI_PARSE_CACHE_MAX_LEN = 500;
+const emojiParseCache = new Map<string, readonly TextSegment[]>();
+
 // 解析文本，将 emoji 代码转换为分段数组
 export function parseTextWithEmoji(text: string): TextSegment[] {
   if (!text) return [];
+
+  // All 683 keys in WechatEmojiTable contain '[' or '/'; skip the alternation regex on plain text.
+  if (text.indexOf('[') === -1 && text.indexOf('/') === -1) {
+    return [{ type: 'text', content: text }];
+  }
+
+  const cacheable = text.length <= EMOJI_PARSE_CACHE_MAX_LEN;
+  if (cacheable) {
+    const cached = emojiParseCache.get(text);
+    if (cached) {
+      // Promote to most-recently-used position.
+      emojiParseCache.delete(text);
+      emojiParseCache.set(text, cached);
+      return cached as TextSegment[];
+    }
+  }
 
   const segments: TextSegment[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
 
+  const emojiRegex = getEmojiRegex();
   emojiRegex.lastIndex = 0;
   while ((match = emojiRegex.exec(text)) !== null) {
     // 添加 emoji 前的文本
@@ -880,6 +906,16 @@ export function parseTextWithEmoji(text: string): TextSegment[] {
   // 添加剩余文本
   if (lastIndex < text.length) {
     segments.push({ type: 'text', content: text.slice(lastIndex) });
+  }
+
+  if (cacheable) {
+    for (const seg of segments) Object.freeze(seg);
+    Object.freeze(segments);
+    if (emojiParseCache.size >= EMOJI_PARSE_CACHE_LIMIT) {
+      const oldestKey = emojiParseCache.keys().next().value;
+      if (oldestKey !== undefined) emojiParseCache.delete(oldestKey);
+    }
+    emojiParseCache.set(text, segments);
   }
 
   return segments;

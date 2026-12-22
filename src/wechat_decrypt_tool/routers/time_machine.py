@@ -5,10 +5,14 @@ import sqlite3
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from .ai import account_name, local_only
+from ..access_control import local_only
 from ..account_workers import account_to_thread
 from ..chat_helpers import _resolve_account_dir
 from .. import time_machine_service as service
+
+
+def account_name(account):
+    return _resolve_account_dir(account).name
 
 
 router = APIRouter(prefix='/api/time-machine', dependencies=[Depends(local_only)])

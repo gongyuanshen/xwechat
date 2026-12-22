@@ -13,6 +13,16 @@ class ContextOverflow(ProviderFailure):
     pass
 
 
+def summary_text_problem(summary, target):
+    if not summary:
+        return '模型返回空摘要'
+    if 'Previous conversation was too long to summarize.' in summary:
+        return '模型返回摘要失败占位文本'
+    if size(summary) > target:
+        return f'摘要仍过长（{size(summary)} 字节，上限 {target} 字节）'
+    return ''
+
+
 def size(value):
     if not isinstance(value, str):
         value = json.dumps(value, ensure_ascii=False, default=str)

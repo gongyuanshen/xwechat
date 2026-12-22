@@ -23,12 +23,19 @@ from .providers import (ProviderFailure, analysis_messages, audit_task_id, captu
 
 def delivery_mode(profile):
     """Choose before requesting; a failed stream never changes this decision."""
-    if profile.get('protocol') not in {'openai', 'anthropic'}:
+    if profile.get('protocol') not in {'openai', 'anthropic', 'responses'}:
         raise ValueError('该模型协议没有已实现的标签流式调用路径')
     streaming = profile.get('model_metadata', {}).get('streaming')
     if streaming is not None and type(streaming) is not bool:
         raise ValueError('模型 streaming 能力必须为布尔值')
     return 'batch' if streaming is False else 'stream'
+
+
+def label_delivery(profile):
+    mode = delivery_mode(profile)
+    native = (mode == 'batch' and profile['protocol'] == 'anthropic'
+              and profile.get('model_metadata', {}).get('structured_output') is True)
+    return mode, LabelsOutput.model_json_schema() if native else None
 
 
 class LabelOutputError(ProviderFailure):
@@ -162,13 +169,13 @@ def _text(content):
     return ''.join(text)
 
 
-async def _responses(client, messages, options, mode, native_output):
+async def _responses(client, messages, options, mode, extra):
     if mode == 'stream':
         async with aclosing(client.astream(messages, config={'callbacks': []}, **options)) as stream:
             async for response in stream:
                 yield response
-    elif native_output:
-        bundle = await client.with_structured_output(LabelsOutput.model_json_schema(), method='json_schema',
+    elif extra is not None:
+        bundle = await client.with_structured_output(extra, method='json_schema',
             include_raw=True).ainvoke(messages, config={'callbacks': []}, **options)
         # The raw response goes through our parser, never the SDK's repaired object.
         yield bundle['raw']
@@ -187,7 +194,9 @@ async def iter_labels(models, profile, prompt, expected_sources, *, allowed_sour
     from .agent_budget import active_budget, check_request, output_limit, ContextOverflow, is_context_error
     from .context_meter import active_meter
 
-    mode = delivery_mode(profile)
+    from .model_access import audit_scope, check, guarded_http
+    check(models.store, profile, account)
+    mode, extra = label_delivery(profile)
     parser = _Labels(expected_sources, allowed_sources)
     with model_policy(strict_output=True):
         policy = call_policy.get()
@@ -196,8 +205,6 @@ async def iter_labels(models, profile, prompt, expected_sources, *, allowed_sour
             profile = constrain_reasoning_profile(profile)
         messages = analysis_messages(prompt, LabelsOutput)
         metadata = profile.get('model_metadata', {})
-        native_output = mode == 'batch' and profile['protocol'] == 'anthropic' and metadata.get('structured_output') is True
-        extra = LabelsOutput.model_json_schema() if native_output else None
         if active_budget.get():
             check_request(profile, messages, extra)
         hook = model_attempt_hook.get()
@@ -205,7 +212,7 @@ async def iter_labels(models, profile, prompt, expected_sources, *, allowed_sour
             hook()
         started, queued = time.time(), time.monotonic()
         requested = None
-        audit = {'id': uuid.uuid4().hex, 'profile_id': profile['id'], 'profile_name': profile.get('name', ''),
+        audit = {**audit_scope(profile), 'id': uuid.uuid4().hex, 'profile_id': profile['id'], 'profile_name': profile.get('name', ''),
                  'model': profile.get('model', ''), 'provider': profile.get('provider', ''),
                  'profile_revision': profile.get('revision'), 'account': account, 'task_id': audit_task_id.get(),
                  'subtask_id': subtask_id.get(), 'attempt': 1, 'started_at': started, 'image_count': 0,
@@ -220,7 +227,7 @@ async def iter_labels(models, profile, prompt, expected_sources, *, allowed_sour
         timeout_phase = 'queue'
         try:
             terminal = mode == 'batch'
-            async with timeout, models.semaphore:
+            async with timeout, models.semaphore, guarded_http(models.store, profile) as http:
                 requested = time.monotonic()
                 timeout_phase = 'batch_total' if mode == 'batch' else 'provider_io'
                 if mode == 'stream':
@@ -235,9 +242,9 @@ async def iter_labels(models, profile, prompt, expected_sources, *, allowed_sour
                 if profile['protocol'] == 'openai':
                     if metadata.get('structured_output') is True:
                         options['response_format'] = {'type': 'json_object'}
-                audit['output_format'] = 'json_schema' if native_output else options.get('response_format', {}).get('type', 'text')
+                audit['output_format'] = 'json_schema' if extra is not None else options.get('response_format', {}).get('type', 'text')
                 with tracing_context(enabled=False):
-                    client = models.client(profile)
+                    client = models.client(profile, direct_http=http)
                     if profile['protocol'] == 'openai' and mode == 'stream':
                         from langchain_openai import ChatOpenAI
                         if isinstance(client, ChatOpenAI):
@@ -247,7 +254,7 @@ async def iter_labels(models, profile, prompt, expected_sources, *, allowed_sour
                         else:
                             # The existing ReasoningClient maps this option itself.
                             options['stream_usage'] = True
-                    async with aclosing(_responses(client, messages, options, mode, native_output)) as responses:
+                    async with aclosing(_responses(client, messages, options, mode, extra)) as responses:
                         while True:
                             if mode == 'stream':
                                 timeout_phase = 'stream_idle' if audit['received_chunks'] else 'first_response'
@@ -277,6 +284,7 @@ async def iter_labels(models, profile, prompt, expected_sources, *, allowed_sour
                             if (getattr(response, 'tool_calls', None) or getattr(response, 'tool_call_chunks', None)
                                     or finish in {'tool_calls', 'function_call'}):
                                 raise _invalid('模型返回了工具调用，而不是所请求的消息标签。', 'unexpected_tool_call')
+                            check(models.store, profile, account)
                             for label in parser.feed(_text(response.content)):
                                 audit['labels_emitted'] += 1
                                 yield label
@@ -301,6 +309,8 @@ async def iter_labels(models, profile, prompt, expected_sources, *, allowed_sour
             status = getattr(exc, 'status_code', None)
             if status == 429:
                 scheduler().throttled()
+            if isinstance(exc, ProviderFailure):
+                exc.record(audit)
             if capture_sdk_truncation(audit, exc):
                 reason = 'output_truncated'
             elif isinstance(exc, ProviderFailure) and exc.reason:
@@ -322,6 +332,8 @@ async def iter_labels(models, profile, prompt, expected_sources, *, allowed_sour
                 detail = '模型服务拒绝处理本批消息（内容过滤或拒绝响应），已保留先前完成的标签；未自动重试或跳过。'
             elif reason in {'provider_failed', 'provider_cancelled'}:
                 detail = '模型服务返回失败或取消状态，已保留先前完成的标签。'
+            elif isinstance(exc, ProviderFailure):
+                detail = str(exc)
             elif reason == 'timeout':
                 audit.update(timeout_phase=timeout_phase if timeout.expired() else 'provider_io',
                              timeout_seconds=policy.seconds if timeout.expired() else None)

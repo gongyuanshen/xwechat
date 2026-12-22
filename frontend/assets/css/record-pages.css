@@ -1,19 +1,24 @@
-/* WeChat-aligned list surfaces for mini programs, finder, and payments. */
+/* WeChat-aligned list surfaces for mini programs, finder, and payments (glass island shell + bento entries). */
 .records-page {
-  --wx-page-bg: var(--app-shell-bg, #ededed);
-  --wx-panel: var(--app-surface-bg, #ffffff);
-  --wx-soft: var(--app-surface-soft, #f7f7f7);
-  --wx-muted-surface: var(--app-surface-muted, #f3f3f3);
-  --wx-hover: #f5f7f5;
-  --wx-active: #eaf8ef;
-  --wx-line: #e2e5e2;
-  --wx-line-strong: #d3d7d3;
-  --wx-text: var(--app-text-primary, #191919);
-  --wx-text-secondary: #555b56;
-  --wx-text-muted: #6d746e;
-  --wx-green: var(--app-accent, #07c160);
-  --wx-green-dark: #058f48;
-  --wx-green-soft: #e9f8ef;
+  --wx-page-bg: transparent;
+  --wx-panel: var(--chat-bg);
+  --wx-soft: var(--bento-bg);
+  --wx-muted-surface: var(--track-bg);
+  --wx-hover: color-mix(in srgb, var(--accent) 7%, var(--bento-bg));
+  --wx-active: color-mix(in srgb, var(--accent) 12%, transparent);
+  --wx-line: color-mix(in srgb, var(--txt-1) 9%, transparent);
+  --wx-line-strong: var(--island-border);
+  --wx-card-border: var(--bento-border);
+  --wx-text: var(--txt-1);
+  --wx-text-secondary: var(--txt-2);
+  --wx-text-muted: var(--txt-3);
+  --wx-green: var(--accent);
+  --wx-green-dark: var(--accent);
+  --wx-green-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --wx-on-accent: #ffffff;
+  --wx-island-shadow: 0 12px 32px rgba(20, 118, 88, 0.08), 0 2px 6px rgba(20, 118, 88, 0.04), inset 0 1.5px 0 rgba(255, 255, 255, 0.6);
+  --wx-card-shadow: 0 6px 18px rgba(20, 108, 84, 0.07), 0 1.5px 4px rgba(16, 60, 48, 0.04), inset 0 1.5px 0 rgba(255, 255, 255, 0.55);
+  --wx-track-shadow: inset 0 1.5px 4px rgba(16, 62, 50, 0.09);
   --wx-blue: #576b95;
   --wx-blue-soft: #eef1f6;
   --wx-red: #9a5050;
@@ -27,7 +32,7 @@
   width: 100%;
   height: 100%;
   min-height: 0;
-  padding: 16px;
+  padding: 10px;
   overflow: hidden;
   color: var(--wx-text);
   background: var(--wx-page-bg);
@@ -35,10 +40,13 @@
   letter-spacing: 0;
 }
 
-.records-page,
-.records-page * {
+.records-page {
   box-sizing: border-box;
   letter-spacing: 0;
+}
+
+.records-page .privacy-blur {
+  transition: none;
 }
 
 .records-page button,
@@ -68,8 +76,9 @@
   overflow: hidden;
   flex-direction: column;
   border: 1px solid var(--wx-line-strong);
-  border-radius: 8px;
+  border-radius: 20px;
   background: var(--wx-panel);
+  box-shadow: var(--wx-island-shadow);
 }
 
 .records-masthead {
@@ -81,7 +90,7 @@
   gap: 24px;
   padding: 14px 18px;
   border-bottom: 1px solid var(--wx-line);
-  background: var(--wx-panel);
+  background: transparent;
 }
 
 .records-masthead__identity {
@@ -138,19 +147,20 @@
   height: 38px;
   align-items: center;
   overflow: hidden;
-  border: 1px solid transparent;
-  border-radius: 6px;
+  border: 1px solid var(--wx-line);
+  border-radius: 999px;
   background: var(--wx-muted-surface);
+  box-shadow: var(--wx-track-shadow);
   transition: border-color 150ms ease, background-color 150ms ease;
 }
 
 .records-search:hover {
-  background: var(--wx-soft);
+  background: color-mix(in srgb, var(--wx-muted-surface) 80%, var(--wx-soft));
 }
 
 .records-search:focus-within {
   border-color: color-mix(in srgb, var(--wx-green) 45%, var(--wx-line));
-  background: var(--wx-panel);
+  background: var(--wx-soft);
 }
 
 .records-search > i {
@@ -202,7 +212,7 @@
   width: 30px;
   height: 30px;
   margin-right: 3px;
-  border-radius: 5px;
+  border-radius: 999px;
   font-size: 12px;
 }
 
@@ -210,7 +220,10 @@
   flex: 0 0 38px;
   width: 38px;
   height: 38px;
-  border-radius: 6px;
+  border: 1px solid var(--wx-card-border);
+  border-radius: 999px;
+  background: var(--wx-soft);
+  box-shadow: var(--wx-card-shadow);
   font-size: 14px;
 }
 
@@ -233,8 +246,8 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  background: var(--wx-panel);
-  scrollbar-color: #b5b8b5 transparent;
+  background: transparent;
+  scrollbar-color: var(--scrollbar-thumb, rgba(88, 126, 112, 0.24)) transparent;
   scrollbar-width: thin;
 }
 
@@ -271,7 +284,7 @@
   width: 44px;
   height: 44px;
   place-items: center;
-  border-radius: 8px;
+  border-radius: 15px;
   color: var(--wx-green-dark);
   background: var(--wx-green-soft);
   font-size: 16px;
@@ -311,9 +324,9 @@
   justify-content: center;
   gap: 8px;
   margin: 16px auto 20px;
-  padding: 8px 16px;
-  border: 0;
-  border-radius: 6px;
+  padding: 8px 18px;
+  border: 1px solid color-mix(in srgb, var(--wx-green) 28%, transparent);
+  border-radius: 999px;
   color: var(--wx-green-dark);
   background: var(--wx-green-soft);
   cursor: pointer;
@@ -324,7 +337,7 @@
 }
 
 .records-more:hover:not(:disabled) {
-  color: #ffffff;
+  color: var(--wx-on-accent);
   background: var(--wx-green);
 }
 
@@ -349,14 +362,14 @@
   gap: 16px;
   padding: 0 18px;
   border-bottom: 1px solid var(--wx-line);
-  background: var(--wx-soft);
+  background: color-mix(in srgb, var(--wx-soft) 92%, var(--modal-bg, #ffffff));
 }
 
 .mini-index {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 0 14px;
-  padding: 2px 14px 14px;
+  gap: 10px;
+  padding: 12px 14px 14px;
 }
 
 .mini-entry {
@@ -366,10 +379,14 @@
   min-width: 0;
   min-height: 118px;
   align-content: center;
-  padding: 15px 8px;
-  border-bottom: 1px solid var(--wx-line);
-  border-radius: 6px;
-  transition: background-color 150ms ease;
+  padding: 15px 12px;
+  border: 1px solid var(--wx-card-border);
+  border-radius: 16px;
+  background: var(--wx-soft);
+  box-shadow: var(--wx-card-shadow);
+  transition: background-color 150ms ease, border-color 150ms ease;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 118px;
 }
 
 .mini-entry:hover {
@@ -382,7 +399,7 @@
   height: 50px;
   place-items: center;
   overflow: hidden;
-  border-radius: 8px;
+  border-radius: 12px;
   color: var(--wx-green-dark);
   background: var(--wx-green-soft);
   font-size: 18px;
@@ -484,7 +501,7 @@
   gap: 18px;
   padding: 0 18px;
   border-bottom: 1px solid var(--wx-line);
-  background: var(--wx-soft);
+  background: color-mix(in srgb, var(--wx-soft) 92%, var(--modal-bg, #ffffff));
 }
 
 .finder-overview__heading {
@@ -529,9 +546,11 @@
 }
 
 .finder-film {
+  display: grid;
+  gap: 10px;
   width: min(100%, 980px);
   margin: 0 auto;
-  padding: 2px 18px 18px;
+  padding: 12px 18px 18px;
 }
 
 .finder-entry {
@@ -541,10 +560,14 @@
   gap: 16px;
   min-width: 0;
   min-height: 104px;
-  padding: 16px 6px;
-  border-bottom: 1px solid var(--wx-line);
-  border-radius: 6px;
-  transition: background-color 150ms ease;
+  padding: 14px 12px;
+  border: 1px solid var(--wx-card-border);
+  border-radius: 18px;
+  background: var(--wx-soft);
+  box-shadow: var(--wx-card-shadow);
+  transition: background-color 150ms ease, border-color 150ms ease;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 104px;
 }
 
 .finder-entry--openable {
@@ -561,7 +584,7 @@
   aspect-ratio: 1 / 1;
   place-items: center;
   overflow: hidden;
-  border-radius: 7px;
+  border-radius: 12px;
   color: var(--wx-green-dark);
   background: var(--wx-muted-surface);
   font-size: 18px;
@@ -599,8 +622,8 @@
 
 .finder-entry__paid {
   flex: 0 0 auto;
-  padding: 2px 6px;
-  border-radius: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
   color: var(--wx-amber);
   background: var(--wx-amber-soft);
   font-size: 13px;
@@ -638,8 +661,8 @@
 
 .finder-entry__status {
   justify-self: end;
-  padding: 4px 8px;
-  border-radius: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
   color: var(--wx-text-secondary);
   background: var(--wx-muted-surface);
   font-size: 13px;
@@ -663,7 +686,7 @@
   width: 34px;
   height: 34px;
   place-items: center;
-  border-radius: 6px;
+  border-radius: 999px;
   font-size: 12px;
 }
 
@@ -675,7 +698,7 @@
 }
 
 .finder-entry__action:hover {
-  color: #ffffff;
+  color: var(--wx-on-accent);
   background: var(--wx-green);
 }
 
@@ -699,7 +722,7 @@
   gap: 18px;
   padding: 0 18px;
   border-bottom: 1px solid var(--wx-line);
-  background: var(--wx-soft);
+  background: color-mix(in srgb, var(--wx-soft) 92%, var(--modal-bg, #ffffff));
 }
 
 .payments-filter {
@@ -707,8 +730,10 @@
   flex: 0 0 auto;
   gap: 2px;
   padding: 3px;
-  border-radius: 7px;
+  border: 1px solid var(--wx-line);
+  border-radius: 999px;
   background: var(--wx-muted-surface);
+  box-shadow: var(--wx-track-shadow);
 }
 
 .payments-filter button {
@@ -719,8 +744,8 @@
   justify-content: center;
   gap: 7px;
   padding: 0 12px;
-  border: 0;
-  border-radius: 5px;
+  border: 1px solid transparent;
+  border-radius: 999px;
   color: var(--wx-text-secondary);
   background: transparent;
   cursor: pointer;
@@ -731,12 +756,15 @@
 
 .payments-filter button:hover {
   color: var(--wx-text);
-  background: color-mix(in srgb, var(--wx-panel) 70%, transparent);
+  background: color-mix(in srgb, var(--wx-soft) 70%, transparent);
 }
 
 .payments-filter button.is-active {
+  border-color: var(--wx-card-border);
   color: var(--wx-green-dark);
-  background: var(--wx-panel);
+  background: var(--wx-soft);
+  box-shadow: var(--wx-card-shadow);
+  font-weight: 500;
 }
 
 .payments-stats {
@@ -776,10 +804,10 @@
 .ledger {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 0 14px;
+  gap: 10px;
   width: 100%;
   margin: 0 auto;
-  padding: 2px 14px 18px;
+  padding: 12px 14px 18px;
 }
 
 .ledger-row {
@@ -793,11 +821,15 @@
   gap: 10px 11px;
   min-width: 0;
   min-height: 150px;
-  padding: 15px 7px;
-  border-bottom: 1px solid var(--wx-line);
-  border-radius: 6px;
+  padding: 15px 12px;
+  border: 1px solid var(--wx-card-border);
+  border-radius: 16px;
+  background: var(--wx-soft);
+  box-shadow: var(--wx-card-shadow);
   cursor: pointer;
-  transition: background-color 150ms ease;
+  transition: background-color 150ms ease, border-color 150ms ease;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 150px;
 }
 
 .ledger-row:hover {
@@ -817,7 +849,7 @@
   width: 44px;
   height: 44px;
   overflow: hidden;
-  border-radius: 7px;
+  border-radius: 12px;
   color: var(--wx-green-dark);
   background: var(--wx-green-soft);
 }
@@ -948,7 +980,7 @@
   width: 30px;
   height: 30px;
   place-items: center;
-  border-radius: 6px;
+  border-radius: 999px;
   color: var(--wx-text-muted);
   font-size: 11px;
   transition: color 150ms ease, background-color 150ms ease, transform 150ms ease;
@@ -961,20 +993,10 @@
 }
 
 html[data-theme='dark'] .records-page {
-  --wx-page-bg: var(--app-shell-bg, #191919);
-  --wx-panel: var(--app-surface-bg, #242424);
-  --wx-soft: var(--app-surface-soft, #2e2e2e);
-  --wx-muted-surface: var(--app-surface-muted, #2f2f2f);
-  --wx-hover: #2c312d;
-  --wx-active: #263a2d;
-  --wx-line: #343934;
-  --wx-line-strong: #414741;
-  --wx-text: var(--app-text-primary, #f5f5f5);
-  --wx-text-secondary: #c8cec8;
-  --wx-text-muted: #a6ada6;
-  --wx-green: var(--app-accent, #3eb575);
-  --wx-green-dark: #81c59c;
-  --wx-green-soft: #263a2d;
+  --wx-on-accent: #0b1c16;
+  --wx-island-shadow: 0 12px 32px rgba(0, 0, 0, 0.32), inset 0 1.5px 0 rgba(255, 255, 255, 0.1);
+  --wx-card-shadow: 0 6px 18px rgba(0, 0, 0, 0.24), inset 0 1.5px 0 rgba(255, 255, 255, 0.08);
+  --wx-track-shadow: inset 0 1.5px 4px rgba(0, 0, 0, 0.32);
   --wx-blue: #9daac7;
   --wx-blue-soft: #2d3442;
   --wx-red: #d38a89;
@@ -1057,6 +1079,7 @@ html[data-theme='dark'] .records-page {
   .records-page__frame {
     border: 0;
     border-radius: 0;
+    box-shadow: none;
   }
 
   .records-masthead {

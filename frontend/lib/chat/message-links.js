@@ -50,7 +50,9 @@ export const openMessageExternalUrl = async (value) => {
     try {
       const result = await window.wechatDesktop.openExternalUrl(url)
       if (result?.ok !== false) return true
-    } catch {}
+    } catch (error) {
+      console.warn('[message-links] 桌面端打开外部链接失败，回退浏览器打开:', error)
+    }
   }
 
   try {

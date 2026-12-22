@@ -38,7 +38,7 @@ describe('AI 侧栏宽度', () => {
     vi.stubGlobal('innerWidth',1400); window.dispatchEvent(new Event('resize'))
     expect(wrapper.vm.width).toBe(520)
     await separator.trigger('keydown',{key:'Home'}); expect(wrapper.vm.width).toBe(320)
-    await separator.trigger('keydown',{key:'End'}); expect(wrapper.vm.width).toBe(1080)
+    await separator.trigger('keydown',{key:'End'}); expect(wrapper.vm.width).toBe(1000)
     await separator.trigger('dblclick'); expect(wrapper.vm.width).toBe(440)
   })
 })

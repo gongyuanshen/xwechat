@@ -6,6 +6,21 @@ import aiosqlite
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 
+class _CheckpointLock(asyncio.Lock):
+    def __init__(self, connection):
+        super().__init__()
+        self.connection = connection
+
+    async def __aexit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is not None:
+                # A cancelled await can still leave an INSERT queued on the SQLite worker.
+                # Roll it back before a sibling can commit it or a live cursor defers close.
+                await self.connection.rollback()
+        finally:
+            self.release()
+
+
 class CheckpointPool:
     def __init__(self, path):
         self.path = str(path)
@@ -21,6 +36,8 @@ class CheckpointPool:
                 connection = await aiosqlite.connect(self.path, timeout=30)
                 try:
                     saver = AsyncSqliteSaver(connection)
+                    # LangGraph holds this lock across each statement batch and its commit.
+                    saver.lock = _CheckpointLock(connection)
                     await saver.setup()
                 except BaseException:
                     await connection.close()
@@ -35,7 +52,9 @@ class CheckpointPool:
                 self.users -= 1
                 if not self.users:
                     self.saver = None
-                    await saver.conn.close()
+                    # A stream can stop before its last background checkpoint finishes.
+                    async with saver.lock:
+                        await saver.conn.close()
 
 
 def checkpoint_session(service):

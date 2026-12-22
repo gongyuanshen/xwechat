@@ -8,11 +8,15 @@ from .ai.service import get_ai_service
 from .app_paths import get_output_dir
 from .application_backup import KINDS
 from .chat_accounts import _safe_account_name, list_chat_account_names
-from .routers.ai import account_name as chat_account_name
+from .chat_helpers import _resolve_account_dir
 from .snapshot_registry import begin_account_work
 
 
-ACCOUNT_RECORD_KINDS = (*KINDS, 'agent_thread')
+def chat_account_name(account):
+    return _resolve_account_dir(account).name
+
+
+ACCOUNT_RECORD_KINDS = (*KINDS, 'agent_thread', 'agent_specialist', 'knowledge_registry')
 
 
 def application_account_dir(account):

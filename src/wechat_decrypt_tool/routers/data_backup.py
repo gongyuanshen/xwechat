@@ -2,13 +2,14 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 
-from .ai import local_only
+from ..access_control import local_only
 from ..application_accounts import application_account_name as account_name, application_account_work as account_work
 from ..ai.service import get_ai_service
 from ..application_backup import ApplicationBackupError, ApplicationBackupConflict, export_backup, restore_backup, apply_backup
+from ..credential_vault import CredentialVaultLockedError, get_credential_vault
 from ..library_service import LibraryService
 
 
@@ -27,8 +28,16 @@ class BackupDownload(FileResponse):
             self.temporary.cleanup()
 
 
+def _check_lock_epoch(request: Request, message: str):
+    epoch = getattr(request.state, 'app_lock_request_epoch', None)
+    if epoch is not None and not get_credential_vault().request_epoch_is_current(epoch):
+        raise CredentialVaultLockedError(message)
+    return epoch
+
+
 @router.post('/export')
-def export(account: str = Query(min_length=1, pattern=r'\S')):
+def export(request: Request, account: str = Query(min_length=1, pattern=r'\S')):
+    _check_lock_epoch(request, '应用锁状态已变化，请解锁后重新导出备份')
     owner = account_name(account)
     temporary = TemporaryDirectory(prefix='xwechat-data-backup-')
     try:
@@ -37,6 +46,7 @@ def export(account: str = Query(min_length=1, pattern=r'\S')):
         # The completed ZIP is independent of the account while downloading.
         with account_work(owner):
             export_backup(LibraryService(get_ai_service(), account_name), owner, destination)
+        _check_lock_epoch(request, '应用锁状态已变化，请解锁后重新导出备份')
         return BackupDownload(destination, temporary)
     except BaseException as error:
         temporary.cleanup()
@@ -48,7 +58,12 @@ def export(account: str = Query(min_length=1, pattern=r'\S')):
 
 
 @router.post('/restore')
-def restore(file: UploadFile):
+def restore(request: Request, file: UploadFile):
+    epoch = _check_lock_epoch(request, '应用锁状态已变化，请解锁后重试恢复')
+    commit_guard = (
+        (lambda commit: get_credential_vault().run_if_request_epoch_current(epoch, commit))
+        if epoch is not None else None
+    )
     restored = None
     try:
         # The staging copy is an internal verification step. Only committed live
@@ -56,8 +71,13 @@ def restore(file: UploadFile):
         with TemporaryDirectory(prefix='xwechat-data-restore-') as temporary:
             destination = Path(temporary) / 'verified'
             verified = restore_backup(file.file, destination)
+            _check_lock_epoch(request, '应用锁状态已变化，请解锁后重试恢复')
             with account_work(verified['account']):
-                restored = apply_backup(LibraryService(get_ai_service(), account_name), destination)
+                restored = apply_backup(
+                    LibraryService(get_ai_service(), account_name),
+                    destination,
+                    commit_guard=commit_guard,
+                )
         return restored
     except ApplicationBackupConflict as error:
         raise HTTPException(409, f'资料恢复冲突，未写入：{error}') from error

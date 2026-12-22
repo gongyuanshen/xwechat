@@ -1,63 +1,20 @@
 // 原生 CDP + 实际 Vue 组件；所有业务数据来自内存夹具，阻止后端及外网请求。
-const { spawn } = require('node:child_process')
+const launch = require('./fixture-browser.cjs')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const assert = require('node:assert/strict')
 const { parseArgs } = require('node:util')
-const { values } = parseArgs({ options: { browser: { type: 'string' }, output: { type: 'string' }, fixture: { type: 'string', default: 'http://127.0.0.1:3060/tests/fixtures/chat-insights.html' } } })
+const { values } = parseArgs({ options: { playwright: { type: 'string' }, browser: { type: 'string' }, output: { type: 'string' }, fixture: { type: 'string', default: 'http://127.0.0.1:3060/tests/fixtures/chat-insights.html' } } })
 if (!values.browser || !values.output) throw new Error('需要 --browser 与 --output 参数')
 const output = path.resolve(values.output), fixtureOrigin = new URL(values.fixture).origin
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 async function main() {
   await fs.mkdir(output, { recursive: true })
-  const profile = await fs.mkdtemp(path.join(output, 'isolated-profile-'))
-  const child = spawn(values.browser, ['--headless', '--disable-gpu', '--no-first-run', '--disable-background-networking', '--remote-debugging-port=3061', `--user-data-dir=${profile}`, 'about:blank'], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })
-  let socket, sequence = 0
-  const pending = new Map(), result = { mode: 'headless_synthetic_dashboard_real_components', remote_model_calls: 0, checks: [], layouts: {}, blocked_requests: [], errors: [] }
-  child.stderr.on('data', data => { result.browser_stderr = (result.browser_stderr || '') + data.toString() })
-  const send = (method, params = {}) => new Promise((resolve, reject) => {
-    const id = ++sequence
-    const timeout = setTimeout(() => { pending.delete(id); reject(new Error(`CDP 请求超时：${method}`)) }, 15000)
-    pending.set(id, { resolve, reject, timeout })
-    socket.send(JSON.stringify({ id, method, params }))
-  })
+  const result = { mode: 'headless_synthetic_dashboard_real_components', remote_model_calls: 0, checks: [], layouts: {}, errors: [] }
+  let session
   try {
-    let pages
-    for (let i = 0; i < 60; i++) {
-      try { pages = await (await fetch('http://127.0.0.1:3061/json/list')).json(); if (pages.some(page => page.type === 'page')) break } catch (err) { if (i === 59) throw err }
-      await pause(100)
-    }
-    socket = new WebSocket(pages.find(page => page.type === 'page').webSocketDebuggerUrl)
-    await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject })
-    socket.onmessage = event => {
-      const data = JSON.parse(event.data)
-      if (data.id) {
-        const waiter = pending.get(data.id)
-        if (!waiter) return
-        pending.delete(data.id)
-        clearTimeout(waiter.timeout)
-        if (data.error) waiter.reject(new Error(JSON.stringify(data.error))); else waiter.resolve(data.result)
-      }
-      if (data.method === 'Runtime.exceptionThrown') result.errors.push(data.params.exceptionDetails.text)
-      if (data.method === 'Fetch.requestPaused') {
-        const url = new URL(data.params.request.url)
-        const blocked = url.origin !== fixtureOrigin || url.pathname.startsWith('/api/')
-        if (blocked) result.blocked_requests.push(url.href)
-        void send(blocked ? 'Fetch.failRequest' : 'Fetch.continueRequest', { requestId: data.params.requestId, ...(blocked ? { errorReason: 'BlockedByClient' } : {}) }).catch(error => result.errors.push(error.message))
-      }
-    }
-    await send('Page.enable'); await send('Runtime.enable')
-    await send('Fetch.enable', { patterns: [{ urlPattern: 'http*', requestStage: 'Request' }] })
-    const evaluate = async expression => {
-      const data = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
-      if (data.exceptionDetails) throw new Error(JSON.stringify(data.exceptionDetails))
-      return data.result.value
-    }
-    const wait = async expression => {
-      for (let i = 0; i < 100; i++) { if (await evaluate(expression)) return; await pause(100) }
-      throw new Error(`页面条件未满足：${expression}`)
-    }
-    const click = selector => evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`)
+    session = await launch(values, output, result)
+    const { send, evaluate, wait, click } = session
     const setValue = (selector, value) => evaluate(`(() => { const element = document.querySelector(${JSON.stringify(selector)}); element.value = ${JSON.stringify(value)}; element.dispatchEvent(new Event('input', {bubbles:true})); element.dispatchEvent(new Event('change', {bubbles:true})); })()`)
     const viewport = width => send('Emulation.setDeviceMetricsOverride', { width, height: width === 390 ? 844 : 1000, deviceScaleFactor: 1, mobile: width === 390 })
     const capture = async name => {
@@ -87,10 +44,9 @@ async function main() {
     await viewport(1280)
     await send('Page.navigate', { url: values.fixture })
     await wait("document.querySelector('.summary-card')?.textContent.includes('合成小林摘要')")
-    assert.equal(await evaluate("document.querySelector('[aria-label=\"画像分析方式\"]').value"), 'laya')
     assert.equal(await evaluate("document.querySelectorAll('.mbti-axis meter').length"), 4)
     assert.equal(await evaluate("document.querySelector('.analysis-settings').open"), false)
-    assert.match(await outputText(), /真实模型调用 0.*新建合成任务 0.*API 配置读取 0/)
+    assert.match(await outputText(), /真实模型调用 0.*新建合成任务 0.*API 配置读取 [1-9]/)
     for (const selector of ['.insight-overview', '.portrait-hero', '.mbti-card', '.radar-card', '.topics-card', '.summary-card', '.affinity-score']) assert.equal(await evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)}))`), true)
     await checkLayout('private-light-1280')
     await click('[aria-label="预览切换主题"]'); await checkLayout('private-dark-1280')
@@ -112,7 +68,6 @@ async function main() {
 
     await click('[aria-label="画像分析设置"]')
     await wait("document.querySelector('.analysis-settings').open")
-    assert.match(await evaluate("document.querySelector('.local-model').textContent"), /已就绪/)
     assert.equal(await evaluate("document.querySelector('.start-analysis').disabled"), false)
     await setValue('[aria-label="画像分析历史"]', 'saved-private-older')
     await wait("document.querySelector('[aria-label=\"画像分析历史\"]').value === 'saved-private-older'")
@@ -120,27 +75,22 @@ async function main() {
     await wait("document.querySelector('.insight-overview').textContent.includes('分析失败')")
     assert.match(await evaluate("document.querySelector('.insights-scroll').textContent"), /SYNTHETIC_FAILURE.*synthetic-diag-001/s)
     assert.equal(await evaluate("Boolean(document.querySelector('.summary-card .summary-quote'))"), true)
+    assert.equal(await evaluate("getComputedStyle(document.querySelector('.chat-insights-panel [role=alert]')).color"), 'rgb(253, 162, 155)')
     await capture('settings-failure-dark')
     await click('[aria-label="预览模拟任务失败"]')
     await click('[aria-label="预览模拟模型缺失"]')
-    await wait("document.querySelector('.local-model').textContent.includes('尚未下载')")
+    await wait("document.querySelector('.analysis-settings').textContent.includes('请在 AI 服务')")
     assert.equal(await evaluate("document.querySelector('.start-analysis').disabled"), true)
-    await click('[aria-label="下载本地画像模型"]')
-    await wait("document.querySelector('[aria-label=\"暂停本地模型下载\"]')")
-    await click('[aria-label="暂停本地模型下载"]')
-    await wait("document.querySelector('.local-model').textContent.includes('已暂停')")
-    await click('.local-import summary')
-    await setValue('[aria-label="已有画像模型目录"]', 'synthetic-local-directory')
-    await click('[aria-label="导入已有画像模型"]')
-    await wait("document.querySelector('.local-model').textContent.includes('已就绪')")
-    assert.match(await outputText(), /新建合成任务 0.*API 配置读取 0/)
+    await click('[aria-label="预览模拟模型缺失"]')
+    await wait("!document.querySelector('.start-analysis').disabled && document.querySelector('.task-detail')")
+    assert.match(await outputText(), /新建合成任务 0.*API 配置读取 [1-9]/)
     await click('[aria-label="显示消息情绪与意图标签"]')
-    await wait("document.querySelectorAll('.message-insight-label').length === 2")
+    await wait("document.querySelectorAll('.message-insight-label').length === 1")
     await click('[aria-label="返回聊天"]')
     await wait("!document.querySelector('.chat-insights-panel')")
     assert.equal(await evaluate("getComputedStyle(document.querySelector('.fake-conversation')).display === 'none'"), false)
     await capture('return-to-chat-with-saved-labels')
-    result.checks.push('settings_history_failures_local_readiness_import_and_saved_labels')
+    result.checks.push('settings_history_failures_selection_and_saved_labels')
 
     await click('[aria-label="预览打开画像"]')
     await wait("document.querySelector('.summary-card [data-source=\"a\"]')")
@@ -162,7 +112,7 @@ async function main() {
     await click('button[aria-label="确认移除分析历史"]')
     await wait("document.querySelectorAll('[aria-label=\"画像分析历史\"] option').length === 2")
     assert.equal(await evaluate("Boolean(document.querySelector('.summary-card [data-source=\"a\"]'))"), true)
-    assert.equal(await evaluate("document.querySelectorAll('.message-insight-label').length"), 2)
+    assert.equal(await evaluate("document.querySelectorAll('.message-insight-label').length"), 1)
     await click('[aria-label="清空画像分析历史"]')
     await click('button[aria-label="确认移除分析历史"]')
     await wait("document.querySelectorAll('[aria-label=\"画像分析历史\"] option').length === 1")
@@ -178,7 +128,7 @@ async function main() {
     await setValue('[aria-label="画像分析历史"]', 'saved-private-older')
     await click('.summary-card [data-source="a"]')
     await wait("!document.querySelector('.chat-insights-panel') && document.querySelector('.located-source')")
-    assert.match(await outputText(), /新建合成任务 0.*API 配置读取 0/)
+    assert.match(await outputText(), /新建合成任务 0.*API 配置读取 [1-9]/)
     result.checks.push('history_single_and_bulk_removal_keeps_labels_portrait_sources_and_reopens_without_model_calls')
 
     await click('[aria-label="预览打开画像"]')
@@ -213,7 +163,7 @@ async function main() {
     await click('.start-analysis')
     await wait("document.querySelector('.insight-overview').textContent.includes('分析中')")
     for (const selector of ['[aria-label="画像分析对象"]', '[aria-label="选择分析对象"]', '[aria-label="画像分析历史"]']) assert.equal(await evaluate(`document.querySelector(${JSON.stringify(selector)}).disabled`), true)
-    assert.match(await outputText(), /新建合成任务 1.*API 配置读取 0/)
+    assert.match(await outputText(), /新建合成任务 1.*API 配置读取 [1-9]/)
     await click('.insight-overview button')
     await wait("document.querySelector('.insight-overview').textContent.includes('已取消')")
     await setValue('[aria-label="画像分析历史"]', 'saved-member-b')
@@ -251,7 +201,10 @@ async function main() {
     await capture('usage-cleared-totals-retained')
     await click('.qa-toolbar button:first-of-type')
     await viewport(800)
+    await pause(250)
+    assert.equal(await evaluate("document.querySelector('.ais-table-wrap').scrollWidth > document.querySelector('.ais-table-wrap').clientWidth"), false)
     assert.equal(await evaluate("document.documentElement.scrollWidth > innerWidth"), false)
+    assert.equal(await evaluate("getComputedStyle(document.querySelector('.plan-usage a')).color === getComputedStyle(document.querySelector('.plan-usage')).color"), true)
     await capture('usage-cleared-dark-narrow')
     result.checks.push('usage_single_bulk_cancel_refresh_preserve_totals_and_running_record')
     assert.deepEqual(result.blocked_requests, [])
@@ -259,17 +212,20 @@ async function main() {
     result.passed = true
   } catch (error) {
     result.passed = false; result.failure = error.stack; process.exitCode = 1
-    if (socket?.readyState === 1) {
-      const debug = await send('Runtime.evaluate', { expression: 'document.body.innerText', returnByValue: true })
-      result.debug = debug.result.value
-      const screenshot = await send('Page.captureScreenshot', { format: 'png' })
-      await fs.writeFile(path.join(output, 'failure.png'), Buffer.from(screenshot.data, 'base64'))
+    if (session) {
+      try {
+        result.debug = await session.evaluate('document.body.innerText')
+        const screenshot = await session.send('Page.captureScreenshot', { format: 'png' })
+        await fs.writeFile(path.join(output, 'failure.png'), Buffer.from(screenshot.data, 'base64'))
+      } catch (captureError) { result.capture_error = captureError.message }
     }
   } finally {
+    if (session) {
+      await session.close()
+      result.browser_closed = true
+    }
     await fs.writeFile(path.join(output, 'result.json'), JSON.stringify(result, null, 2))
-    console.log(JSON.stringify(result, null, 2))
-    if (socket?.readyState === 1) socket.close()
-    child.kill()
+    console.log(JSON.stringify({ passed: result.passed, checks: result.checks, failure: result.failure, errors: result.errors, output }, null, 2))
   }
 }
 main().catch(error => { console.error(error); process.exitCode = 1 })

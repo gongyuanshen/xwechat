@@ -27,7 +27,7 @@ _INVALID_ORIGIN_DETAIL = "拒绝非本机来源的跨站请求"
 _INVALID_MCP_ORIGIN_DETAIL = "拒绝非本机浏览器来源访问 MCP 接口"
 
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
-_STRICT_LOCAL_PATHS = ("/api/admin/mcp-token",)
+_STRICT_LOCAL_PATHS = ("/api/admin/mcp-token", "/api/app-lock", "/api/chat/scheduled-sends")
 
 
 def _has_control_or_space(value: str) -> bool:

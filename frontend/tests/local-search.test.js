@@ -2,6 +2,7 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { ref } from 'vue'
 import { beforeEach, afterEach, expect, it, vi } from 'vitest'
 import LocalSearchSettings from '../components/LocalSearchSettings.vue'
+import { appDialog } from '~/composables/useAppDialog'
 
 const account=ref('test-account'),request=vi.fn()
 vi.mock('~/stores/chatAccounts',()=>({useChatAccountsStore:()=>({selectedAccount:account})}))
@@ -322,7 +323,7 @@ it('搜索结果全选保留之前的选择，无结果时禁用全选',async()=
 it('从头整理在主操作区，保存当前选择后全量重建',async()=>{
   ready();config.enabled=true
   jobs=[{id:'run',status:'paused',config:{revision:1},started:1,updated:10}]
-  vi.stubGlobal('confirm',vi.fn(()=>true))
+  vi.spyOn(appDialog,'confirm').mockResolvedValue(true)
   await open()
   expect(wrapper.find('.lss-start').text()).toContain('从头整理')
   await button('调整聊天').trigger('click');await flushPromises()
@@ -335,7 +336,7 @@ it('从头整理在主操作区，保存当前选择后全量重建',async()=>{
 })
 it('取消从头整理不保存设置或启动任务',async()=>{
   ready();config.enabled=true;config.active={model:config.model,generation:'old'}
-  vi.stubGlobal('confirm',vi.fn(()=>false))
+  vi.spyOn(appDialog,'confirm').mockResolvedValue(false)
   await open();await button('从头整理').trigger('click');await flushPromises()
   expect(request.mock.calls.some(([,o])=>o?.method)).toBe(false)
 })
@@ -408,7 +409,8 @@ it('账号切换关闭分类选择，重新打开不带入上个账号的草稿'
 it('设备和组件操作统一打开本地加速，不调用旧硬件探测或组件接口',async()=>{
   await open()
   await button('管理本地加速').trigger('click')
-  expect(wrapper.emitted('manage-acceleration')).toHaveLength(1)
+  await wrapper.get('[data-testid="lss-accel-pill"]').trigger('click')
+  expect(wrapper.emitted('manage-acceleration')).toHaveLength(2)
   expect(request.mock.calls.some(([path])=>path.includes('/gpu/') || path.includes('/device/'))).toBe(false)
   expect(wrapper.text()).toContain('尚未运行')
 })

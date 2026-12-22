@@ -1,11 +1,10 @@
 """Run real insights acceptance using fixed, artificial conversations only.
 
 python tools/verify_chat_insights_model.py --check-inputs
-python tools/verify_chat_insights_model.py --preflight
-python tools/verify_chat_insights_model.py
+python tools/verify_chat_insights_model.py --model-config tmp/service.json --preflight
+python tools/verify_chat_insights_model.py --model-config tmp/service.json --approve-recipient http://127.0.0.1:1234/v1
 
-Reads only selected model settings from the application SQLite database. Provider
-secrets remain in memory; all task, material, usage and report writes are isolated.
+No application settings or daily accounts. Requires a synthetic test configuration.
 This tests execution and evidence contracts, not psychological accuracy.
 """
 from __future__ import annotations
@@ -17,11 +16,11 @@ import json
 import logging
 import os
 from pathlib import Path
-import sqlite3
 import sys
-import threading
 import time
 import uuid
+
+from ai_validation import AcceptanceSetupError, isolated_model
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,13 +58,6 @@ SAMPLES = {
 }
 
 
-class AcceptanceSetupError(ValueError):
-    """Explicit safe configuration errors; never contains provider credentials."""
-    def __init__(self, message, details=None):
-        super().__init__(message)
-        self.details = details or {}
-
-
 def sample_messages(username):
     output = []
     for index, (sender, name, text) in enumerate(SAMPLES[username]):
@@ -87,46 +79,6 @@ def artificial_reader(account, username, start, end, *, checkpoint=None, page_si
             checkpoint()
         yield dict(source='decrypted', warning='', username=username, name=username,
             messages=rows[offset:offset + page_size])
-
-
-class ReadOnlyModelSettings:
-    """Allowlisted settings reads; all writes go to the isolated AIStore."""
-    def __init__(self, path, isolated):
-        self.path, self.isolated = path.resolve(), isolated
-        self.root, self.lock = isolated.root, threading.RLock()
-        self.profile_id = ''
-
-    def get(self, kind, id):
-        if kind not in {'selected_model', 'profile', 'defaults', 'model_capabilities'}:
-            raise ValueError('Only model settings may be read from the application database')
-        if kind == 'profile' and id != self.profile_id:
-            raise ValueError('Only the globally selected provider may be read')
-        if kind == 'model_capabilities':
-            discovered = self.isolated.get(kind, id)
-            if discovered is not None:
-                return discovered
-        wal = Path(str(self.path) + '-wal')
-        if wal.is_file() and wal.stat().st_size:
-            raise AcceptanceSetupError('Settings have a nonempty WAL; immutable settings read is refused')
-        before = self.path.stat()
-        # Immutable avoids creating a shared-memory file in the real settings directory.
-        with sqlite3.connect(self.path.as_uri() + '?mode=ro&immutable=1', uri=True) as db:
-            row = db.execute('SELECT body FROM records WHERE kind=? AND id=?', (kind, id)).fetchone()
-        after = self.path.stat()
-        if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size) or (wal.is_file() and wal.stat().st_size):
-            raise AcceptanceSetupError('Model settings changed during the read; acceptance must be restarted explicitly')
-        return json.loads(row[0]) if row else None
-
-    def list(self, kind, **kwargs):
-        if kind != 'profile':
-            raise ValueError('Only the selected model profile is available')
-        value = self.get(kind, self.profile_id)
-        return [value] if value else []
-
-    def put(self, kind, body, **kwargs):
-        if kind == 'profile' or 'api_key' in body:
-            raise ValueError('Provider secrets must never be persisted in acceptance storage')
-        return self.isolated.put(kind, body, **kwargs)
 
 
 def checks_for(task, labels, username, member):
@@ -162,37 +114,22 @@ def checks_for(task, labels, username, member):
     return checks
 
 
-async def run(settings_path, output, preflight=False, case_name=None):
+async def run(settings_path, output, preflight=False, case_name=None, approval=None):
     from wechat_decrypt_tool.ai import insights
-    from wechat_decrypt_tool.ai.model_selection import SelectedModel
-    from wechat_decrypt_tool.ai.providers import ModelService
     from wechat_decrypt_tool.ai.providers import ProviderFailure, audit_task_id
     from wechat_decrypt_tool.ai.service import AIService
     from wechat_decrypt_tool.ai.storage import AIStore
 
     store = AIStore(output / 'ai')
-    settings = ReadOnlyModelSettings(settings_path, store)
-    choice = settings.get('selected_model', 'global')
-    if not choice or choice.get('unavailable'):
-        raise AcceptanceSetupError('Global selected model is missing or unavailable; no fallback model will be used')
-    choice = SelectedModel.model_validate({k: v for k, v in choice.items() if k != 'id'}).model_dump()
-    settings.profile_id = choice['profile_id']
-    models = ModelService(settings)
-    catalogue = settings_path.parent / 'models-dev.json'
-    if catalogue.is_file():
-        cached = json.loads(catalogue.read_text(encoding='utf-8'))
-        models.metadata.data = cached['data']
-        models.metadata.updated_at = float(cached['updated_at'])
-    profile = models.resolve_turn(choice['profile_id'], choice['model_id'], choice['reasoning_effort'],
-        choice['thinking_mode'], choice['thinking_budget'])
-    metadata_status = dict(catalog_cache_loaded=catalogue.is_file(),
+    models, profile, choice = isolated_model(settings_path, store, 'portrait', preflight, approval, account=ACCOUNT)
+    metadata_status = dict(
         context_window=profile.get('context_window'),
         context_source=profile.get('model_metadata', {}).get('field_sources', {}).get('limit.context'))
     # User explicitly chose this insights-only budget; it is not a provider capability.
     profile = insights.insight_profile(profile)
     runtime_budget = insights.context_budget(profile)
     report = dict(synthetic_only=True, model_inference_enabled=not preflight,
-        settings_read='read-only immutable; nonempty WAL rejected',
+        settings_read='explicit isolated test configuration',
         model=profile['model'], provider=profile.get('provider'), cases=[],
         metadata=metadata_status,
         context_budget=runtime_budget, compaction_trigger=insights.COMPACTION_RATIO,
@@ -207,14 +144,13 @@ async def run(settings_path, output, preflight=False, case_name=None):
     actual_invoke = models.invoke
     async def observe_invoke(profile, prompt, schema=None, **kwargs):
         records = model_outputs.setdefault(audit_task_id.get(), [])
-        record = dict(schema=schema.__name__ if schema else None, prompt=prompt)
+        record = dict(schema=schema.__name__ if schema else None)
         try:
             result = await actual_invoke(profile, prompt, schema, **kwargs)
         except ProviderFailure as error:
             record['failure_reason'] = error.reason
             records.append(record)
             raise
-        record['result'] = result
         if schema and schema.__name__ == 'LabelsOutput':
             data = json.loads(prompt.split('\nDATA\n', 1)[1])
             expected = [item['source'] for item in data['messages']]
@@ -258,9 +194,9 @@ async def run(settings_path, output, preflight=False, case_name=None):
 
 
 def main():
-    from wechat_decrypt_tool.app_paths import get_output_dir
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--settings-db', type=Path, default=get_output_dir() / 'ai' / 'ai.sqlite3')
+    parser.add_argument('--model-config', type=Path, help='Isolated ProviderInput JSON under tmp; no credentials')
+    parser.add_argument('--approve-recipient', help='Explicit destination for sending synthetic inputs (may incur charges)')
     parser.add_argument('--preflight', action='store_true', help='Read selected configuration only; no model request')
     parser.add_argument('--check-inputs', action='store_true', help='Validate fixed fixtures only; no settings/database/network')
     parser.add_argument('--case', choices=['single', 'group', 'group_member'], help='Explicit new diagnostic task for one fixed synthetic case')
@@ -282,9 +218,7 @@ def main():
     logging.getLogger('httpcore').setLevel(logging.CRITICAL)
     began = time.monotonic()
     try:
-        if not args.settings_db.is_file():
-            raise AcceptanceSetupError('AI settings database is missing; configure and select a model before acceptance')
-        report = asyncio.run(run(args.settings_db, output, args.preflight, args.case))
+        report = asyncio.run(run(args.model_config, output, args.preflight, args.case, args.approve_recipient))
     except Exception as error:
         # Never print arbitrary SDK/settings errors, which can contain URLs or secrets.
         report_path = output / 'report.json'

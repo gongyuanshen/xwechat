@@ -4,7 +4,7 @@ const fs = require('node:fs/promises')
 const { readSync } = require('node:fs')
 const path = require('node:path')
 const assert = require('node:assert/strict')
-const { values } = parseArgs({ options: { output: { type: 'string' }, data: { type: 'string' },
+const { values } = parseArgs({ options: { 'approve-recipient': { type: 'string' }, output: { type: 'string' }, data: { type: 'string' },
   playwright: { type: 'string' }, port: { type: 'string', default: '10498' }, 'existing-run': { type: 'string' }, continuous: { type: 'boolean', default: false }, followup: { type: 'boolean', default: false }, images: { type: 'boolean', default: false }, 'manual-ime': { type: 'boolean', default: false }, 'max-output': { type: 'string' }, resume: { type: 'boolean', default: false }, 'scroll-only': { type: 'boolean', default: false } } })
 const maxOutput = values['max-output'] ? Number(values['max-output']) : null
 if (maxOutput !== null && (!Number.isInteger(maxOutput) || maxOutput < 1 || maxOutput > 10000000)) throw new Error('最大输出必须为有效整数')
@@ -12,6 +12,8 @@ if (values.resume && (!values['existing-run'] || !values.continuous || values.fo
 if (values.followup && !values['existing-run']) throw new Error('追问验收需要已完成的真实回答')
 if (values.images && (values.continuous || values.followup)) throw new Error('图片问答使用独立样例和验收流程')
 if (!values.output || !values.data) throw new Error('需要独立样例数据与新的输出目录')
+if ((!values['existing-run'] || values.followup || values.resume) &&
+    values['approve-recipient'] !== 'https://api.deepseek.com/v1') throw new Error('Specify the exact authorized DeepSeek destination with --approve-recipient')
 const root = path.resolve(__dirname, '..'), data = path.resolve(values.data), output = path.resolve(values.output)
 const port = Number(values.port), base = `http://127.0.0.1:${port}`, account = 'wxid_ai_acceptance'
 const { _electron } = require(values.playwright || 'playwright')
@@ -33,6 +35,20 @@ const api = async route => {
 const capture = async name => {
   await page.screenshot({ path: path.join(output, name + '.png') })
   result.checks.push(name)
+}
+async function setEffort(level) {
+  const { routing, profiles } = await api('/settings')
+  const current = routing.effective.agent
+  const p = profiles.find(item => item.id === current.profile_id)
+  assert.equal(p.base_url, values['approve-recipient'])
+  assert.equal(current.model_id, 'deepseek-flash')
+  if (current.reasoning_effort === level) return
+  await page.getByLabel('选择模型与思考强度').click()
+  const commit = page.waitForResponse(r => new URL(r.url()).pathname === '/api/ai/settings' && r.request().method() === 'PUT')
+  await page.getByRole('slider', { name: '思考强度' }).press(level === 'low' ? 'Home' : 'ArrowRight')
+  assert.equal((await commit).status(), 200)
+  await page.keyboard.press('Escape')
+  assert.equal((await api('/settings')).routing.effective.agent.reasoning_effort, level)
 }
 async function verifyReconnect() {
   const inputBox = page.getByLabel('给 AI 助手的消息')
@@ -121,8 +137,9 @@ async function main() {
     page.on('request', request => {
       if (request.method() === 'POST' && /\/api\/ai\/agent\/threads\/[^/]+\/messages\?/.test(request.url())) {
         const body = request.postDataJSON()
-        result.turn_inputs.push({ model_id: body.model_id, profile_id: body.profile_id,
-          reasoning_effort: body.reasoning_effort, text: body.text })
+        const selection = body.selected_model
+        result.turn_inputs.push({ model_id: selection.model_id, profile_id: selection.profile_id,
+          reasoning_effort: selection.reasoning_effort, revision: selection.revision, routing_version: body.routing_version })
       }
     })
     await page.goto(base + '/chat')
@@ -131,7 +148,7 @@ async function main() {
     await page.getByRole('heading', { name: '验收 · 海桥项目', exact: true, level: 2 }).waitFor()
     let run
     if (!values['existing-run']) {
-    await page.getByTitle('设置', { exact: true }).click()
+    await page.getByRole('button', { name: '设置', exact: true }).click()
     await page.locator('.settings-dialog-panel aside').getByRole('button', { name: 'AI 服务', exact: true }).click()
     await page.getByRole('button', { name: '新增服务', exact: true }).click()
     await page.locator('.ais-provider-choice').filter({ hasText: 'DeepSeek' }).click()
@@ -157,20 +174,16 @@ async function main() {
     if (maxOutput !== null) assert.equal(profile.model_metadata.limit.output, maxOutput)
     assert.deepEqual(profile.model_metadata.reasoning_efforts, ['low', 'high', 'max'])
     result.profile = profile
-    for (const name of ['默认文本模型', '默认视觉模型']) {
-      await page.getByRole('combobox', { name, exact: true }).click()
-      await page.getByRole('option').filter({ hasText: 'DeepSeek 实机验收' }).last().click()
-      await page.getByText('默认模型已保存', { exact: true }).waitFor()
-    }
+    await require('./verify_ai_selection.cjs')(page, account, profile, values['approve-recipient'])
     await capture('model-settings-saved')
     await page.getByTitle('关闭设置', { exact: true }).click()
-    await page.getByLabel('AI 助手', { exact: true }).click()
+    await page.getByLabel('从这段聊天提问', { exact: true }).click()
     if (values.continuous) {
       const connected=Date.now()
       while (!streamProxy.requests.some(r=>r.status===200) && Date.now()-connected<10000) await new Promise(resolve=>setTimeout(resolve,200))
       assert.ok(streamProxy.requests.some(r=>r.status===200), '提交模型问题前先确认 SSE 代理实际可用')
     }
-    await page.getByLabel('原生思考等级').selectOption('low')
+    await setEffort('low')
     await capture('native-effort-low')
     const inputBox = page.getByLabel('给 AI 助手的消息')
     await inputBox.fill(question); await inputBox.press('Enter')
@@ -188,7 +201,8 @@ async function main() {
         assert.equal(stopped.status, 'cancelled')
         await fs.writeFile(path.join(output, 'stopped.json'), JSON.stringify(stopped, null, 2))
         await capture('continuous-stopped-after-saved-note')
-        await page.getByLabel('原生思考等级').selectOption('high')
+        await setEffort('high')
+        await setEffort('low')
         await page.getByRole('button', { name: '继续查找', exact: true }).click()
         await page.getByRole('button', { name: '停止处理', exact: true }).waitFor()
         const resumed = await api(`/agent/runs/${run.id}?account=${account}`)
@@ -208,13 +222,15 @@ async function main() {
       throw new Error('本轮界面验收等待超时；不是模型调用次数上限')
     }
     assert.equal(result.turn_inputs.at(-1).reasoning_effort, 'low')
+    assert.equal(result.turn_inputs.at(-1).profile_id, profile.id)
+    assert.equal(result.turn_inputs.at(-1).model_id, profile.model)
     if (values.continuous) assert.ok(recovered, '本轮必须实际发生保存笔记后的停止与恢复')
     } else {
       // 复核已完成的真实回答，不为界面重试再次请求模型。
       run = await api(`/agent/runs/${values['existing-run']}?account=${account}`)
       const thread = (await api('/agent/threads?account=' + account)).find(t => t.id === run.thread_id)
       assert.ok(thread)
-      await page.getByLabel('AI 助手', { exact: true }).click()
+      await page.getByLabel('从这段聊天提问', { exact: true }).click()
       await page.getByRole('button', { name: 'AI 对话历史', exact: true }).click()
       await page.locator('.agent-thread-select').getByText(thread.title, { exact: true }).click()
       assert.equal(run.context_budget.reasoning_effort, 'low')
@@ -257,7 +273,7 @@ async function main() {
       }
       if (values.followup) {
         result.parent_run_id = run.id
-        await page.getByLabel('原生思考等级').selectOption('low')
+        await setEffort('low')
         const input = page.getByLabel('给 AI 助手的消息')
         await input.fill('基于刚才已读完的资料，简洁重述海桥与青禾的最终报价、海桥交付日期和聚餐最终安排，保留出处。取消最近条数限制，不需要重新遍历聊天。阶段笔记里暂时未找到的信息不是聊天原文的否认，不要把后续补齐写成更正或冲突。')
         await input.press('Enter')
@@ -392,7 +408,7 @@ async function main() {
     if (values.continuous && configuredProfile && page && !page.isClosed()) {
       try {
         await page.context().setOffline(false)
-        await page.getByTitle('设置', { exact: true }).click()
+        await page.getByRole('button', { name: '设置', exact: true }).click()
         await page.locator('.settings-dialog-panel aside').getByRole('button', { name:'AI 服务', exact:true }).click()
         await page.getByRole('button', { name: `编辑 ${configuredProfile.name}`, exact:true }).click()
         const dialog=page.locator('.ais-dialog')

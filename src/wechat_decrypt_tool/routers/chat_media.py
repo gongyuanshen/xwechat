@@ -41,7 +41,6 @@ from ..snapshot_registry import create_account_task, resolve_account_database_di
 from ..media_helpers import _convert_silk_to_browser_audio, _detect_image_extension, _detect_image_media_type, _ensure_decrypted_resource_for_md5, _find_ffmpeg_executable, _fallback_search_media_by_file_id, _fallback_search_media_by_md5, _get_decrypted_resource_path, _get_resource_dir, _guess_media_type_by_path, _is_probably_valid_image, _iter_emoji_source_candidates, _iter_media_source_candidates, _order_media_candidates, _read_and_maybe_decrypt_media, _resolve_account_db_storage_dir, _resolve_account_dir, _resolve_account_wxid_dir, _resolve_media_path_for_kind, _resolve_media_path_from_hardlink, _try_find_decrypted_resource, _try_strip_media_prefix, _validate_image_bytes
 from ..chat_helpers import _extract_md5_from_packed_info, _load_contact_rows, _pick_avatar_url
 from ..access_control import require_local_request
-from ..path_fix import PathFixRoute
 from ..perf_trace import create_perf_trace
 
 from ..voice_transcription import (
@@ -60,7 +59,7 @@ from ..voice_transcription import (
 
 logger = get_logger(__name__)
 
-router = APIRouter(route_class=PathFixRoute)
+router = APIRouter()
 
 
 CHAT_MEDIA_BROWSER_CACHE_SECONDS = 24 * 60 * 60
@@ -272,13 +271,51 @@ def _resolve_video_path_from_weflow_index(
     return None
 
 
-def _build_cached_media_response(request: Optional[Request], data: bytes, media_type: str) -> Response:
+class MediaSourceUnavailable(HTTPException):
+    """An unavailable account resource root is not evidence that one attachment is missing."""
+
+
+IMAGE_VARIANTS = {'original': '原图', 'standard': '普通图', 'thumbnail': '缩略图', 'unknown': '画质未知'}
+
+
+def _delivered_image_variant(account_dir, username, anchor, data):
+    """Only a match between delivered bytes and an explicit source role establishes quality."""
+    from xml.etree import ElementTree as ET
+    from ..attachment_service import read_media_message
+    from ..chat_helpers import _decode_message_content, _split_group_sender_prefix
+    from .library import Source
+
+    _, _, row = read_media_message(account_dir, Source(username=username, anchor=anchor))
+    if (int(row['local_type']) & 0xffffffff) != 3:
+        raise HTTPException(422, '图片定位对应的原消息类型不符')
+    raw = _decode_message_content(row['compress_content'], row['message_content']).strip()
+    if username.endswith('@chatroom'):
+        _, raw = _split_group_sender_prefix(raw, '')
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return 'unknown'
+    images = [root] if root.tag == 'img' else root.findall('img')
+    if len(images) != 1:
+        return 'unknown'
+    image = images[0]
+    roles = {'original': ('hdmd5', 'cdnbigimgmd5'), 'standard': ('cdnmidimgmd5', 'hevc_mid_md5'),
+             'thumbnail': ('cdnthumbmd5', 'cdnthumd5')}
+    digest = hashlib.md5(data).hexdigest()
+    matches = {role for role, names in roles.items() for key in names
+               for value in [image.get(key), *(child.text for child in image.findall(key))]
+               if value and value.strip().lower() == digest}
+    return matches.pop() if len(matches) == 1 else 'unknown'
+
+
+def _build_cached_media_response(request: Optional[Request], data: bytes, media_type: str, variant: str) -> Response:
     payload = bytes(data or b"")
     etag = f'"{hashlib.sha1(payload).hexdigest()}"'
     cache_control = f"private, max-age={CHAT_MEDIA_BROWSER_CACHE_SECONDS}"
     headers = {
         "Cache-Control": cache_control,
         "ETag": etag,
+        "X-Image-Variant": variant,
     }
 
     try:
@@ -1077,6 +1114,82 @@ def _fast_probe_record_video_in_chat_attach(
     return None
 
 
+_TENCENT_CDN_BASE_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36",
+    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+}
+
+_TENCENT_CDN_HEADER_VARIANTS = (
+    # MicroMessenger UA + servicewechat.com referer passes Tencent qlogo/qpic anti-hotlink checks.
+    {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36 MicroMessenger/7.0.20.1781(0x6700143B) WindowsWechat(0x63090719) XWEB/8351",
+        "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+        "Referer": "https://servicewechat.com/",
+        "Origin": "https://servicewechat.com",
+        "Range": "bytes=0-",
+    },
+    {"Referer": "https://wx.qq.com/", "Origin": "https://wx.qq.com"},
+    {"Referer": "https://mp.weixin.qq.com/", "Origin": "https://mp.weixin.qq.com"},
+    {"Referer": "https://www.baidu.com/", "Origin": "https://www.baidu.com"},
+    {},
+)
+
+
+def _download_tencent_cdn_image(
+    source_url: str,
+    *,
+    etag: str = "",
+    last_modified: str = "",
+    max_bytes: int = 10 * 1024 * 1024,
+    too_large_detail: str = "Image too large (>10MB).",
+    failure_message: str = "remote image download failed",
+    preserve_304_validators: bool = False,
+) -> tuple[bytes, str, str, str, bool]:
+    last_err: Exception | None = None
+    for extra in _TENCENT_CDN_HEADER_VARIANTS:
+        headers = dict(_TENCENT_CDN_BASE_HEADERS)
+        headers.update(extra)
+        if etag:
+            headers["If-None-Match"] = etag
+        if last_modified:
+            headers["If-Modified-Since"] = last_modified
+
+        r = None
+        try:
+            r = requests.get(source_url, headers=headers, timeout=20, stream=True)
+            if r.status_code == 304:
+                e2, lm2 = _parse_304_headers(r.headers)
+                if preserve_304_validators:
+                    return b"", "", (e2 or etag), (lm2 or last_modified), True
+                return b"", "", e2, lm2, True
+            r.raise_for_status()
+            content_type = str(r.headers.get("Content-Type") or "").strip()
+            e2, lm2 = _parse_304_headers(r.headers)
+            chunks: list[bytes] = []
+            total = 0
+            for ch in r.iter_content(chunk_size=64 * 1024):
+                if not ch:
+                    continue
+                chunks.append(ch)
+                total += len(ch)
+                if total > max_bytes:
+                    raise HTTPException(status_code=400, detail=too_large_detail)
+            return b"".join(chunks), content_type, e2, lm2, False
+        except HTTPException:
+            raise
+        except Exception as e:
+            last_err = e
+        finally:
+            if r is not None:
+                try:
+                    r.close()
+                except Exception:
+                    pass
+
+    raise last_err or RuntimeError(failure_message)
+
+
 @router.get("/api/chat/avatar", summary="获取联系人头像")
 @router.head("/api/chat/avatar", include_in_schema=False)
 async def get_chat_avatar(username: str, account: Optional[str] = None, source: str = "auto"):
@@ -1085,7 +1198,7 @@ async def get_chat_avatar(username: str, account: Optional[str] = None, source: 
     account_dir = _resolve_account_dir(account)
     account_name = str(account_dir.name or "").strip()
     user_key = str(username or "").strip()
-    requested_source = normalize_data_source(source, "auto")
+    normalize_data_source(source, "auto")  # rejects unsupported sources with 400
     if _avatar_trace_enabled():
         _trace_id, trace = create_perf_trace(
             logger,
@@ -1248,8 +1361,8 @@ async def get_chat_avatar(username: str, account: Optional[str] = None, source: 
                     checked_at=int(url_entry.get("checked_at") or 0),
                     expires_at=int(url_entry.get("expires_at") or 0),
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("[avatar_cache] failed to bind user key from url cache for account=%s: %s", account_name, exc)
             headers = build_avatar_cache_response_headers(url_entry)
             trace("response:ready", result="url-cache-hit", mediaType=str(url_entry.get("media_type") or ""))
             return FileResponse(
@@ -1259,81 +1372,19 @@ async def get_chat_avatar(username: str, account: Optional[str] = None, source: 
             )
 
         # Revalidate / download remote avatar
-        def _download_remote_avatar(
-            source_url: str,
-            *,
-            etag: str,
-            last_modified: str,
-        ) -> tuple[bytes, str, str, str, bool]:
-            base_headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36",
-                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-            }
-
-            header_variants = [
-                {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36 MicroMessenger/7.0.20.1781(0x6700143B) WindowsWechat(0x63090719) XWEB/8351",
-                    "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-                    "Accept-Language": "zh-CN,zh;q=0.9",
-                    "Referer": "https://servicewechat.com/",
-                    "Origin": "https://servicewechat.com",
-                    "Range": "bytes=0-",
-                },
-                {"Referer": "https://wx.qq.com/", "Origin": "https://wx.qq.com"},
-                {"Referer": "https://mp.weixin.qq.com/", "Origin": "https://mp.weixin.qq.com"},
-                {"Referer": "https://www.baidu.com/", "Origin": "https://www.baidu.com"},
-                {},
-            ]
-
-            last_err: Exception | None = None
-            for extra in header_variants:
-                headers = dict(base_headers)
-                headers.update(extra)
-                if etag:
-                    headers["If-None-Match"] = etag
-                if last_modified:
-                    headers["If-Modified-Since"] = last_modified
-
-                r = requests.get(source_url, headers=headers, timeout=20, stream=True)
-                try:
-                    if r.status_code == 304:
-                        e2, lm2 = _parse_304_headers(r.headers)
-                        return b"", "", (e2 or etag), (lm2 or last_modified), True
-                    r.raise_for_status()
-                    content_type = str(r.headers.get("Content-Type") or "").strip()
-                    e2, lm2 = _parse_304_headers(r.headers)
-                    max_bytes = 10 * 1024 * 1024
-                    chunks: list[bytes] = []
-                    total = 0
-                    for ch in r.iter_content(chunk_size=64 * 1024):
-                        if not ch:
-                            continue
-                        chunks.append(ch)
-                        total += len(ch)
-                        if total > max_bytes:
-                            raise HTTPException(status_code=400, detail="Avatar too large (>10MB).")
-                    return b"".join(chunks), content_type, e2, lm2, False
-                except HTTPException:
-                    raise
-                except Exception as e:
-                    last_err = e
-                finally:
-                    try:
-                        r.close()
-                    except Exception:
-                        pass
-
-            raise last_err or RuntimeError("avatar remote download failed")
-
         etag0 = str((url_entry or {}).get("etag") or "").strip()
         lm0 = str((url_entry or {}).get("last_modified") or "").strip()
         try:
             trace("remote-download:start", hasEtag=bool(etag0), hasLastModified=bool(lm0))
-            payload, ct, etag_new, lm_new, not_modified = await account_to_thread(account_dir,
-                _download_remote_avatar,
+            payload, ct, etag_new, lm_new, not_modified = await account_to_thread(
+                account_dir,
+                _download_tencent_cdn_image,
                 remote_url,
                 etag=etag0,
                 last_modified=lm0,
+                too_large_detail="Avatar too large (>10MB).",
+                failure_message="avatar remote download failed",
+                preserve_304_validators=True,
             )
             trace(
                 "remote-download:end",
@@ -1373,8 +1424,8 @@ async def get_chat_avatar(username: str, account: Optional[str] = None, source: 
                         etag=etag_new or etag0,
                         last_modified=lm_new or lm0,
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("[avatar_cache] failed to update 304 validators for account=%s: %s", account_name, exc)
             logger.debug(f"[avatar_cache_revalidate] kind=url account={account_name} username={user_key} status=304")
             headers = build_avatar_cache_response_headers(url_entry)
             trace("response:ready", result="remote-not-modified", mediaType=str(url_entry.get("media_type") or ""))
@@ -1425,8 +1476,8 @@ async def get_chat_avatar(username: str, account: Optional[str] = None, source: 
                             checked_at=int(entry.get("checked_at") or 0),
                             expires_at=int(entry.get("expires_at") or 0),
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("[avatar_cache] failed to bind downloaded avatar to user key for account=%s: %s", account_name, exc)
                     logger.debug(f"[avatar_cache_download] kind=url account={account_name} username={user_key}")
                     headers = build_avatar_cache_response_headers(entry)
                     trace("response:ready", result="remote-download-cache-write", mediaType=media_type, bytes=len(payload2))
@@ -1694,86 +1745,17 @@ async def proxy_image(url: str):
             headers=headers,
         )
 
-    def _download_bytes(
-        *,
-        if_none_match: str = "",
-        if_modified_since: str = "",
-    ) -> tuple[bytes, str, str, str, bool]:
-        base_headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36",
-            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-        }
-
-        # Different Tencent CDNs enforce different anti-hotlink rules.
-        # Try a couple of safe referers so Moments(qpic) and MP(qpic) both work.
-        header_variants = [
-            # WeFlow/Electron uses a MicroMessenger UA + servicewechat.com referer to pass some
-            # WeChat CDN anti-hotlink checks (qlogo/qpic). Browsers can't set these headers for <img>,
-            # but our backend proxy can.
-            {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/107.0.0.0 Safari/537.36 MicroMessenger/7.0.20.1781(0x6700143B) WindowsWechat(0x63090719) XWEB/8351",
-                "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-                "Accept-Language": "zh-CN,zh;q=0.9",
-                "Referer": "https://servicewechat.com/",
-                "Origin": "https://servicewechat.com",
-                "Range": "bytes=0-",
-            },
-            {"Referer": "https://wx.qq.com/", "Origin": "https://wx.qq.com"},
-            {"Referer": "https://mp.weixin.qq.com/", "Origin": "https://mp.weixin.qq.com"},
-            {"Referer": "https://www.baidu.com/", "Origin": "https://www.baidu.com"},
-            {},
-        ]
-
-        last_err: Exception | None = None
-        for extra in header_variants:
-            headers = dict(base_headers)
-            headers.update(extra)
-            if if_none_match:
-                headers["If-None-Match"] = if_none_match
-            if if_modified_since:
-                headers["If-Modified-Since"] = if_modified_since
-            r = requests.get(u, headers=headers, timeout=20, stream=True)
-            try:
-                if r.status_code == 304:
-                    etag0 = str(r.headers.get("ETag") or "").strip()
-                    lm0 = str(r.headers.get("Last-Modified") or "").strip()
-                    return b"", "", etag0, lm0, True
-                r.raise_for_status()
-                content_type = str(r.headers.get("Content-Type") or "").strip()
-                etag0 = str(r.headers.get("ETag") or "").strip()
-                lm0 = str(r.headers.get("Last-Modified") or "").strip()
-                max_bytes = 10 * 1024 * 1024
-                chunks: list[bytes] = []
-                total = 0
-                for ch in r.iter_content(chunk_size=64 * 1024):
-                    if not ch:
-                        continue
-                    chunks.append(ch)
-                    total += len(ch)
-                    if total > max_bytes:
-                        raise HTTPException(status_code=400, detail="Proxy image too large (>10MB).")
-                return b"".join(chunks), content_type, etag0, lm0, False
-            except HTTPException:
-                # Hard failure, don't retry with another referer.
-                raise
-            except Exception as e:
-                last_err = e
-            finally:
-                try:
-                    r.close()
-                except Exception:
-                    pass
-
-        # All variants failed.
-        raise last_err or RuntimeError("proxy_image download failed")
-
     etag0 = str((cache_entry or {}).get("etag") or "").strip()
     lm0 = str((cache_entry or {}).get("last_modified") or "").strip()
     try:
         data, ct, etag_new, lm_new, not_modified = await asyncio.to_thread(
-            _download_bytes,
-            if_none_match=etag0,
-            if_modified_since=lm0,
+            _download_tencent_cdn_image,
+            u,
+            etag=etag0,
+            last_modified=lm0,
+            too_large_detail="Proxy image too large (>10MB).",
+            failure_message="proxy_image download failed",
+            preserve_304_validators=False,
         )
     except HTTPException:
         raise
@@ -1903,7 +1885,7 @@ def _resolve_final_url_for_favicon(page_url: str) -> str:
 
 
 @router.get("/api/chat/media/favicon", summary="获取网站 favicon（用于链接卡片来源头像）")
-async def get_favicon(url: str):
+def get_favicon(url: str):
     page_url = html.unescape(str(url or "")).strip()
     if not page_url:
         raise HTTPException(status_code=400, detail="Missing url.")
@@ -2149,7 +2131,10 @@ async def get_chat_image(
     record_attach: Optional[str] = None,
     deep_scan: bool = False,
     prefer_live: bool = False,
+    anchor: Optional[str] = None,
 ):
+    if anchor is not None and (not account or not username or not anchor):
+        raise HTTPException(422, '图片来源需同时提供账号、会话和消息定位')
     if (not md5) and (not file_id) and (not server_id):
         raise HTTPException(status_code=400, detail="Missing md5/file_id/server_id.")
 
@@ -2158,6 +2143,13 @@ async def get_chat_image(
         file_id = str(md5)
         md5 = None
     account_dir = _resolve_account_dir(account)
+    async def deliver(payload, content_type):
+        variant = 'unknown'
+        if anchor is not None:
+            variant = await account_to_thread(account_dir, _delivered_image_variant,
+                                              account_dir, username, anchor, payload)
+        return _build_cached_media_response(request, payload, content_type, variant)
+
     _trace_id, trace = create_perf_trace(
         logger,
         "chat.image",
@@ -2250,7 +2242,7 @@ async def get_chat_image(
             mediaType=cached_media_type,
             bytes=len(cached_data or b""),
         )
-        return _build_cached_media_response(request, cached_data, cached_media_type)
+        return await deliver(cached_data, cached_media_type)
 
     # 回退：从微信数据目录实时定位并解密
     roots_started_at = time.perf_counter()
@@ -2277,7 +2269,7 @@ async def get_chat_image(
         roots.append(db_storage_dir)
 
     if not roots:
-        raise HTTPException(
+        raise MediaSourceUnavailable(
             status_code=404,
             detail="wxid_dir/db_storage_path not found. Please decrypt with db_storage_path to enable media lookup.",
         )
@@ -2434,7 +2426,7 @@ async def get_chat_image(
     if not p:
         if cached_path:
             trace("response:ready", result="decrypted-cache-fallback", mediaType=cached_media_type, bytes=len(cached_data or b""))
-            return _build_cached_media_response(request, cached_data, cached_media_type)
+            return await deliver(cached_data, cached_media_type)
 
         trace(
             "response:error",
@@ -2574,11 +2566,11 @@ async def get_chat_image(
         f"chat_image: md5={md5} file_id={file_id} chosen={chosen} media_type={media_type} bytes={len(data)}"
     )
     trace("response:ready", result="decoded", mediaType=media_type, bytes=len(data or b""))
-    return _build_cached_media_response(request, data, media_type)
+    return await deliver(data, media_type)
 
 
 @router.get("/api/chat/media/emoji", summary="获取表情消息资源")
-async def get_chat_emoji(
+def get_chat_emoji(
     md5: str,
     account: Optional[str] = None,
     username: Optional[str] = None,
@@ -2590,19 +2582,6 @@ async def get_chat_emoji(
     account_dir = _resolve_account_dir(account)
 
     from ..local_emoticon import LocalEmoticonError
-
-    # 优先从解密资源目录读取（更快）
-    decrypted_path = (None)
-    if decrypted_path:
-        data = decrypted_path.read_bytes()
-        media_type = _detect_image_media_type(data[:32])
-        if media_type != "application/octet-stream" and _is_probably_valid_image(data, media_type):
-            return Response(content=data, media_type=media_type)
-        try:
-            if decrypted_path.suffix.lower() in {".jpg", ".jpeg", ".png", ".gif", ".webp"}:
-                decrypted_path.unlink()
-        except Exception:
-            pass
 
     wxid_dir = _resolve_account_wxid_dir(account_dir)
     try:
@@ -2632,8 +2611,8 @@ async def get_chat_emoji(
             out_path.parent.mkdir(parents=True, exist_ok=True)
             if not out_path.exists():
                 out_path.write_bytes(data)
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.warning("[emoji_cache] failed to persist decrypted emoji %s: %s", md5, exc)
     return Response(content=data, media_type=media_type)
 
 
@@ -2727,7 +2706,7 @@ async def get_chat_video_thumb(
     )
     if not roots:
         trace("response:error", result="roots-not-found")
-        raise HTTPException(
+        raise MediaSourceUnavailable(
             status_code=404,
             detail="wxid_dir/db_storage_path not found. Please decrypt with db_storage_path to enable media lookup.",
         )
@@ -2928,7 +2907,7 @@ async def get_chat_video(
     )
     if not roots:
         trace("response:error", result="roots-not-found")
-        raise HTTPException(
+        raise MediaSourceUnavailable(
             status_code=404,
             detail="wxid_dir/db_storage_path not found. Please decrypt with db_storage_path to enable media lookup.",
         )
@@ -3227,7 +3206,7 @@ async def set_chat_voice_transcription_settings(req: VoiceTranscriptionSettingsR
 
 
 @router.post("/api/chat/media/voice/transcription/models/{model}/download", summary="下载本地语音模型")
-async def download_chat_voice_transcription_model(model: str, request: Request):
+def download_chat_voice_transcription_model(model: str, request: Request):
     _require_local_voice_mutation(request)
     try:
         return VOICE_MODEL_DOWNLOAD_MANAGER.start(model)
@@ -3240,7 +3219,7 @@ async def download_chat_voice_transcription_model(model: str, request: Request):
 
 
 @router.get("/api/chat/media/voice/transcription/models/downloads/{job_id}", summary="查询语音模型下载任务")
-async def get_chat_voice_transcription_model_download(job_id: str):
+def get_chat_voice_transcription_model_download(job_id: str):
     try:
         return VOICE_MODEL_DOWNLOAD_MANAGER.get(job_id)
     except VoiceTranscriptionError as exc:
@@ -3295,14 +3274,14 @@ async def start_chat_voice_transcription_batch(req: VoiceTranscriptionBatchReque
 
 
 @router.get("/api/chat/media/voice/transcription/batch", summary="查询账号最近的批量语音转写任务")
-async def get_latest_chat_voice_transcription_batch(account: Optional[str] = None):
+def get_latest_chat_voice_transcription_batch(account: Optional[str] = None):
     account_dir = _resolve_account_dir(account)
     job = VOICE_TRANSCRIPTION_BATCH_MANAGER.latest(account_dir.name)
     return job or {"status": "idle", "account": account_dir.name, "percent": 0}
 
 
 @router.get("/api/chat/media/voice/transcription/batch/{job_id}", summary="查询批量语音转写任务")
-async def get_chat_voice_transcription_batch(job_id: str):
+def get_chat_voice_transcription_batch(job_id: str):
     try:
         return VOICE_TRANSCRIPTION_BATCH_MANAGER.get(job_id)
     except VoiceTranscriptionError as exc:
@@ -3313,7 +3292,7 @@ async def get_chat_voice_transcription_batch(job_id: str):
 
 
 @router.delete("/api/chat/media/voice/transcription/batch/{job_id}", summary="取消批量语音转写任务")
-async def cancel_chat_voice_transcription_batch(job_id: str, request: Request):
+def cancel_chat_voice_transcription_batch(job_id: str, request: Request):
     _require_local_voice_mutation(request)
     try:
         return VOICE_TRANSCRIPTION_BATCH_MANAGER.cancel(job_id)
@@ -3429,7 +3408,7 @@ async def lookup_chat_voice_transcription_cache(req: VoiceTranscriptionCacheLook
 
 
 @router.post("/api/chat/media/open_folder", summary="在资源管理器中打开媒体文件所在位置")
-async def open_chat_media_folder(
+def open_chat_media_folder(
     kind: str,
     md5: Optional[str] = None,
     file_id: Optional[str] = None,
@@ -3709,3 +3688,20 @@ async def open_chat_media_folder(
         resp["materialized"] = bool(materialized_ok) if "materialized_ok" in locals() else bool(file_found)
         resp["opened"] = str(opened_kind) if "opened_kind" in locals() else "unknown"
     return resp
+
+
+def _register_chat_media_runtime_caches() -> None:
+    from ..runtime_caches import register_lru_cache
+
+    register_lru_cache("chat_media._fast_probe_image_path_in_chat_attach", _fast_probe_image_path_in_chat_attach)
+    register_lru_cache("chat_media._fast_probe_record_image_in_chat_attach", _fast_probe_record_image_in_chat_attach)
+    register_lru_cache("chat_media._hardlink_has_table_prefix", _hardlink_has_table_prefix)
+    register_lru_cache("chat_media._fast_probe_record_video_in_chat_attach", _fast_probe_record_video_in_chat_attach)
+    register_lru_cache("chat_media._lookup_resource_md5_by_server_id_cached", _lookup_resource_md5_by_server_id_cached)
+    register_lru_cache(
+        "chat_media._lookup_image_md5_by_server_id_from_messages_cached",
+        _lookup_image_md5_by_server_id_from_messages_cached,
+    )
+
+
+_register_chat_media_runtime_caches()

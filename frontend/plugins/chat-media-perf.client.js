@@ -38,16 +38,6 @@ const readImageSrc = (element) => {
   ).trim()
 }
 
-const normalizeBindingValue = (value) => {
-  if (!value || typeof value !== 'object') {
-    return { kind: 'image', meta: {} }
-  }
-  return {
-    kind: String(value.kind || 'image').trim() || 'image',
-    meta: value.meta && typeof value.meta === 'object' ? { ...value.meta } : {}
-  }
-}
-
 const ensurePerfState = (element) => {
   if (!element.__chatMediaPerfState) {
     element.__chatMediaPerfState = {
@@ -92,11 +82,43 @@ const ensureLazySrcState = (element) => {
   return element.__chatLazySrcState
 }
 
+let sharedLazyObserver = null
+let sharedLazyObserverCtor = null
+const sharedLazyCallbacks = new WeakMap()
+
+const getSharedLazyObserver = () => {
+  if (typeof window === 'undefined' || typeof window.IntersectionObserver !== 'function') {
+    return null
+  }
+  if (sharedLazyObserver && sharedLazyObserverCtor === window.IntersectionObserver) {
+    return sharedLazyObserver
+  }
+  sharedLazyObserverCtor = window.IntersectionObserver
+  const observer = new window.IntersectionObserver((entries) => {
+    for (const entry of entries || []) {
+      if (!entry?.isIntersecting) continue
+      const target = entry.target
+      const onIntersect = sharedLazyCallbacks.get(target)
+      if (!onIntersect) continue
+      sharedLazyCallbacks.delete(target)
+      try { observer.unobserve(target) } catch {}
+      onIntersect()
+    }
+  }, {
+    root: null,
+    rootMargin: CHAT_LAZY_ROOT_MARGIN,
+    threshold: 0.01
+  })
+  sharedLazyObserver = observer
+  return observer
+}
+
 const cleanupLazySrcObserver = (element) => {
   const state = element?.__chatLazySrcState
   if (!state) return
   if (state.observer) {
-    try { state.observer.disconnect() } catch {}
+    sharedLazyCallbacks.delete(element)
+    try { state.observer.unobserve(element) } catch {}
     state.observer = null
   }
   if (state.timer) {
@@ -190,23 +212,19 @@ const updateLazySrc = (element, binding, reason = '') => {
     return
   }
 
-  if (typeof window === 'undefined' || typeof window.IntersectionObserver !== 'function') {
+  const observer = getSharedLazyObserver()
+  if (!observer) {
     state.timer = setTimeout(() => applyLazySrc(element, `${reason}:fallback`), 0)
     return
   }
 
   state.observerStartedAt = nowPerfMs()
-  state.observer = new window.IntersectionObserver((entries) => {
-    const entry = entries?.[0]
-    if (!entry?.isIntersecting) return
-    cleanupLazySrcObserver(element)
+  state.observer = observer
+  sharedLazyCallbacks.set(element, () => {
+    state.observer = null
     applyLazySrc(element, `${reason}:intersect`)
-  }, {
-    root: null,
-    rootMargin: CHAT_LAZY_ROOT_MARGIN,
-    threshold: 0.01
   })
-  state.observer.observe(element)
+  observer.observe(element)
 }
 
 const finalizeTracking = (element, status, reason = '') => {
@@ -216,7 +234,6 @@ const finalizeTracking = (element, status, reason = '') => {
   const currentSrc = readImageSrc(element) || state.src
   state.trace.log(status === 'load' ? 'resource:load' : 'resource:error', {
     reason,
-    currentSrc,
     complete: !!element?.complete,
     naturalWidth: Number(element?.naturalWidth || 0),
     naturalHeight: Number(element?.naturalHeight || 0),
@@ -234,12 +251,9 @@ const logPendingLazy = (element, binding, reason = '') => {
   if (perfState.lazyPendingLoggedSrc === logKey) return
   perfState.lazyPendingLoggedSrc = logKey
 
-  const { kind, meta } = normalizeBindingValue(binding?.value)
   const now = nowPerfMs()
   logPerfChannel('chat-media-ui', 'lazy:pending', {
-    kind,
-    src,
-    ...meta,
+    kind: binding.value,
     reason,
     hasObserver: !!lazyState?.observer,
     hasTimer: !!lazyState?.timer,
@@ -254,14 +268,9 @@ const beginTracking = (element, binding, reason = '', lazyDetail = null) => {
   if (!src) return
   if (state.src === src && state.trace && !state.finalized) return
 
-  const { kind, meta } = normalizeBindingValue(binding?.value)
   state.src = src
   state.finalized = false
-  state.trace = createPerfTrace('chat-media-ui', {
-    kind,
-    src,
-    ...meta
-  })
+  state.trace = createPerfTrace('chat-media-ui', { kind: binding.value })
   const lazyState = element?.__chatLazySrcState
   state.trace.log('resource:start', {
     reason,

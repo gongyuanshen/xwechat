@@ -1,3 +1,4 @@
+import { agentSettings, approvals } from './fixtures/agent-routing'
 import { mount, flushPromises } from '@vue/test-utils'
 import { ref } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -7,7 +8,8 @@ let state, request, threads, runs, callbacks, sequence
 beforeEach(() => {
   state = ref({ selected: {}, drafts: {}, pinned: {} }); threads = {}; runs = {}; callbacks = {}; sequence = 0
   request = vi.fn(async (path, options = {}) => {
-    if (path === '/settings') return { profiles: [{ id: 'local', name: '本地服务', model: 'local-model' }], selected_model: { profile_id: 'local', model_id: 'local-model' } }
+    if (path === '/settings') return agentSettings([{ id: 'local', name: '本地服务', model: 'local-model' }], { profile_id: 'local', model_id: 'local-model' })
+    if (path === '/permissions') return approvals(options.query, 'local', 'model', 'other')
     if (path.includes('/model-capabilities')) return { metadata: {} }
     if (path === '/conversations') return [{ username: 'wxid_1', name: '项目一' }, { username: 'room@chatroom', name: '项目群' }]
     if (path === '/agent/threads') {
@@ -51,7 +53,7 @@ describe('独立 Agent 页面共享组件', () => {
       for (const selector of ['.agent-resizer', '[aria-label="展开大视图"]', '[aria-label="关闭 AI 助手"]']) expect(w.find(selector).exists()).toBe(false)
       await send(w, '项目有哪些待办？')
       expect(request.mock.calls.find(([p, o]) => p === '/agent/threads' && o.method === 'POST')[1].body).toEqual({ account: 'a', username: '', origin: 'agent', chat_scope: null })
-      expect(request.mock.calls.find(([p]) => p.endsWith('/messages'))[1].body).toMatchObject({ profile_id: 'local', model_id: 'local-model', text: '项目有哪些待办？' })
+      expect(request.mock.calls.find(([p]) => p.endsWith('/messages'))[1].body).toMatchObject({ selected_model: { profile_id: 'local', model_id: 'local-model' }, routing_version: 1, text: '项目有哪些待办？' })
       expect(w.find('.agent-page-welcome').exists()).toBe(false)
       expect(w.find('.agent-user').text()).toBe('项目有哪些待办？')
     } finally { w.unmount() }

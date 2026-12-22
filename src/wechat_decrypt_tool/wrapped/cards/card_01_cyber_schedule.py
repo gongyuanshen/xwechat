@@ -1,4 +1,5 @@
 from __future__ import annotations
+from ..exclusions import open_report_index
 from ._shared import _list_message_tables, _list_session_usernames, _mask_name, _year_range_epoch_seconds
 from ...snapshot_registry import resolve_account_database_dir
 
@@ -119,7 +120,7 @@ def _compute_year_first_last_from_index(
     if not index_path.exists():
         return None, None
 
-    conn = sqlite3.connect(str(index_path))
+    conn = open_report_index(index_path)
     try:
         has_fts = (
             conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_fts' LIMIT 1").fetchone()
@@ -341,7 +342,7 @@ def _compute_sent_moment_refs_from_index(
     if not index_path.exists():
         return None, None
 
-    conn = sqlite3.connect(str(index_path))
+    conn = open_report_index(index_path)
     try:
         has_fts = (
             conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_fts' LIMIT 1").fetchone()
@@ -804,7 +805,7 @@ def compute_weekday_hour_heatmap(*, account_dir: Path, year: int, sender_usernam
     # Prefer using our unified search index if available; it's much faster than scanning all msg tables.
     index_path = get_chat_search_index_db_path(account_dir)
     if index_path.exists():
-        conn = sqlite3.connect(str(index_path))
+        conn = open_report_index(index_path)
         try:
             has_fts = (
                 conn.execute(
@@ -1001,7 +1002,7 @@ def _compute_night_companion_from_index(
     if not index_path.exists():
         return None
 
-    conn = sqlite3.connect(str(index_path))
+    conn = open_report_index(index_path)
     try:
         has_fts = (
             conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_fts' LIMIT 1").fetchone()

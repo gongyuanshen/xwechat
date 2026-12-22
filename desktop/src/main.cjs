@@ -5,11 +5,16 @@ const {
   Tray,
   Notification,
   nativeImage,
+  nativeTheme,
+  clipboard,
   ipcMain,
   globalShortcut,
   dialog,
   shell,
   session,
+  screen,
+  powerMonitor,
+  powerSaveBlocker,
 } = require("electron");
 
 if (
@@ -28,6 +33,10 @@ if (
 }
 const { spawn, spawnSync } = require("child_process");
 const crypto = require("crypto");
+const { AppLockError, assertUnsealedOutputDirectory, createAppLockManager } = require("./app-lock.cjs");
+const { createAppUnlockWindow } = require("./app-unlock-window.cjs");
+const { createAppLockSettingsWindow } = require("./app-lock-settings-window.cjs");
+const { invokeAppLockMaintenance } = require("./app-lock-maintenance.cjs");
 const fs = require("fs");
 const http = require("http");
 const net = require("net");
@@ -36,6 +45,8 @@ const path = require("path");
 const { Worker } = require("worker_threads");
 const { crc32 } = require("node:zlib");
 const { chooseChatImage, chooseChatFile, importChatAttachments, disposeChatAttachmentTemps } = require("./chat-image-picker.cjs");
+const { copyImageToClipboard, saveMediaAs } = require("./chat-media-actions.cjs");
+const { openMinutesArtifact, renderMinutesPdf, exportReportPdf } = require("./chat-minutes.cjs");
 const chatAttachmentTempDirectories = new Set();
 let chatAttachmentImportsInProgress = 0;
 const {
@@ -49,35 +60,93 @@ const {
 } = require("./output-dir.cjs");
 const {
   parseDesktopSettingsText,
+  writeFileAtomic,
   writeDesktopSettingsFileAtomic,
+  validateCloseBehavior,
+  validateWindowBaseSurface,
+  notificationSettingsForAccount,
+  notificationSettingsView,
+  updateNotificationSettings,
+  validateDesktopSettings,
 } = require("./desktop-settings.cjs");
+const { createChatNotifications, previewKeywordNotification } = require("./chat-notifications.cjs");
+const {
+  createNotificationSoundPlayer,
+  chooseNotificationSoundFile,
+} = require("./notification-sounds.cjs");
+const {
+  createWindowManager,
+  validateSessionTarget,
+  validateForwardViewerPayload,
+  validateMediaPreviewPayload,
+} = require("./window-manager.cjs");
+const { createTrayManager } = require("./tray.cjs");
+const { createDiagnosticEntries, collectBackendDiagnostics } = require("./diagnostics-export.cjs");
+const { createPerfSampler } = require("./perf-sampler.cjs");
+const { createDesktopStorageCacheController } = require("./storage-cache.cjs");
+const { createPowerSaveGuard, createBackendActiveTaskProber } = require("./power-save-guard.cjs");
 const {
   isBackendHealthResponse,
+  isBlockedPort,
   resolveBackendStartupTimeoutMs,
   shouldRetryBackendOnDifferentPort,
+  validateBackendPort,
 } = require("./backend-startup.cjs");
+const { resolveDesktopFfmpegEnv } = require("./ffmpeg-runtime.cjs");
 const { loadWithRedirect, resolveDesktopUiUrl } = require("./renderer-startup.cjs");
-const { configureDesktopIdentity } = require("./desktop-identity.cjs");
+const { configureDesktopIdentity, applyDevTaskbarIdentity } = require("./desktop-identity.cjs");
 
 // Pin persistent storage before Electron acquires its profile-specific instance lock.
 configureDesktopIdentity(app);
 
 const DEFAULT_BACKEND_HOST = "127.0.0.1";
 const LAN_BACKEND_HOST = "0.0.0.0";
-const DEFAULT_BACKEND_PORT = parsePort(process.env.WECHAT_TOOL_PORT) ?? 10392;
-const DESKTOP_TITLEBAR_HEIGHT = 32;
+const DEFAULT_BACKEND_PORT = process.env.WECHAT_TOOL_PORT ?? 10392;
+const DESKTOP_TITLEBAR_HEIGHT = 36;
+const RESERVED_WINDOW_HOTKEYS = [
+  "F12",
+  "CommandOrControl+Shift+I",
+  "Control+K",
+  "Meta+K",
+  "Control+Shift+F",
+  "Meta+Shift+F",
+];
 
 let backendProc = null;
 let resolvedDataDir = null;
 let mainWindow = null;
+let mainWindowLoaded = false;
+const auxiliaryWindows = new Set();
 let aiNotifications = null;
 let aiDiagnostics = null;
+let chatNotifications = null;
+let notificationSoundPlayer = null;
+let windowManager = null;
+let trayManager = null;
+let perfSampler = null;
+let desktopStorageCache = null;
+let powerSaveGuard = null;
+let appLock = null;
+let appUnlockWindow = null;
+let appLockSettingsWindow = null;
+let appLockSettingsOperation = false;
+let desktopLockEpoch = 0;
+let appLockRendererLocked = false;
+let chatMinutesScopeEpoch = 0;
+const pendingChatMinutesPdfs = new Map();
+let reportPdfExportInProgress = false;
+let appLockBackendControl = "";
+let appLockMaintenance = null;
+let pendingMediaPreviewLocate = null;
+// Until the trusted renderer supplies its state, do not present message previews.
+let privacyModeEnabled = true;
+let screenLocked = false;
+let userRequestedShowDuringStartup = false;
 let mainWindowLaunchPromise = null;
 let initialStartupPromise = null;
-let tray = null;
 let isQuitting = false;
 let desktopSettings = null;
-let backendPortChangeInProgress = false;
+let backendChange = null;
 let outputDirChangeInProgress = false;
 let outputDirChangeProgressState = null;
 
@@ -107,6 +176,96 @@ function setWindowTitleBarTheme(win, theme) {
   }
 }
 
+const SOLID_SURFACE_BG_LIGHT = "#ebf3f0";
+const SOLID_SURFACE_BG_DARK = "#121e1a";
+const CLEAR_SURFACE_BG_MICA = "#00000000";
+let currentWindowTheme = "light";
+
+function isWin11MicaSupported(
+  platform = typeof process !== "undefined" ? process.platform : "",
+  release = typeof os !== "undefined" && typeof os.release === "function" ? os.release() : ""
+) {
+  if (platform !== "win32") return false;
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(String(release || "").trim());
+  if (!match) return false;
+  const major = Number(match[1]);
+  const build = Number(match[3]);
+  if (!Number.isInteger(major) || !Number.isInteger(build)) return false;
+  return major > 10 || (major === 10 && build >= 22621);
+}
+
+function assertValidWindowBaseSurface(value, fallback) {
+  if (typeof validateWindowBaseSurface === "function") {
+    return validateWindowBaseSurface(value, fallback);
+  }
+  if (value === undefined) return fallback;
+  if (typeof value !== "string") {
+    throw new TypeError("窗口底层材质必须为字符串（clear / solid）");
+  }
+  if (value !== "clear" && value !== "solid") {
+    throw new RangeError(`不支持的窗口底层材质：${value}（仅支持 clear / solid）`);
+  }
+  return value;
+}
+
+function getCurrentWindowBaseSurface() {
+  if (typeof loadDesktopSettings === "function") {
+    return assertValidWindowBaseSurface(loadDesktopSettings()?.windowBaseSurface, "clear");
+  }
+  if (typeof desktopSettings !== "undefined" && desktopSettings && desktopSettings.windowBaseSurface !== undefined) {
+    return assertValidWindowBaseSurface(desktopSettings.windowBaseSurface, "clear");
+  }
+  if (typeof windowManager !== "undefined" && typeof windowManager?.getBaseSurface === "function") {
+    return assertValidWindowBaseSurface(windowManager.getBaseSurface(), "clear");
+  }
+  return "clear";
+}
+
+function getWindowSurfaceBackgroundColor({
+  baseSurface = "clear",
+  theme = "light",
+  supported = isWin11MicaSupported(),
+} = {}) {
+  const normalizedTheme = normalizeTitleBarTheme(theme);
+  const normalizedSurface = assertValidWindowBaseSurface(baseSurface, "clear");
+  if (supported && normalizedSurface === "clear") {
+    return CLEAR_SURFACE_BG_MICA;
+  }
+  return normalizedTheme === "dark" ? SOLID_SURFACE_BG_DARK : SOLID_SURFACE_BG_LIGHT;
+}
+
+function applyWindowMaterial(
+  win,
+  {
+    baseSurface = "clear",
+    theme = "light",
+    isMediaPreview = false,
+    supported = isWin11MicaSupported(),
+  } = {}
+) {
+  const isSupported = Boolean(supported);
+  if (!win || win.isDestroyed?.()) {
+    return { appliedMaterial: "none", supported: isSupported };
+  }
+  if (isMediaPreview) {
+    return { appliedMaterial: "none", supported: isSupported };
+  }
+  const normalizedTheme = normalizeTitleBarTheme(theme);
+  const normalizedSurface = assertValidWindowBaseSurface(baseSurface, "clear");
+  if (isSupported) {
+    if (normalizedSurface === "clear") {
+      win.setBackgroundColor?.(CLEAR_SURFACE_BG_MICA);
+      win.setBackgroundMaterial?.("mica");
+      return { appliedMaterial: "mica", supported: true };
+    }
+    win.setBackgroundMaterial?.("none");
+    win.setBackgroundColor?.(normalizedTheme === "dark" ? SOLID_SURFACE_BG_DARK : SOLID_SURFACE_BG_LIGHT);
+    return { appliedMaterial: "none", supported: true };
+  }
+  win.setBackgroundColor?.(normalizedTheme === "dark" ? SOLID_SURFACE_BG_DARK : SOLID_SURFACE_BG_LIGHT);
+  return { appliedMaterial: "none", supported: false };
+}
+
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   // If we allow a second instance to boot it will try to spawn another backend on the same port.
@@ -119,22 +278,14 @@ if (!gotSingleInstanceLock) {
     try {
       if (app.isReady()) requestMainWindow("second-instance");
       else app.whenReady().then(() => requestMainWindow("second-instance"));
-    } catch {}
+    } catch (err) {
+      logMain(`[main] second-instance activation failed: ${err?.message || err}`);
+    }
   });
 }
 
 function nowIso() {
   return new Date().toISOString();
-}
-
-function parsePort(value) {
-  if (value == null) return null;
-  const raw = String(value).trim();
-  if (!raw) return null;
-  const n = Number(raw);
-  if (!Number.isInteger(n)) return null;
-  if (n < 1 || n > 65535) return null;
-  return n;
 }
 
 function formatHostForUrl(host) {
@@ -239,21 +390,17 @@ function getMcpAccessInfo(bindHost = getBackendBindHost(), port = getBackendPort
 }
 
 function getBackendPort() {
-  const envPort = parsePort(process.env.WECHAT_TOOL_PORT);
-  if (envPort != null) return envPort;
+  const envPort = process.env.WECHAT_TOOL_PORT;
   // In dev we intentionally ignore persisted packaged-app settings so the
   // launcher can keep Electron, Nuxt devProxy and the backend child aligned.
-  if (!app.isPackaged) return DEFAULT_BACKEND_PORT;
-  const settingsPort = parsePort(loadDesktopSettings()?.backendPort);
-  return settingsPort ?? DEFAULT_BACKEND_PORT;
+  if (envPort != null || !app.isPackaged) return validateBackendPort(envPort ?? DEFAULT_BACKEND_PORT);
+  return loadDesktopSettings().backendPort;
 }
 
-function setBackendPortSetting(nextPort) {
-  const p = parsePort(nextPort);
-  if (p == null) throw new Error("端口无效，请输入 1-65535 的整数");
-  persistDesktopSettings({ ...loadDesktopSettings(), backendPort: p });
-  process.env.WECHAT_TOOL_PORT = String(p);
-  return p;
+function setBackendPortSetting(port) {
+  persistDesktopSettings({ ...loadDesktopSettings(), backendPort: port });
+  process.env.WECHAT_TOOL_PORT = String(port);
+  return port;
 }
 
 function getMcpLanAccessEnabled() {
@@ -327,21 +474,14 @@ function getEphemeralPort(host) {
 }
 
 async function chooseAvailablePort(preferredPort, host) {
-  const preferred = parsePort(preferredPort);
-  if (preferred != null && (await isPortAvailable(preferred, host))) return preferred;
-
   // Keep the port close to the user's expectation when possible.
-  if (preferred != null) {
-    for (let i = 1; i <= 50; i += 1) {
-      const cand = preferred + i;
-      if (cand > 65535) break;
-      if (await isPortAvailable(cand, host)) return cand;
-    }
+  for (let port = preferredPort; port <= preferredPort + 50 && port <= 65535; port += 1) {
+    if (!isBlockedPort(port) && await isPortAvailable(port, host)) return port;
   }
 
   // Fall back to an OS-chosen ephemeral port.
   const random = await getEphemeralPort(host);
-  if (random != null && (await isPortAvailable(random, host))) return random;
+  if (random != null && !isBlockedPort(random) && await isPortAvailable(random, host)) return random;
 
   return null;
 }
@@ -449,7 +589,9 @@ function ensureOutputLink() {
   // Ensure the real output dir exists.
   try {
     fs.mkdirSync(target, { recursive: true });
-  } catch {}
+  } catch (err) {
+    logMain(`[main] ensure output dir failed (${target}): ${err?.message || err}`);
+  }
 
   // Best-effort: remove a legacy junction/symlink at `exeDir/output` so uninstallers can't
   // accidentally traverse it and delete the real per-user output directory.
@@ -560,34 +702,11 @@ function readPackagedUiBuildId() {
 function loadDesktopSettings() {
   if (desktopSettings) return desktopSettings;
 
-  const defaults = {
-    // 'tray' (default): closing the window hides it to the system tray.
-    // 'exit': closing the window quits the app.
-    closeBehavior: "tray",
-    // Backend (FastAPI) listens on this port. Used in packaged builds.
-    backendPort: DEFAULT_BACKEND_PORT,
-    // When enabled, the backend binds to 0.0.0.0 so phone clients can reach /mcp.
-    mcpLanAccessEnabled: false,
-    // Custom output dir; empty string means use the default dataDir/output.
-    outputDir: "",
-    // Pending output dir written before migration so interrupted transactions can resume.
-    pendingOutputDir: null,
-    // Last startup/apply failure when changing output dir.
-    lastOutputDirError: "",
-    // Tracks the packaged UI build so we can invalidate Chromium's HTTP cache
-    // after upgrades without wiping user data/localStorage.
-    lastSeenUiBuildId: "",
-  };
-
   const p = getDesktopSettingsPath();
   const parsed = fs.existsSync(p) ? parseDesktopSettingsText(fs.readFileSync(p, "utf8")) : {};
-  const settings = { ...defaults, ...parsed };
-  settings.backendPort = parsePort(settings.backendPort);
-  if (settings.backendPort == null) throw new Error("桌面设置中的后端端口无效");
-  settings.mcpLanAccessEnabled = !!settings.mcpLanAccessEnabled;
+  const settings = validateDesktopSettings(parsed, { defaultBackendPort: DEFAULT_BACKEND_PORT });
   settings.outputDir = normalizeDirectoryPath(settings.outputDir);
   settings.pendingOutputDir = normalizePendingOutputDirValue(settings.pendingOutputDir);
-  settings.lastOutputDirError = String(settings.lastOutputDirError || "").trim();
   desktopSettings = settings;
   return desktopSettings;
 }
@@ -622,7 +741,7 @@ function commitOutputDirSettings(nextDir) {
 function getOutputDirInfo() {
   loadDesktopSettings();
   const defaultPath = getDefaultOutputDir() || "";
-  const currentPath = resolveOutputDir() || defaultPath;
+  const currentPath = resolveOutputDir({ ensureExists: false }) || defaultPath;
   const hasPending = desktopSettings.pendingOutputDir !== null;
   const canChange = !!defaultPath && !!currentPath;
   const pendingPath =
@@ -645,13 +764,12 @@ function getOutputDirInfo() {
 }
 
 function getCloseBehavior() {
-  const v = String(loadDesktopSettings()?.closeBehavior || "").trim().toLowerCase();
-  return v === "exit" ? "exit" : "tray";
+  return loadDesktopSettings().closeBehavior;
 }
 
 function setCloseBehavior(next) {
-  const v = String(next || "").trim().toLowerCase();
-  persistDesktopSettings({ ...loadDesktopSettings(), closeBehavior: v === "exit" ? "exit" : "tray" });
+  if (typeof next !== "string") throw new TypeError("关闭窗口行为必须为字符串");
+  persistDesktopSettings({ ...loadDesktopSettings(), closeBehavior: validateCloseBehavior(next) });
   return desktopSettings.closeBehavior;
 }
 
@@ -664,6 +782,9 @@ async function applyOutputDirChange(nextValue) {
 
   const rawText = String(nextValue ?? "").trim();
   const nextPath = rawText ? normalizeDirectoryPath(rawText) : defaultPath;
+  if (appLock.isLocked()) throw new Error("应用锁处于锁定状态，已阻止切换输出目录");
+  assertUnsealedOutputDirectory(currentPath);
+  assertUnsealedOutputDirectory(nextPath);
   const exeDir = app.isPackaged ? getExeDir() : null;
   if (
     exeDir &&
@@ -694,7 +815,17 @@ async function applyOutputDirChange(nextValue) {
     throw new Error('本次运行仍有粘贴附件缓存，请先处理待发送附件，退出并重新打开应用后再迁移 output 目录');
   }
 
-  let wasBackendRunning = false;
+  const wasBackendRunning = !!backendProc;
+  logMain(`[main] output dir change requested current=${currentPath} target=${nextPath}`);
+  setOutputDirChangeProgressState({
+    active: true,
+    stage: "preparing",
+    message: wasBackendRunning ? "正在等待后端完成写入并准备迁移 output 目录" : "正在准备迁移 output 目录",
+    percent: 1,
+  });
+  // Do not leave a replayable migration or attempt a restart after an unconfirmed stop.
+  if (wasBackendRunning) await stopBackendForChange();
+
   let migration = null;
   let migrationAttempted = false;
   let settingsSwitched = false;
@@ -702,24 +833,9 @@ async function applyOutputDirChange(nextValue) {
   let backupCleanupWarning = "";
 
   try {
-    logMain(`[main] output dir change requested current=${currentPath} target=${nextPath}`);
     // Persist the target before touching either directory. A restart can then
     // replay or recover every interruption point in the filesystem commit.
     setPendingOutputDirSetting(nextPath);
-    wasBackendRunning = !!backendProc;
-    setOutputDirChangeProgressState({
-      active: true,
-      stage: "preparing",
-      message: wasBackendRunning ? "正在暂停后端并准备迁移 output 目录" : "正在准备迁移 output 目录",
-      percent: 1,
-    });
-
-    if (wasBackendRunning) {
-      const stopped = await stopBackendAndWait({ timeoutMs: 10_000 });
-      if (!stopped || backendProc) {
-        throw new Error("后端进程未能在 10 秒内停止，为避免日志或数据文件被占用，已取消迁移");
-      }
-    }
 
     migrationAttempted = true;
     migration = await runOutputDirWorker(
@@ -756,7 +872,7 @@ async function applyOutputDirChange(nextValue) {
         percent: 99,
       });
       startBackend();
-      await waitForBackend({ timeoutMs: getBackendStartupTimeoutMs() });
+      await waitForDesktopBackend();
     }
 
     retainedBackupPath = migration?.backupDir || "";
@@ -866,7 +982,7 @@ async function applyOutputDirChange(nextValue) {
     if (wasBackendRunning) {
       try {
         startBackend();
-        await waitForBackend({ timeoutMs: getBackendStartupTimeoutMs() });
+        await waitForDesktopBackend();
       } catch (restartErr) {
         throw new Error(
           `切换 output 目录失败：${message}${rollbackMessage}；且旧后端恢复失败：${restartErr?.message || restartErr}`
@@ -910,7 +1026,9 @@ async function refreshRendererCacheForPackagedUi() {
       await ses.clearCache();
       try {
         await ses.clearStorageData({ storages: ["serviceworkers"] });
-      } catch {}
+      } catch (swErr) {
+        logMain(`[main] clear serviceworkers storage failed: ${swErr?.message || swErr}`);
+      }
     }
     logMain(`[main] cleared renderer cache for UI build change: ${prevBuildId || "(none)"} -> ${nextBuildId}`);
   } catch (err) {
@@ -1070,125 +1188,205 @@ function getTrayIconPath() {
 }
 
 function showMainWindow() {
-  if (!mainWindow || mainWindow.isDestroyed()) return false;
-  try {
-    mainWindow.setSkipTaskbar(false);
-  } catch {}
-  try {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-  } catch {}
-  try {
-    mainWindow.show();
-  } catch {}
-  try {
-    mainWindow.focus();
-  } catch {}
+  if (isQuitting || !mainWindowLoaded || !mainWindow || mainWindow.isDestroyed() || appLock?.isLocked() || screenLocked) return false;
+  mainWindow.setSkipTaskbar(false);
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
   return true;
 }
 
-function requestMainWindow(reason = "request") {
-  if (showMainWindow()) return;
-
-  const startup = initialStartupPromise || Promise.resolve();
-  void startup
-    .then(() => ensureMainWindowReady())
-    .catch((err) => {
-      const message = err?.message || String(err);
-      logMain(`[main] failed to open window reason=${reason}: ${err?.stack || message}`);
-      try {
-        dialog.showErrorBox("xwechat", `无法打开主窗口：${message}`);
-      } catch {}
-    });
+async function activateMainWindow() {
+  if (isQuitting || screenLocked) return;
+  if (appLockSettingsWindow?.focus() || appLockMaintenance) return;
+  userRequestedShowDuringStartup = true;
+  if (mainWindowLaunchPromise) {
+    appUnlockWindow?.focus();
+    return mainWindowLaunchPromise;
+  }
+  if (showMainWindow()) return mainWindow;
+  if (appLock?.isLocked() && mainWindowLoaded) {
+    await appUnlockWindow.waitForUnlock();
+    if (!showMainWindow()) return;
+    appUnlockWindow.dismiss();
+    return mainWindow;
+  }
+  await initialStartupPromise;
+  if (!isQuitting && !screenLocked) return ensureMainWindowReady();
 }
 
-function createTray() {
-  if (tray) return tray;
-  if (!app.isPackaged) return null;
-
-  const iconPath = getTrayIconPath();
-  if (!iconPath) {
-    logMain("[main] tray icon not found; disabling tray behavior");
-    return null;
-  }
-
+async function requestMainWindow(reason = "request") {
+  const epoch = desktopLockEpoch;
   try {
-    tray = new Tray(iconPath);
+    const win = await activateMainWindow();
+    if (reason === "tray-settings" && win && !win.isDestroyed() && !isQuitting &&
+        !screenLocked && !appLock.isLocked() && epoch === desktopLockEpoch) {
+      win.webContents.send("app:openSettings");
+    }
   } catch (err) {
-    tray = null;
-    logMain(`[main] failed to create tray: ${err?.message || err}`);
-    return null;
+    const message = err?.message || String(err);
+    logMain(`[main] failed to open window reason=${reason}: ${message}`);
+    dialog.showErrorBox("xwechat", `无法打开主窗口：${message}`);
   }
-
-  try {
-    tray.setToolTip("xwechat");
-  } catch {}
-
-  try {
-    tray.setContextMenu(
-      Menu.buildFromTemplate([
-        {
-          label: "显示",
-          click: () => requestMainWindow("tray-menu"),
-        },
-        {
-          type: "separator",
-        },
-        {
-          label: "退出",
-          click: () => {
-            isQuitting = true;
-            app.quit();
-          },
-        },
-      ])
-    );
-  } catch {}
-
-  try {
-    tray.on("click", () => requestMainWindow("tray-click"));
-    tray.on("double-click", () => requestMainWindow("tray-double-click"));
-  } catch {}
-
-  return tray;
 }
 
-function destroyTray() {
-  if (!tray) return;
-  try {
-    tray.destroy();
-  } catch {}
-  tray = null;
+function requestQuit() {
+  if (isQuitting) return;
+  isQuitting = true;
+  setImmediate(() => app.quit());
 }
 
-function ensureTrayForCloseBehavior() {
-  const behavior = getCloseBehavior();
-  if (behavior === "tray") createTray();
-  else destroyTray();
+function syncRendererLock(appLocked) {
+  const locked = screenLocked || appLocked;
+  if (appLockRendererLocked !== locked) {
+    appLockRendererLocked = locked;
+    windowManager?.broadcastToAllWindows("app:lock-changed", locked);
+  }
+}
+
+// A closing renderer must not prevent us from concealing the other windows.
+function applyLockEffect(operation, run) {
+  try {
+    run();
+  } catch {
+    setImmediate(() => reportAppLockError(new Error(`应用锁操作失败：${operation}`)));
+  }
+}
+
+function revokeMinutesAccess() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    applyLockEffect("撤销纪要访问", () => mainWindow.webContents.send("chat:minutes-access-revoked"));
+  }
+}
+
+function syncPopoutLock(locked) {
+  applyLockEffect(locked ? "隐藏独立会话" : "恢复独立会话", () => windowManager?.setPopoutsLocked(locked));
+}
+
+function withdrawLockNotifications() {
+  if (typeof notificationSoundPlayer !== "undefined") {
+    applyLockEffect("停止提醒音效", () => notificationSoundPlayer?.onLockStateChange(true));
+  }
+  applyLockEffect("撤回聊天通知", () => chatNotifications?.onLockStateChange({ locked: true }));
+  applyLockEffect("撤回 AI 通知", () => aiNotifications?.invalidatePresentation());
+}
+
+function concealAppWindows({ locked }) {
+  syncRendererLock(locked);
+  if (locked) {
+    ++desktopLockEpoch;
+    pendingMediaPreviewLocate = null;
+    applyLockEffect("关闭密码设置", () => appLockSettingsWindow?.closeIdle());
+    revokeMinutesAccess();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      applyLockEffect("保护主窗口内容", () => mainWindow.setContentProtection(true));
+      applyLockEffect("隐藏主窗口", () => mainWindow.hide());
+      applyLockEffect("关闭主窗口调试工具", () => mainWindow.webContents.closeDevTools());
+    }
+    syncPopoutLock(true);
+    for (const win of windowManager?.getPopoutWindows() || []) {
+      applyLockEffect("关闭独立会话调试工具", () => win.webContents.closeDevTools());
+    }
+    for (const win of [...auxiliaryWindows]) {
+      if (!win.isDestroyed()) applyLockEffect("关闭辅助窗口", () => win.destroy());
+    }
+    withdrawLockNotifications();
+  } else if (mainWindow && !mainWindow.isDestroyed()) {
+    applyLockEffect("恢复主窗口内容", () => mainWindow.setContentProtection(false));
+    if (!screenLocked) syncPopoutLock(false);
+  }
+  if (typeof powerSaveGuard !== "undefined") {
+    powerSaveGuard?.onLockStateChange(locked || screenLocked);
+  }
+  trayManager?.refresh();
+}
+
+function reportAppLockError(error) {
+  logMain(`[app-lock] ${error.message}`);
+  if (!isQuitting) dialog.showErrorBox("xwechat 应用锁", error.message);
+}
+
+function requireAppLockSettingsReady(epoch) {
+  if (epoch !== desktopLockEpoch || appLock.isLocked() || isQuitting || screenLocked ||
+      !mainWindowLoaded || !backendProc || !appLock.getState().backendSynced ||
+      appLockMaintenance || backendChange || outputDirChangeInProgress) {
+    throw new AppLockError("APP_LOCK_OPERATION_SUPERSEDED", "应用或后端状态已变更，请重新打开应用锁设置");
+  }
+}
+
+async function executeAppLockSettings(action, payload, epoch, assertSender) {
+  if (appLockSettingsOperation) throw new Error("应用锁设置正在处理另一项操作");
+  if (!["enable", "disable", "changePassword", "resetPasswordWithRecovery", "setRecovery", "updatePolicy"].includes(action)) {
+    throw new Error("不支持的应用锁操作");
+  }
+  const authorize = () => {
+    assertSender();
+    requireAppLockSettingsReady(epoch);
+  };
+  authorize();
+  if ((action === "enable") === appLock.isEnabled()) throw new Error("应用锁状态已变更，请重新打开设置");
+  appLockSettingsOperation = true;
+  try {
+    if (action === "updatePolicy") return await appLock.updatePolicy(payload);
+    return await appLock[action](payload, authorize);
+  } finally {
+    appLockSettingsOperation = false;
+  }
+}
+
+async function executeAppUnlockRecovery(payload, assertSender) {
+  if (appLockSettingsOperation) throw new Error("应用锁正在处理另一项操作");
+  const authorize = () => {
+    assertSender();
+    if (!appLock.isLocked() || isQuitting || screenLocked || !backendProc ||
+        !appLock.getState().backendSynced || appLockMaintenance || backendChange || outputDirChangeInProgress) {
+      throw new AppLockError("APP_LOCK_OPERATION_SUPERSEDED", "应用或后端状态已变更，请重新尝试");
+    }
+  };
+  authorize();
+  appLockSettingsOperation = true;
+  try {
+    return await appLock.resetPasswordWithRecovery(payload, authorize);
+  } finally {
+    appLockSettingsOperation = false;
+  }
+}
+
+function isMainWindowVisible() {
+  return Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized());
+}
+
+function toggleMainWindow(reason) {
+  if (!isMainWindowVisible()) return requestMainWindow(reason);
+  try {
+    windowManager.hideMainToTray(mainWindow);
+  } catch (error) {
+    logMain(`[main] failed to hide window: ${error.message}`);
+    dialog.showErrorBox("xwechat", error.message);
+  }
 }
 
 function getBackendStdioLogPath(dataDir) {
   return path.join(dataDir, "backend-stdio.log");
 }
 
-function attachBackendStdio(proc, logPath) {
-  // In packaged builds, stdout/stderr are often the only place we can see early crash
-  // reasons (missing DLLs, import errors) before the Python logger initializes.
-  try {
-    fs.mkdirSync(path.dirname(logPath), { recursive: true });
-  } catch {}
-
+function attachBackendStdio(proc, logPath, { mirrorToConsole = false } = {}) {
+  // Capture backend stdout/stderr to a persistent file in both packaged and dev modes
+  // so sudden exits or pre-logger crashes never disappear without a trace.
   let stream = null;
   const attachedAt = Date.now();
   let outputChunks = 0;
   try {
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
     stream = fs.createWriteStream(logPath, { flags: "a" });
     stream.on("error", (err) => {
       logMain(`[main] child stdio log error path=${logPath}: ${err?.message || err}`);
       stream = null;
     });
     stream.write(`[${nowIso()}] [main] backend stdio -> ${logPath} pid=${proc?.pid || "?"}\n`);
-  } catch {
-    return;
+  } catch (err) {
+    logMain(`[main] open child stdio log failed path=${logPath}: ${err?.message || err}`);
+    stream = null;
   }
 
   const write = (prefix, chunk) => {
@@ -1203,14 +1401,30 @@ function attachBackendStdio(proc, logPath) {
   if (proc.stdout)
     proc.stdout.on("data", (d) => {
       outputChunks += 1;
+      if (mirrorToConsole) {
+        try {
+          process.stdout.write(d);
+        } catch {}
+      }
       write("[backend:stdout]", d);
     });
   if (proc.stderr)
     proc.stderr.on("data", (d) => {
       outputChunks += 1;
+      if (mirrorToConsole) {
+        try {
+          process.stderr.write(d);
+        } catch {}
+      }
       write("[backend:stderr]", d);
     });
   proc.on("error", (err) => write("[backend:error]", err?.stack || String(err)));
+  proc.once("exit", (code, signal) => {
+    write(
+      "[backend:exit]",
+      `code=${code} signal=${signal} pid=${proc?.pid || "?"} killed=${Boolean(proc?.killed)} elapsedMs=${Date.now() - attachedAt} outputChunks=${outputChunks}`
+    );
+  });
   proc.on("close", (code, signal) => {
     write(
       "[backend:close]",
@@ -1244,15 +1458,136 @@ function getFfmpegPath() {
   }
 }
 
+function getBackendFaultLogPath(outputDir) {
+  return outputDir ? path.join(outputDir, "logs", "backend_fault.log") : "";
+}
+
+function inspectSilentExternalPythonKill({
+  code,
+  signal,
+  isPackaged,
+  platform = process.platform,
+  faultLogPath = "",
+  startedAtMs = 0,
+}) {
+  if (isPackaged || platform !== "win32" || code !== 1 || signal != null || !faultLogPath) {
+    return { suspected: false, reason: "not_applicable" };
+  }
+  let fd = null;
+  try {
+    const stat = fs.statSync(faultLogPath);
+    if (!stat.isFile() || stat.size <= 0) {
+      return { suspected: false, reason: "empty_fault_log" };
+    }
+    const readSize = Math.min(stat.size, 65536);
+    const offset = Math.max(0, stat.size - readSize);
+    const buf = Buffer.allocUnsafe(readSize);
+    fd = fs.openSync(faultLogPath, "r");
+    const bytesRead = fs.readSync(fd, buf, 0, readSize, offset);
+    const lines = buf
+      .subarray(0, bytesRead)
+      .toString("utf8")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    let lastInstalledIdx = -1;
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (lines[i].includes("[diagnostics.installed]")) {
+        lastInstalledIdx = i;
+        break;
+      }
+    }
+    if (lastInstalledIdx === -1) {
+      return { suspected: false, reason: "no_installed_marker" };
+    }
+    if (startedAtMs > 0) {
+      const tsMatch = /^\[([^\]]+)\]/.exec(lines[lastInstalledIdx]);
+      const installedAtMs = tsMatch ? Date.parse(tsMatch[1]) : Number.NaN;
+      if (!Number.isFinite(installedAtMs) || installedAtMs < startedAtMs - 5000) {
+        return { suspected: false, reason: "stale_installed_marker" };
+      }
+    }
+    const trailingLines = lines.slice(lastInstalledIdx + 1);
+    if (trailingLines.length > 0) {
+      return { suspected: false, reason: "hook_recorded" };
+    }
+    return { suspected: true, reason: "silent_code1_without_exit_hook" };
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      return { suspected: false, reason: "missing_fault_log" };
+    }
+    logMain(`[backend] inspect fault log failed path=${faultLogPath}: ${err?.message || err}`);
+    return { suspected: false, reason: "read_error" };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch (closeErr) {
+        logMain(`[backend] close fault log failed path=${faultLogPath}: ${closeErr?.message || closeErr}`);
+      }
+    }
+  }
+}
+
+function buildUnexpectedBackendExitDetail({
+  code,
+  signal,
+  externalKillHint = false,
+  faultLogPath = "",
+}) {
+  const reason = `code=${code} signal=${signal}`;
+  const base = `本地服务已停止（${reason}）。请保存草稿后重新启动 xwechat。发送结果不明时，请先在微信中核对，避免重复发送。`;
+  if (!externalKillHint) return base;
+  const logHint = faultLogPath ? `（详见 ${faultLogPath}）` : "";
+  return (
+    `${base}\n\n` +
+    `诊断提示：开发模式下的 python.exe 未触发任何进程内退出或崩溃钩子即返回 code=1，` +
+    `可能被外部软件强制结束（TerminateProcess，例如防录屏、播放器或安全软件的进程黑名单）。` +
+    `请关闭可能拦截 python.exe 的后台软件后重试${logHint}。`
+  );
+}
+
+function showUnexpectedBackendExitDialog({ detail }) {
+  const options = {
+    type: "error",
+    title: "xwechat 后端意外退出",
+    message: "xwechat 后端意外退出",
+    detail,
+    buttons: ["确定"],
+    defaultId: 0,
+    noLink: true,
+  };
+  const ownerWindow =
+    typeof mainWindow !== "undefined" &&
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    (typeof mainWindow.isVisible !== "function" || mainWindow.isVisible())
+      ? mainWindow
+      : null;
+  const pending = ownerWindow
+    ? dialog.showMessageBox(ownerWindow, options)
+    : dialog.showMessageBox(options);
+  return Promise.resolve(pending).catch((err) => {
+    logMain(`[main] backend exit dialog failed: ${err?.message || err}`);
+  });
+}
+
 function startBackend() {
+  if (appLockMaintenance || isQuitting) throw new Error("凭据维护或退出期间不能启动后端");
   if (backendProc && backendProc.exitCode == null) return backendProc;
   backendProc = null;
+  appLock.reloadFromDisk();
+  appLockBackendControl = crypto.randomBytes(32).toString("hex");
 
   const resolvedDataPath = resolveDataDir() || getUserDataDir() || repoRoot();
   const resolvedOutputPath = resolveOutputDir() || getDefaultOutputDir() || path.join(resolvedDataPath, "output");
   const env = {
     ...process.env,
     WECHAT_TOOL_DESKTOP_PARENT_PID: String(process.pid),
+    WECHAT_TOOL_APP_LOCK_CONTROL: appLockBackendControl,
+    // A same-secret Uvicorn reload would reset the receiver's replay counter.
+    WECHAT_TOOL_RELOAD: "0",
     WECHAT_TOOL_HOST: getBackendBindHost(),
     WECHAT_TOOL_PORT: String(getBackendPort()),
     WECHAT_TOOL_DATA_DIR: resolvedDataPath,
@@ -1277,17 +1612,25 @@ function startBackend() {
     env.WECHAT_TOOL_UI_DIR = path.join(process.resourcesPath, "ui");
   }
 
-  const ffmpegPath = getFfmpegPath();
-  if (ffmpegPath && fs.existsSync(ffmpegPath)) {
-    env.WECHAT_TOOL_FFMPEG = ffmpegPath;
-    logMain(`[main] using bundled ffmpeg: ${ffmpegPath}`);
+  const ffmpegResolution = resolveDesktopFfmpegEnv({
+    currentEnvValue: env.WECHAT_TOOL_FFMPEG,
+    bundledPath: getFfmpegPath(),
+    isPackaged: app.isPackaged,
+  });
+  if (ffmpegResolution.envValue) {
+    env.WECHAT_TOOL_FFMPEG = ffmpegResolution.envValue;
   }
+  logMain(ffmpegResolution.logMessage);
 
+  const backendFaultLogPath = getBackendFaultLogPath(resolvedOutputPath);
+  const backendStartedAtMs = Date.now();
   if (app.isPackaged) {
     try {
       fs.mkdirSync(env.WECHAT_TOOL_DATA_DIR, { recursive: true });
       fs.mkdirSync(env.WECHAT_TOOL_OUTPUT_DIR, { recursive: true });
-    } catch {}
+    } catch (err) {
+      logMain(`[main] ensure packaged data/output dir failed: ${err?.message || err}`);
+    }
 
     const backendExe = getPackagedBackendPath();
     if (!fs.existsSync(backendExe)) {
@@ -1310,8 +1653,13 @@ function startBackend() {
     backendProc = spawn("uv", ["run", "--no-dev", ...voiceExtras, "main.py"], {
       cwd: repoRoot(),
       env,
-      stdio: "inherit",
+      // Detach stdin so Nuxt's interactive dev terminal does not share stdin with the backend,
+      // while piping stdout/stderr to both the console and backend-stdio.log for crash forensics.
+      stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
+    });
+    attachBackendStdio(backendProc, getBackendStdioLogPath(env.WECHAT_TOOL_DATA_DIR), {
+      mirrorToConsole: true,
     });
   }
 
@@ -1328,10 +1676,38 @@ function startBackend() {
     if (!backendSpawnSucceeded && backendProc === proc) backendProc = null;
   });
   proc.on("exit", (code, signal) => {
-    if (backendProc === proc) backendProc = null;
+    // Planned stops disconnect before signalling the process. Startup owns pre-approval errors.
+    const unexpected = backendProc === proc && !isQuitting && appLock.getState().backendSynced;
+    if (backendProc === proc) {
+      backendProc = null;
+      appLock.backendDisconnected();
+      if (typeof powerSaveGuard !== "undefined") powerSaveGuard?.onBackendStateChange(false);
+    }
+    const reason = `code=${code} signal=${signal}`;
+    logMain(`[backend] exited ${reason} pid=${proc?.pid || "?"} killed=${Boolean(proc?.killed)}`);
     // eslint-disable-next-line no-console
-    console.log(`[backend] exited code=${code} signal=${signal}`);
-    logMain(`[backend] exited code=${code} signal=${signal}`);
+    console.log(`[backend] exited ${reason}`);
+    if (unexpected) {
+      const inspection = inspectSilentExternalPythonKill({
+        code,
+        signal,
+        isPackaged: Boolean(app?.isPackaged),
+        faultLogPath: backendFaultLogPath,
+        startedAtMs: backendStartedAtMs,
+      });
+      if (inspection.suspected) {
+        logMain(
+          `[backend] suspected external TerminateProcess pid=${proc?.pid || "?"} reason=${inspection.reason} faultLog=${backendFaultLogPath}`
+        );
+      }
+      const detail = buildUnexpectedBackendExitDetail({
+        code,
+        signal,
+        externalKillHint: inspection.suspected,
+        faultLogPath: backendFaultLogPath,
+      });
+      showUnexpectedBackendExitDialog({ detail });
+    }
   });
 
   return backendProc;
@@ -1339,12 +1715,14 @@ function startBackend() {
 
 function stopBackend() {
   if (!backendProc) return;
+  stopProcessTree(backendProc);
+}
 
-  const pid = backendProc.pid;
+function stopProcessTree(proc) {
+  const pid = proc.pid;
   logMain(`[main] stopBackend pid=${pid || "?"}`);
 
-  // Best-effort: ensure process tree is gone on Windows. Use spawnSync so the kill
-  // isn't aborted by the app quitting immediately after "before-quit".
+  // Wait for taskkill before returning from an emergency stop.
   if (process.platform === "win32" && pid) {
     const systemRoot = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
     const taskkillExe = path.join(systemRoot, "System32", "taskkill.exe");
@@ -1363,41 +1741,84 @@ function stopBackend() {
 
   // Fallback: kill the direct process (taskkill might be missing from PATH in some envs).
   try {
-    backendProc.kill();
+    proc.kill();
   } catch {}
 }
 
-async function stopBackendAndWait({ timeoutMs = 10_000 } = {}) {
+function runOfflineAppLockMigration(body) {
+  if (appLockMaintenance || isQuitting || backendChange || outputDirChangeInProgress) {
+    throw new Error("后端正在切换、维护或退出，不能迁移凭据");
+  }
+  const output = fs.realpathSync.native(resolveOutputDir({ ensureExists: false }));
+  const data = resolveDataDir();
+  const job = (async () => {
+    if (!backendProc || !(await stopBackendAndWait({ graceful: true, timeoutMs: 45_000 })) || backendProc) {
+      throw new Error("未能确认原后端进程已停止，未启动凭据维护");
+    }
+    if (isQuitting) throw new Error("应用正在退出，未启动凭据维护");
+    await invokeAppLockMaintenance({
+      body,
+      stopChild: stopProcessTree,
+      spawnChild: flag => {
+        const env = {
+          ...process.env,
+          WECHAT_TOOL_DATA_DIR: data,
+          WECHAT_TOOL_OUTPUT_DIR: output,
+          WECHAT_TOOL_DESKTOP_PARENT_PID: String(process.pid),
+          PYTHONIOENCODING: "utf-8",
+        };
+        delete env.WECHAT_TOOL_APP_LOCK_CONTROL;
+        delete env.ELECTRON_RUN_AS_NODE;
+        if (app.isPackaged) {
+          const exe = getPackagedBackendPath();
+          return spawn(exe, [flag], { cwd: path.dirname(exe), env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+        }
+        env.PYTHONPATH = [path.join(repoRoot(), "src"), env.PYTHONPATH].filter(Boolean).join(path.delimiter);
+        return spawn("uv", ["run", "--no-dev", "--no-sync", "python", "-m", "wechat_decrypt_tool.backend_entry", flag], {
+          cwd: repoRoot(), env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
+        });
+      },
+    });
+  })();
+  appLockMaintenance = job.finally(() => { appLockMaintenance = null; });
+  return appLockMaintenance;
+}
+
+async function resumeOfflineAppLockMigration(expected) {
+  if (appLockMaintenance || isQuitting || backendProc) {
+    throw new Error("无法确认维护与旧后端均已退出，未重新打开应用数据");
+  }
+  startBackend();
+  await waitForDesktopBackend({ expected });
+  const state = appLock.getState();
+  if (state.enabled !== expected.enabled || state.keyId !== expected.keyId || !state.backendSynced) {
+    throw new Error("新后端未确认预期的凭据迁移结果");
+  }
+  return state;
+}
+
+async function stopBackendAndWait({ timeoutMs = 10_000, graceful = false } = {}) {
   if (!backendProc) return true;
   const proc = backendProc;
+  appLock.backendDisconnected();
+  if (graceful) await appLock.requestBackendShutdown();
+  else stopBackend();
+  await waitForBackendExit(proc, timeoutMs);
+  if (graceful) return proc.exitCode === 0 && !backendProc;
+  return backendProc !== proc || proc.exitCode != null;
+}
 
-  await new Promise((resolve) => {
-    let done = false;
-    let timer = null;
-    const onExit = () => finish();
+function waitForBackendExit(proc, timeoutMs) {
+  if (backendProc !== proc) return;
+  return new Promise(resolve => {
     const finish = () => {
-      if (done) return;
-      done = true;
-      if (timer) clearTimeout(timer);
-      try {
-        proc.removeListener("exit", onExit);
-      } catch {}
+      clearTimeout(timer);
+      proc.removeListener("exit", finish);
       resolve();
     };
-
-    timer = setTimeout(finish, timeoutMs);
-
-    try {
-      proc.once("exit", onExit);
-    } catch {}
-
-    try {
-      stopBackend();
-    } catch {
-      finish();
-    }
+    const timer = setTimeout(finish, timeoutMs);
+    proc.once("exit", finish);
   });
-  return backendProc !== proc || proc.exitCode != null;
 }
 
 async function restartBackend({ timeoutMs = getBackendStartupTimeoutMs() } = {}) {
@@ -1406,7 +1827,92 @@ async function restartBackend({ timeoutMs = getBackendStartupTimeoutMs() } = {})
     throw new Error("后端进程未能在 10 秒内停止，已取消重启");
   }
   startBackend();
+  await waitForDesktopBackend({ timeoutMs });
+}
+
+function runBackendChange(operation) {
+  const previousPort = getBackendPort();
+  backendChange = operation().finally(() => {
+    backendChange = null;
+    if (isQuitting) return;
+    chatNotifications?.setBackendChanging(false);
+    aiNotifications?.setBackendChanging(false);
+    if (typeof powerSaveGuard !== "undefined") {
+      powerSaveGuard?.onBackendStateChange(Boolean(backendProc && backendProc.exitCode == null));
+    }
+    // A port switch reloads the renderer. Never resume its old origin.
+    if (getBackendPort() === previousPort) {
+      windowManager?.broadcastToAllWindows("app:backend-changing", false);
+    }
+  });
+  return backendChange;
+}
+
+async function stopBackendForChange() {
+  if (isQuitting) throw new Error("应用正在退出，未应用更改");
+  windowManager?.cancelPendingOpens?.();
+  try {
+    windowManager?.clearForwardViewerWindows?.("backend-changing");
+  } catch (error) {
+    if (typeof logMain === "function") logMain(`[main] failed to clear forward viewer windows before backend change: ${error?.message || error}`);
+    throw error;
+  }
+  if (typeof pendingMediaPreviewLocate !== "undefined") pendingMediaPreviewLocate = null;
+  try {
+    windowManager?.clearMediaPreviewWindow?.("backend-changing");
+  } catch (error) {
+    if (typeof logMain === "function") logMain(`[main] failed to clear media preview window before backend change: ${error?.message || error}`);
+    throw error;
+  }
+  windowManager?.broadcastToAllWindows("app:backend-changing", true);
+  chatNotifications?.setBackendChanging(true);
+  aiNotifications?.setBackendChanging(true);
+  if (typeof powerSaveGuard !== "undefined") powerSaveGuard?.onBackendStateChange(false);
+  if (!(await stopBackendAndWait({ graceful: true, timeoutMs: 45_000 }))) {
+    throw new Error("未确认原后端正常退出，未应用更改。请检查后端日志。");
+  }
+  if (isQuitting) throw new Error("应用正在退出，未应用更改");
+}
+
+async function changeBackendSetting(write, next, previous) {
+  // The authenticated shutdown must reach the old address, before the setting changes.
+  await stopBackendForChange();
+  let saved = false;
+  try {
+    write(next);
+    saved = true;
+    startBackend();
+    await waitForDesktopBackend();
+  } catch (error) {
+    try {
+      if (saved) write(previous);
+      await restartBackend();
+    } catch (restoreError) {
+      throw new Error(`后端设置切换失败：${error.message}；恢复原后端失败：${restoreError.message}`, { cause: error });
+    }
+    throw error;
+  }
+}
+
+async function confirmDesktopBackend(timeoutMs, expected) {
+  const proc = backendProc;
+  if (!proc || proc.exitCode != null) throw new Error("后端进程在应用锁核对前退出");
+  try {
+    const state = await appLock.confirmBackendStartup({ timeoutMs, expected });
+    if (backendProc !== proc || proc.exitCode != null) throw new Error("后端进程在应用锁核对时退出");
+    if (typeof powerSaveGuard !== "undefined") powerSaveGuard?.onBackendStateChange(true);
+    return state;
+  } catch (err) {
+    if (backendProc === proc && !(await stopBackendAndWait())) {
+      throw new Error("应用锁启动核对失败，且未能确认后端进程已停止", { cause: err });
+    }
+    throw err;
+  }
+}
+
+async function waitForDesktopBackend({ timeoutMs = getBackendStartupTimeoutMs(), expected } = {}) {
   await waitForBackend({ timeoutMs });
+  await confirmDesktopBackend(timeoutMs, expected);
 }
 
 function httpGet(url) {
@@ -1505,6 +2011,7 @@ function debugEnabled() {
 
 function registerDebugShortcuts() {
   const toggleDevTools = () => {
+    if (appLock?.isLocked() || screenLocked) return;
     const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
     if (!win) return;
 
@@ -1636,34 +2143,77 @@ function setupRendererLifecycleLogging(win) {
 }
 
 function setupChildWindowBranding(win, windowIcon) {
-  win.webContents.setWindowOpenHandler(({ url }) => ({
-    action: "allow",
-    overrideBrowserWindowOptions: {
+  if (typeof applyDevTaskbarIdentity === "function") {
+    applyDevTaskbarIdentity(win, windowIcon, { app });
+  }
+  const deferShowForDevTaskbarIdentity =
+    typeof applyDevTaskbarIdentity === "function" &&
+    typeof process !== "undefined" &&
+    process.platform === "win32" &&
+    Boolean(app && !app.isPackaged);
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (appLock?.isLocked()) return { action: "deny" };
+    const overrideBrowserWindowOptions = {
       icon: windowIcon,
       title: new URL(url).hostname === "mp.weixin.qq.com" ? "" : "xwechat",
-    },
-  }));
+    };
+    if (deferShowForDevTaskbarIdentity) {
+      overrideBrowserWindowOptions.show = false;
+    }
+    return {
+      action: "allow",
+      overrideBrowserWindowOptions,
+    };
+  });
   win.webContents.on("did-create-window", (child, { url }) => {
+    if (appLock?.isLocked()) {
+      child.destroy();
+      return;
+    }
+    auxiliaryWindows.add(child);
+    child.once("closed", () => auxiliaryWindows.delete(child));
     if (new URL(url).hostname === "mp.weixin.qq.com") {
       child.setTitle("");
       child.on("page-title-updated", (event) => event.preventDefault());
     }
     setupChildWindowBranding(child, windowIcon);
+    if (
+      deferShowForDevTaskbarIdentity &&
+      typeof child.show === "function" &&
+      !(typeof child.isDestroyed === "function" && child.isDestroyed())
+    ) {
+      child.show();
+    }
   });
 }
 
 function createMainWindow() {
-  const windowIcon = path.join(__dirname, "icon.ico");
+  const windowIcon =
+    (typeof getTrayIconPath === "function" ? getTrayIconPath() : null) ||
+    path.join(__dirname, "icon.ico");
+  const initialTheme =
+    typeof windowManager !== "undefined" && typeof windowManager?.getTheme === "function"
+      ? windowManager.getTheme()
+      : (typeof currentWindowTheme === "string" ? currentWindowTheme : "light");
+  const baseSurface =
+    typeof getCurrentWindowBaseSurface === "function" ? getCurrentWindowBaseSurface() : "clear";
+  const supported =
+    typeof isWin11MicaSupported === "function" ? isWin11MicaSupported() : false;
+  const backgroundColor =
+    typeof getWindowSurfaceBackgroundColor === "function"
+      ? getWindowSurfaceBackgroundColor({ baseSurface, theme: initialTheme, supported })
+      : "#ebf3f0";
   const win = new BrowserWindow({
     icon: windowIcon,
     title: "xwechat",
+    show: false,
     width: 1200,
     height: 800,
     minWidth: 980,
     minHeight: 700,
     titleBarStyle: "hidden",
-    titleBarOverlay: getTitleBarOverlayOptions("light"),
-    backgroundColor: "#EDEDED",
+    titleBarOverlay: getTitleBarOverlayOptions(initialTheme),
+    backgroundColor,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
@@ -1673,33 +2223,61 @@ function createMainWindow() {
       devTools: true,
     },
   });
+  if (typeof applyWindowMaterial === "function") {
+    applyWindowMaterial(win, { baseSurface, theme: initialTheme, isMediaPreview: false, supported });
+  }
 
   // 原生子窗口及其后代统一项目图标；公众号文章保持空标题。
   setupChildWindowBranding(win, windowIcon);
 
   win.on("close", (event) => {
-    // In packaged builds, we default to "close -> minimize to tray" unless the user opts out.
-    if (!app.isPackaged) return;
-    if (isQuitting) return;
-    if (getCloseBehavior() !== "tray") return;
-    if (!tray) return;
-
-    try {
-      event.preventDefault();
-      win.setSkipTaskbar(true);
-      win.hide();
-      try {
-        tray.displayBalloon({
-          title: "xwechat",
-          content: "已最小化到托盘，可从托盘图标再次打开。",
-        });
-      } catch {}
-    } catch {}
+    windowManager.handleMainWindowClose(event, win, {
+      isQuitting,
+      onShowBalloon: () => trayManager.displayBalloon("xwechat", "已最小化到托盘，可从托盘图标再次打开。"),
+    });
   });
+  for (const event of ["show", "hide", "minimize", "restore"]) {
+    win.on(event, () => trayManager.refresh());
+  }
 
   win.on("closed", () => {
-    if (mainWindow === win) mainWindow = null;
+    if (mainWindow === win) {
+      mainWindow = null;
+      mainWindowLoaded = false;
+    }
   });
+
+  const resetNotificationContext = () => {
+    privacyModeEnabled = true;
+    let cleanupError = null;
+    try {
+      windowManager?.cancelPendingOpens?.();
+    } catch (error) {
+      cleanupError = error;
+      if (typeof logMain === "function") logMain(`[main] failed to cancel pending windows on context reset: ${error?.message || error}`);
+    }
+    try {
+      windowManager?.clearForwardViewerWindows?.("context-reset");
+    } catch (error) {
+      cleanupError = cleanupError || error;
+      if (typeof logMain === "function") logMain(`[main] failed to clear forward viewer windows on context reset: ${error?.message || error}`);
+    }
+    if (typeof pendingMediaPreviewLocate !== "undefined") pendingMediaPreviewLocate = null;
+    try {
+      windowManager?.clearMediaPreviewWindow?.("context-reset");
+    } catch (error) {
+      cleanupError = cleanupError || error;
+      if (typeof logMain === "function") logMain(`[main] failed to clear media preview window on context reset: ${error?.message || error}`);
+    }
+    chatNotifications.setActiveAccount("");
+    if (cleanupError && !isQuitting) {
+      dialog.showErrorBox("xwechat", `清理独立窗口失败：${cleanupError?.message || cleanupError}`);
+    }
+  };
+  win.webContents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
+    if (isMainFrame && !isSameDocument) resetNotificationContext();
+  });
+  win.webContents.on("render-process-gone", resetNotificationContext);
 
   setupRendererConsoleLogging(win);
   setupRendererLifecycleLogging(win);
@@ -1887,6 +2465,20 @@ function buildStoreZipBuffer(entries, when = new Date()) {
 // --- 批次登记簿 --------------------------------------------------------------
 // batchId → 临时目录。只认自己发出去的 id（Map 查不到就拒），
 // 所以渲染进程递什么字符串过来都碰不到 batch 目录以外的路径。
+async function verifyWrappedSelection({ account, exclusionVersion }) {
+  if (typeof account !== "string" || !account.trim() || typeof exclusionVersion !== "string" || !/^[a-f0-9]{64}$/.test(exclusionVersion)) {
+    throw new Error("年度报告缺少有效账号或排除名单版本");
+  }
+  const url = new URL(`http://127.0.0.1:${getBackendPort()}/api/wrapped/annual/exclusions`);
+  url.searchParams.set("account", account);
+  const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(3000) });
+  if (!response.ok) throw new Error(`核对年度报告排除名单失败（HTTP ${response.status}）`);
+  const current = await response.json();
+  if (current.account !== account || current.exclusionVersion !== exclusionVersion) {
+    throw new Error("年度报告排除名单已变更，已停止保存，请重新统计");
+  }
+}
+
 const wrappedExportBatches = new Map();
 const WRAPPED_BATCH_MAX_LIVE = 4;
 const WRAPPED_BATCH_TTL_MS = 30 * 60 * 1000;
@@ -1903,12 +2495,29 @@ function disposeWrappedBatch(batchId) {
   return true;
 }
 
-function sweepStaleWrappedBatches() {
+async function removeWrappedBatchDirAsync(dir) {
+  if (!dir) return;
+  try {
+    await fs.promises.rm(dir, { recursive: true, force: true });
+  } catch (err) {
+    logMain(`[main] wrappedBatch cleanup failed ${dir}: ${err?.message || err}`);
+  }
+}
+
+async function disposeWrappedBatchAsync(batchId) {
+  const batch = wrappedExportBatches.get(batchId);
+  if (!batch) return false;
+  wrappedExportBatches.delete(batchId);
+  await removeWrappedBatchDirAsync(batch.dir);
+  return true;
+}
+
+async function sweepStaleWrappedBatchesAsync() {
   const now = Date.now();
   for (const [batchId, batch] of [...wrappedExportBatches]) {
     if (now - batch.createdAt > WRAPPED_BATCH_TTL_MS) {
       logMain(`[main] wrappedBatch expired ${batchId}`);
-      disposeWrappedBatch(batchId);
+      await disposeWrappedBatchAsync(batchId);
     }
   }
 }
@@ -1923,14 +2532,588 @@ function getWrappedBatch(rawId) {
   return wrappedExportBatches.get(batchId) || null;
 }
 
+function isTrustedDesktopFrame(event, win) {
+  const contents = win?.webContents;
+  const frame = event.senderFrame;
+  return Boolean(contents && event.sender === contents && frame && frame === contents.mainFrame && URL.canParse(frame.url) &&
+    new URL(frame.url).origin === new URL(getDesktopUiUrl()).origin);
+}
+
+function requireChatToolWindow(event) {
+  if (screenLocked || appLock?.isLocked()) throw new Error("聊天工具只允许已解锁的桌面聊天窗口调用");
+  if (isTrustedDesktopFrame(event, mainWindow)) return mainWindow;
+  const popout = trustedSessionWindow(event);
+  if (!popout) throw new Error("聊天工具只允许已解锁的桌面聊天窗口调用");
+  return popout;
+}
+
+function trustedSessionWindow(event) {
+  const win = windowManager.getPopoutWindows().find(candidate => isTrustedDesktopFrame(event, candidate));
+  if (!win) return;
+  const match = /^\/chat\/([^/]+)$/.exec(new URL(event.senderFrame.url).pathname);
+  if (!match) return;
+  // Nuxt dev rewrites %40 to @. Compare the single decoded route param with the main-process pin.
+  try {
+    return decodeURIComponent(match[1]) === win.__sessionUsername ? win : undefined;
+  } catch (error) {
+    if (error instanceof URIError) return;
+    throw error;
+  }
+}
+
+function trustedForwardWindow(event) {
+  const win = windowManager?.getForwardViewerWindows?.().find(candidate => isTrustedDesktopFrame(event, candidate));
+  if (!win) return;
+  const parsed = new URL(event.senderFrame.url);
+  return parsed.pathname === "/forward-viewer" ? win : undefined;
+}
+
+function trustedMediaPreviewWindow(event) {
+  const win = windowManager?.getMediaPreviewWindow?.();
+  if (!win || !isTrustedDesktopFrame(event, win)) return;
+  const parsed = new URL(event.senderFrame.url);
+  return parsed.pathname === "/media-preview" ? win : undefined;
+}
+
+function requireMediaActionWindow(event) {
+  if (screenLocked || appLock?.isLocked()) throw new Error("聊天工具只允许已解锁的桌面聊天窗口调用");
+  if (isTrustedDesktopFrame(event, mainWindow)) return mainWindow;
+  const popout = trustedSessionWindow(event);
+  if (popout) return popout;
+  const mediaWin = trustedMediaPreviewWindow(event);
+  if (mediaWin) return mediaWin;
+  throw new Error("聊天工具只允许已解锁的桌面聊天窗口调用");
+}
+
+async function getBackendDiagnostics() {
+  const response = await fetch(`http://127.0.0.1:${getBackendPort()}/api/system/desktop-diagnostics`, {
+    redirect: "error", signal: AbortSignal.timeout(3000), headers: { Accept: "application/json" },
+  });
+  if (!response.ok) throw new Error(`后端诊断接口返回 HTTP ${response.status}`);
+  return response.json();
+}
+
+function registerDiagnosticsIpc() {
+  const allowed = event => isTrustedDesktopFrame(event, mainWindow) && !screenLocked && !appLock?.isLocked();
+  const requireAccess = event => {
+    if (!allowed(event)) throw new Error("诊断工具只允许已解锁的桌面主窗口调用");
+  };
+  const handle = (channel, fn) => ipcMain.handle(channel, (event, value) => {
+    requireAccess(event);
+    return fn(event, value);
+  });
+  async function save(event, extension, collect) {
+    const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+      title: extension === "zip" ? "保存脱敏诊断包" : "保存性能采样报告",
+      defaultPath: `xwechat-${extension === "zip" ? "diagnostics" : "performance"}-${new Date().toISOString().slice(0, 10)}.${extension}`,
+      filters: [{ name: extension.toUpperCase(), extensions: [extension] }],
+    });
+    if (canceled) return { canceled: true };
+    if (!filePath || !path.isAbsolute(filePath)) throw new Error("诊断文件保存路径无效");
+    requireAccess(event);
+    const { data, ...metadata } = await collect();
+    requireAccess(event);
+    writeFileAtomic(filePath, data);
+    return { ok: true, path: filePath, bytes: data.length, ...metadata };
+  }
+  handle("perf:getStatus", () => perfSampler.getStatus());
+  handle("perf:setEnabled", (_event, enabled) => {
+    if (typeof enabled !== "boolean") throw new TypeError("性能采样开关必须为布尔值");
+    const persist = () => persistDesktopSettings({ ...desktopSettings, perfSamplerEnabled: enabled });
+    if (enabled) perfSampler.start(persist);
+    else { persist(); perfSampler.stop(); }
+    mainWindow.webContents.send("desktop:settingsChanged", { perfSamplerEnabled: enabled });
+    return perfSampler.getStatus();
+  });
+  ipcMain.on("perf:recordLongFrame", (event, durationMs) => {
+    if (allowed(event)) perfSampler.recordLongFrame(durationMs, new URL(event.senderFrame.url).pathname);
+  });
+  handle("diagnostics:export", event => save(event, "zip", async () => {
+    const backend = await collectBackendDiagnostics(getBackendDiagnostics);
+    const { entries, ...metadata } = createDiagnosticEntries({
+      appVersion: app.getVersion(), isPackaged: app.isPackaged, settings: desktopSettings,
+      eventCounts: aiDiagnostics.getEventCounts(), backend,
+    });
+    return { ...metadata, data: buildStoreZipBuffer(entries) };
+  }));
+  handle("perf:exportReport", event => save(event, "json", async () => {
+    const report = await perfSampler.buildReport();
+    return { data: Buffer.from(JSON.stringify(report, null, 2), "utf8"),
+      backendIncluded: report.backendSnapshotTimings.status === "available" };
+  }));
+}
+
+function registerChatNotificationIpc() {
+  function handleNotificationIpc(channel, handle) {
+    ipcMain.handle(channel, (event, payload) => {
+      if (!isTrustedDesktopFrame(event, mainWindow)) throw new Error("此桌面接口只允许桌面主窗口调用");
+      if (screenLocked && (channel === "chat:takeNavigation" || channel === "ai:takeNavigation")) return null;
+      if (screenLocked || appLock?.isLocked()) throw new Error("应用已锁定，暂不能使用桌面接口");
+      return handle(payload, event);
+    });
+  }
+  const chatIdentifier = value => {
+    if (typeof value !== "string" || value.length > 256 || /[\x00-\x1f\x7f/\\]/.test(value)) {
+      throw new Error("桌面通知账号或会话标识无效");
+    }
+    return value.trim();
+  };
+  function requireNotificationAccount(account) {
+    if (backendChange) throw new Error("后端正在切换，请稍后再使用通知设置");
+    if (account !== chatNotifications.getActiveAccount()) throw new Error("通知设置的账号已改变，请重新加载");
+  }
+  handleNotificationIpc("notifications:getSettings", account => {
+    requireNotificationAccount(account);
+    return notificationSettingsView(desktopSettings, account);
+  });
+  handleNotificationIpc("notifications:setSettings", ({ account, patch }) => {
+    requireNotificationAccount(account);
+    const nextSettings = updateNotificationSettings(desktopSettings, account, patch, {
+      validateCustomSoundFiles: true,
+    });
+    persistDesktopSettings(nextSettings);
+    if (typeof notificationSoundPlayer !== "undefined") {
+      notificationSoundPlayer?.stopIfSilenced?.(nextSettings.notifications);
+    }
+    chatNotifications.invalidatePresentation();
+    trayManager.refresh();
+    return notificationSettingsView(desktopSettings, account);
+  });
+  handleNotificationIpc("notifications:previewKeywords", payload => {
+    const { account, username, keywords } = payload;
+    requireNotificationAccount(account);
+    const trial = updateNotificationSettings(desktopSettings, account, { keywordRules: [{ username, keywords }] });
+    return previewKeywordNotification(notificationSettingsForAccount(trial, account), payload, {
+      activeAccount: account, isPrivacyMode: privacyModeEnabled,
+    });
+  });
+  handleNotificationIpc("notifications:sendTest", async account => {
+    requireNotificationAccount(account);
+    const { delivered, nativeAccepted, popupShown } = await chatNotifications.sendTestNotification();
+    if (!delivered) throw new Error("未确认测试通知结果");
+    return { nativeAccepted, popupShown };
+  });
+  handleNotificationIpc("notifications:chooseSoundFile", async (_payload, event) => {
+    if (backendChange) throw new Error("后端正在切换，请稍后再选择提醒音效");
+    return chooseNotificationSoundFile({
+      event,
+      parentWindow: mainWindow,
+      dialog,
+      isTrustedSender: senderEvent => isTrustedDesktopFrame(senderEvent, mainWindow),
+      isLocked: () => screenLocked || appLock?.isLocked() === true || isQuitting,
+      getLockEpoch: () => desktopLockEpoch,
+    });
+  });
+  handleNotificationIpc("notifications:previewSound", async (payload, event) => {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      throw new TypeError("试听提醒音效参数无效");
+    }
+    const { account, rule, sound } = payload;
+    requireNotificationAccount(account);
+    const epoch = desktopLockEpoch;
+    const currentSettings = notificationSettingsForAccount(desktopSettings, account);
+    const result = await notificationSoundPlayer.previewRuleSound({
+      rule,
+      sound,
+      settings: currentSettings,
+    });
+    if (!isTrustedDesktopFrame(event, mainWindow) || screenLocked || appLock?.isLocked() || epoch !== desktopLockEpoch) {
+      throw new Error("应用已锁定，提醒音效试听已失效");
+    }
+    return result;
+  });
+  handleNotificationIpc("app:setPrivacyMode", enabled => {
+    if (typeof enabled !== "boolean") throw new TypeError("模糊模式必须为布尔值");
+    if (enabled !== privacyModeEnabled) {
+      privacyModeEnabled = enabled;
+      ++chatMinutesScopeEpoch;
+      if (typeof pendingMediaPreviewLocate !== "undefined") pendingMediaPreviewLocate = null;
+      chatNotifications.invalidatePresentation();
+      windowManager?.setForwardViewerPrivacyMode?.(enabled);
+      windowManager?.clearMediaPreviewWindow?.("privacy-changed");
+    }
+  });
+  handleNotificationIpc("chat:setActiveAccount", account => {
+    const next = chatIdentifier(account);
+    let cleanupError = null;
+    if (next !== chatNotifications.getActiveAccount()) {
+      ++chatMinutesScopeEpoch;
+      if (typeof pendingMediaPreviewLocate !== "undefined") pendingMediaPreviewLocate = null;
+      try {
+        windowManager?.cancelPendingOpens?.();
+      } catch (error) {
+        cleanupError = error;
+        if (typeof logMain === "function") logMain(`[main] failed to cancel pending windows on account switch: ${error?.message || error}`);
+      }
+      try {
+        windowManager?.clearForwardViewerWindows?.("account-changed");
+      } catch (error) {
+        cleanupError = cleanupError || error;
+        if (typeof logMain === "function") logMain(`[main] failed to clear forward viewer windows on account switch: ${error?.message || error}`);
+      }
+      try {
+        windowManager?.clearMediaPreviewWindow?.("account-changed");
+      } catch (error) {
+        cleanupError = cleanupError || error;
+        if (typeof logMain === "function") logMain(`[main] failed to clear media preview window on account switch: ${error?.message || error}`);
+      }
+    }
+    const result = chatNotifications.setActiveAccount(next);
+    if (cleanupError) throw cleanupError;
+    return result;
+  });
+  handleNotificationIpc("chat:setActiveChat", ({ account, username }) => {
+    const nextAccount = chatIdentifier(account);
+    if (nextAccount !== chatNotifications.getActiveAccount()) return;
+    const nextUsername = chatIdentifier(username);
+    const current = chatNotifications.getActiveChat();
+    if (current.account !== nextAccount || current.username !== nextUsername) ++chatMinutesScopeEpoch;
+    chatNotifications.setActiveChat({ account: nextAccount, username: nextUsername });
+  });
+  handleNotificationIpc("chat:takeNavigation", () => backendChange ? null : chatNotifications.takeTarget());
+  handleNotificationIpc("ai:takeNavigation", () => backendChange ? null : (aiNotifications?.takeTarget() ?? null));
+  handleNotificationIpc("app:getCloseBehavior", getCloseBehavior);
+  handleNotificationIpc("app:setCloseBehavior", value => {
+    const closeBehavior = setCloseBehavior(value);
+    mainWindow.webContents.send("desktop:settingsChanged", { closeBehavior });
+    return closeBehavior;
+  });
+  handleNotificationIpc("app:getSilentStart", () => desktopSettings.silentStart);
+  handleNotificationIpc("app:setSilentStart", silentStart => {
+    if (typeof silentStart !== "boolean") throw new TypeError("静默启动必须为布尔值");
+    persistDesktopSettings({ ...desktopSettings, silentStart });
+    mainWindow.webContents.send("desktop:settingsChanged", { silentStart });
+    return silentStart;
+  });
+  handleNotificationIpc("app:getGlobalHotkey", () => windowManager.getGlobalHotkeyStatus());
+  handleNotificationIpc("app:setGlobalHotkey", accelerator => {
+    return windowManager.applyGlobalHotkey(accelerator, {
+      reservedAccelerators: [...RESERVED_WINDOW_HOTKEYS, appLock.getState().policy.lockHotkey],
+    });
+  });
+  handleNotificationIpc("window:openSessionChatWindow", payload => {
+    if (backendChange) throw new Error("后端正在切换，请稍后再打开独立会话窗口");
+    const target = validateSessionTarget(payload);
+    if (target.account !== chatNotifications.getActiveAccount()) throw new Error("独立窗口账号与当前账号不一致");
+    return windowManager.openSessionChatWindow(target);
+  });
+  ipcMain.handle("window:getSessionContext", event => {
+    if (screenLocked || appLock?.isLocked()) throw new Error("应用已锁定，暂不能读取会话");
+    const win = trustedSessionWindow(event);
+    if (!win) throw new Error("当前窗口没有固定会话");
+    return { account: win.__sessionAccount, username: win.__sessionUsername };
+  });
+  ipcMain.handle("window:openForwardViewerWindow", (event, payload) => {
+    if (screenLocked || appLock?.isLocked() || isQuitting) {
+      throw new Error("应用已锁定，暂不能打开独立合并转发窗口");
+    }
+    const isMainCaller = isTrustedDesktopFrame(event, mainWindow);
+    const popoutCaller = isMainCaller ? null : trustedSessionWindow(event);
+    if (!isMainCaller && !popoutCaller) {
+      throw new Error("独立合并转发窗口只允许受信任的桌面聊天窗口打开");
+    }
+    if (backendChange) throw new Error("后端正在切换，请稍后再打开独立合并转发窗口");
+    const sanitized = validateForwardViewerPayload(payload);
+    if (popoutCaller) {
+      if (sanitized.account !== popoutCaller.__sessionAccount) {
+        throw new Error("独立合并转发窗口账号与当前会话窗口不一致");
+      }
+    } else if (sanitized.account !== chatNotifications.getActiveAccount()) {
+      throw new Error("独立合并转发窗口账号与当前账号不一致");
+    }
+    sanitized.privacyMode = Boolean(sanitized.privacyMode || privacyModeEnabled);
+    return windowManager.openForwardViewerWindow(sanitized, { expectedLockEpoch: desktopLockEpoch });
+  });
+  ipcMain.handle("window:getForwardViewerContext", event => {
+    if (screenLocked || appLock?.isLocked() || isQuitting) {
+      throw new Error("应用已锁定，暂不能读取合并转发内容");
+    }
+    const win = trustedForwardWindow(event);
+    if (!win) throw new Error("当前窗口无权读取合并转发内容");
+    return windowManager.getForwardViewerContext(win);
+  });
+  ipcMain.handle("window:openMediaPreviewWindow", (event, payload) => {
+    if (screenLocked || appLock?.isLocked() || isQuitting) {
+      throw new Error("应用已锁定，暂不能打开独立媒体预览窗口");
+    }
+    const isMainCaller = isTrustedDesktopFrame(event, mainWindow);
+    const popoutCaller = isMainCaller ? null : trustedSessionWindow(event);
+    if (!isMainCaller && !popoutCaller) {
+      throw new Error("独立媒体预览窗口只允许受信任的桌面聊天窗口打开");
+    }
+    if (backendChange) throw new Error("后端正在切换，请稍后再打开独立媒体预览窗口");
+    const allowedLocalOrigins = new Set();
+    if (typeof getBackendAccessHost === "function" && typeof getBackendPort === "function" && typeof formatHostForUrl === "function") {
+      allowedLocalOrigins.add(`http://${formatHostForUrl(getBackendAccessHost())}:${getBackendPort()}`);
+    }
+    const uiUrl = getDesktopUiUrl();
+    if (URL.canParse(uiUrl)) {
+      allowedLocalOrigins.add(new URL(uiUrl).origin);
+    }
+    const sanitized = validateMediaPreviewPayload(payload, { allowedLocalOrigins });
+    if (popoutCaller) {
+      if (
+        sanitized.account !== popoutCaller.__sessionAccount ||
+        sanitized.username !== popoutCaller.__sessionUsername
+      ) {
+        throw new Error("独立媒体预览窗口账号或会话与当前会话窗口不一致");
+      }
+    } else if (sanitized.account !== chatNotifications.getActiveAccount()) {
+      throw new Error("独立媒体预览窗口账号与当前账号不一致");
+    }
+    if (privacyModeEnabled || sanitized.privacyMode) {
+      throw new Error("隐私模式下暂不能打开独立媒体预览窗口，请先关闭隐私模式");
+    }
+    return windowManager.openMediaPreviewWindow(sanitized, {
+      expectedLockEpoch: desktopLockEpoch,
+      allowedLocalOrigins,
+    });
+  });
+  ipcMain.handle("window:getMediaPreviewContext", event => {
+    if (screenLocked || appLock?.isLocked() || isQuitting) {
+      throw new Error("应用已锁定，暂不能读取媒体预览内容");
+    }
+    const win = trustedMediaPreviewWindow(event);
+    if (!win) throw new Error("当前窗口无权读取媒体预览内容");
+    return windowManager.getMediaPreviewContext(win);
+  });
+  ipcMain.handle("media-preview:locateMessage", async (event, payload) => {
+    if (screenLocked || appLock?.isLocked() || isQuitting || backendChange) {
+      throw new Error("应用已锁定或后端正在切换，暂不能定位原消息");
+    }
+    const win = trustedMediaPreviewWindow(event);
+    if (!win) throw new Error("仅允许独立媒体预览窗口请求定位原消息");
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      throw new TypeError("定位原消息参数无效");
+    }
+    const account = chatIdentifier(payload.account);
+    const username = chatIdentifier(payload.username);
+    const messageId = typeof payload.messageId === "string" ? payload.messageId.trim() : "";
+    if (!account || !username || !messageId || messageId.length > 256 || /[\x00-\x1f\x7f]/.test(messageId)) {
+      throw new Error("定位原消息缺少有效的账号、会话或消息标识");
+    }
+    const epoch = desktopLockEpoch;
+    if (
+      win.__mediaPreviewLockEpoch !== epoch ||
+      account !== win.__mediaPreviewAccount ||
+      username !== win.__mediaPreviewUsername ||
+      account !== chatNotifications.getActiveAccount()
+    ) {
+      throw new Error("媒体预览窗口账号、会话或锁屏状态已变化，无法定位原消息");
+    }
+    const target = { account, username, messageId };
+    if (typeof pendingMediaPreviewLocate !== "undefined") {
+      pendingMediaPreviewLocate = { ...target, epoch };
+    }
+    const revealedMain = typeof activateMainWindow === "function" ? await activateMainWindow() : mainWindow;
+    if (
+      !revealedMain ||
+      revealedMain.isDestroyed?.() ||
+      isQuitting ||
+      screenLocked ||
+      appLock?.isLocked() ||
+      backendChange ||
+      epoch !== desktopLockEpoch ||
+      account !== chatNotifications.getActiveAccount()
+    ) {
+      if (typeof pendingMediaPreviewLocate !== "undefined") pendingMediaPreviewLocate = null;
+      throw new Error("主窗口状态已变化，定位原消息已取消");
+    }
+    revealedMain.webContents.send("media-preview:locate-message", target);
+    return { ok: true };
+  });
+  handleNotificationIpc("media-preview:takeLocateMessage", () => {
+    if (backendChange || typeof pendingMediaPreviewLocate === "undefined" || !pendingMediaPreviewLocate) {
+      return null;
+    }
+    const current = pendingMediaPreviewLocate;
+    pendingMediaPreviewLocate = null;
+    if (current.epoch !== desktopLockEpoch || current.account !== chatNotifications.getActiveAccount()) {
+      return null;
+    }
+    return {
+      account: current.account,
+      username: current.username,
+      messageId: current.messageId,
+    };
+  });
+}
+
 function registerWindowIpc() {
+  registerChatNotificationIpc();
+  registerDiagnosticsIpc();
+  const sessionChannels = new Set([
+    "window:minimize", "window:close", "window:toggleMaximize", "window:isMaximized",
+    "window:setTitleBarTheme", "window:getMaterialStatus",
+    "app:isDebugEnabled", "backend:getPort", "dialog:chooseImage", "dialog:chooseFile",
+    "chat:importAttachments", "media:copyImage", "media:saveAs", "app:openExternalUrl",
+  ]);
+  const forwardChannels = new Set([
+    "window:minimize", "window:close", "window:toggleMaximize", "window:isMaximized",
+    "window:setTitleBarTheme", "window:getMaterialStatus",
+    "app:isDebugEnabled", "app:openExternalUrl",
+  ]);
+  const mediaPreviewChannels = new Set([
+    "window:minimize", "window:close", "window:toggleMaximize", "window:isMaximized", "window:setTitleBarTheme",
+    "app:isDebugEnabled", "media:copyImage", "media:saveAs",
+  ]);
+  registerOrdinaryWindowIpc({
+    handle: (channel, handler) => ipcMain.handle(channel, (event, ...args) => {
+      if (screenLocked || appLock?.isLocked()) throw new Error("应用已锁定，暂不能使用桌面接口");
+      if (
+        !isTrustedDesktopFrame(event, mainWindow)
+        && !(sessionChannels.has(channel) && trustedSessionWindow(event))
+        && !(forwardChannels.has(channel) && trustedForwardWindow(event))
+        && !(mediaPreviewChannels.has(channel) && trustedMediaPreviewWindow(event))
+      ) {
+        throw new Error("此接口只允许受信任的桌面窗口调用");
+      }
+      const epoch = desktopLockEpoch;
+      const result = handler(event, ...args);
+      return result?.then ? result.then(value => {
+        requireCurrentDesktopAccess(epoch);
+        return value;
+      }) : result;
+    }),
+    on: (channel, handler) => ipcMain.on(channel, (event, ...args) => {
+      if (!screenLocked && !appLock?.isLocked() && isTrustedDesktopFrame(event, mainWindow)) handler(event, ...args);
+    }),
+  });
+}
+
+function requireCurrentDesktopAccess(epoch) {
+  if (epoch !== desktopLockEpoch || screenLocked || appLock?.isLocked()) throw new Error("应用已锁定，先前的桌面操作已失效");
+}
+
+function chatMinutesAccess(event, account) {
+  const lockEpoch = desktopLockEpoch;
+  const scopeEpoch = chatMinutesScopeEpoch;
+  const outputDir = resolveOutputDir({ ensureExists: false });
+  const authorizeCommit = () => {
+    requireCurrentDesktopAccess(lockEpoch);
+    if (!isTrustedDesktopFrame(event, mainWindow) || screenLocked || isQuitting || scopeEpoch !== chatMinutesScopeEpoch ||
+        !account || account !== chatNotifications.getActiveAccount()) {
+      throw new Error("聊天纪要操作已失效，请在当前账号重新发起。");
+    }
+    if (privacyModeEnabled) throw new Error("隐私模式下暂不能生成或打开聊天纪要。");
+    if (!outputDir || outputDirChangeInProgress || loadDesktopSettings().pendingOutputDir !== null ||
+        resolveOutputDir({ ensureExists: false }) !== outputDir) {
+      throw new Error("输出目录已变更或正在迁移，请重新发起聊天纪要操作。");
+    }
+  };
+  authorizeCommit();
+  return { outputDir, authorizeCommit };
+}
+
+async function renderPendingChatMinutesPdf(event, { account, id, document }) {
+  const { outputDir, authorizeCommit } = chatMinutesAccess(event, account);
+  if (pendingChatMinutesPdfs.has(id)) throw new Error("该聊天纪要正在生成 PDF。");
+  const pending = { account, frame: event.senderFrame, cancelled: false, committed: false };
+  pendingChatMinutesPdfs.set(id, pending);
+  try {
+    return await renderMinutesPdf({
+      BrowserWindow, outputDir, account, id, document,
+      authorizeCommit: () => {
+        if (pending.cancelled) throw new Error("聊天纪要 PDF 已取消。");
+        authorizeCommit();
+      },
+      onPublished: () => { pending.committed = true; },
+    });
+  } finally {
+    pendingChatMinutesPdfs.delete(id);
+  }
+}
+
+function cancelPendingChatMinutesPdf(event, { account, id }) {
+  const pending = pendingChatMinutesPdfs.get(id);
+  if (!pending || pending.account !== account || pending.frame !== event.senderFrame ||
+      pending.cancelled || pending.committed) return false;
+  pending.cancelled = true;
+  return true;
+}
+
+async function exportPendingReportPdf(event, payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new Error("PDF 导出参数无效。");
+  }
+  const { account, filename, document } = payload;
+  if (typeof account !== "string" || !account || account.trim() !== account || account.length > 255) {
+    throw new Error("导出 PDF 缺少有效账号标识。");
+  }
+  if (reportPdfExportInProgress) {
+    throw new Error("正在导出 PDF，请先完成当前导出。");
+  }
+  const lockEpoch = desktopLockEpoch;
+  const scopeEpoch = chatMinutesScopeEpoch;
+  const authorizeCommit = () => {
+    requireCurrentDesktopAccess(lockEpoch);
+    if (!isTrustedDesktopFrame(event, mainWindow) || screenLocked || isQuitting) {
+      throw new Error("PDF 导出已失效，请在主窗口重新发起。");
+    }
+    if (scopeEpoch !== chatMinutesScopeEpoch) {
+      throw new Error("账号或隐私状态已变更，PDF 导出已取消。");
+    }
+    if (privacyModeEnabled) {
+      throw new Error("隐私模式下暂不能导出 PDF，请先关闭隐私模式。");
+    }
+    if (outputDirChangeInProgress || loadDesktopSettings().pendingOutputDir !== null) {
+      throw new Error("数据目录正在迁移，请稍后再导出 PDF。");
+    }
+  };
+  authorizeCommit();
+  reportPdfExportInProgress = true;
+  try {
+    return await exportReportPdf({
+      BrowserWindow,
+      dialog,
+      parentWindow: mainWindow,
+      filename,
+      document,
+      authorizeCommit,
+    });
+  } finally {
+    reportPdfExportInProgress = false;
+  }
+}
+
+function registerOrdinaryWindowIpc(ipcMain) {
+  ipcMain.handle("chat:renderMinutesPdf", renderPendingChatMinutesPdf);
+  ipcMain.handle("chat:cancelMinutesPdf", cancelPendingChatMinutesPdf);
+  ipcMain.handle("chat:openMinutes", (event, { account, id, format }) =>
+    openMinutesArtifact({ shell, account, id, format, ...chatMinutesAccess(event, account) }));
+  ipcMain.handle("library:exportReportPdf", (event, payload) => exportPendingReportPdf(event, payload));
+  const requireDesktopStorageCache = () => {
+    if (!desktopStorageCache) throw new Error("桌面界面缓存服务尚未就绪");
+    return desktopStorageCache;
+  };
+  ipcMain.handle("storage:getDesktopCacheStats", (event) =>
+    requireDesktopStorageCache().getDesktopCacheStats(event));
+  ipcMain.handle("storage:clearDesktopCache", (event, options) =>
+    requireDesktopStorageCache().clearDesktopCache(event, options));
+  ipcMain.handle("storage:cancelDesktopCacheCleanup", (event, options) =>
+    requireDesktopStorageCache().cancelDesktopCacheCleanup(event, options));
+  ipcMain.handle("app:getPowerSaveStatus", async () => {
+    if (typeof powerSaveGuard === "undefined" || !powerSaveGuard) {
+      throw new Error("防休眠守护服务尚未就绪");
+    }
+    return await powerSaveGuard.refreshNow();
+  });
+  ipcMain.handle("app:setPreventSleepDuringActiveTasks", async (_event, enabled) => {
+    if (typeof enabled !== "boolean") throw new TypeError("防休眠守护开关必须为布尔值");
+    if (typeof powerSaveGuard === "undefined" || !powerSaveGuard) {
+      throw new Error("防休眠守护服务尚未就绪");
+    }
+    persistDesktopSettings({ ...loadDesktopSettings(), preventSleepDuringActiveTasks: enabled });
+    mainWindow?.webContents?.send("desktop:settingsChanged", { preventSleepDuringActiveTasks: enabled });
+    return await powerSaveGuard.onEnabledChanged(enabled);
+  });
+  ipcMain.handle("app:openAppLockSettings", (event, ...args) => {
+    if (args.length || !isTrustedDesktopFrame(event, mainWindow)) throw new Error("此接口只允许主窗口打开应用锁设置");
+    return appLockSettingsWindow.open(desktopLockEpoch);
+  });
   ipcMain.handle('ai:diagnosticFallback', (event, entries) => {
     if (event.sender !== mainWindow?.webContents) return false;
     return require('./ai-diagnostics.cjs').writeFallback(entries, logMain);
-  });
-  ipcMain.handle('ai:takeNavigation', (event) => {
-    if (event.sender !== mainWindow?.webContents) return null;
-    return aiNotifications?.takeTarget() || null;
   });
   const getWin = (event) => BrowserWindow.fromWebContents(event.sender);
 
@@ -1958,7 +3141,83 @@ function registerWindowIpc() {
 
   ipcMain.handle("window:setTitleBarTheme", (event, theme) => {
     const win = getWin(event);
-    return setWindowTitleBarTheme(win, theme);
+    const normalizedTheme = normalizeTitleBarTheme(theme);
+    const isMainCaller = isTrustedDesktopFrame(event, mainWindow);
+    const isMediaPreviewCaller = Boolean(
+      typeof windowManager !== "undefined" &&
+      win &&
+      win === windowManager?.getMediaPreviewWindow?.()
+    );
+
+    if (isMediaPreviewCaller) {
+      return setWindowTitleBarTheme(win, normalizedTheme);
+    }
+
+    const baseSurface = getCurrentWindowBaseSurface();
+    if (isMainCaller) {
+      currentWindowTheme = normalizedTheme;
+      if (typeof nativeTheme !== "undefined" && nativeTheme) {
+        nativeTheme.themeSource = normalizedTheme;
+      }
+      if (typeof windowManager !== "undefined" && typeof windowManager?.setTheme === "function") {
+        windowManager.setTheme(normalizedTheme);
+      }
+    }
+
+    const applied = setWindowTitleBarTheme(win, normalizedTheme);
+    if (win && !win.isDestroyed?.()) {
+      applyWindowMaterial(win, {
+        baseSurface,
+        theme: normalizedTheme,
+        isMediaPreview: false,
+      });
+    }
+    return applied;
+  });
+
+  ipcMain.handle("window:getMaterialStatus", () => {
+    const supported = isWin11MicaSupported();
+    const baseSurface = getCurrentWindowBaseSurface();
+    const platform = typeof process !== "undefined" ? String(process.platform || "") : "";
+    return {
+      supported,
+      platform,
+      mode: supported && baseSurface === "clear" ? "mica" : "none",
+      baseSurface,
+    };
+  });
+
+  ipcMain.handle("window:setBaseSurface", (event, rawSurface) => {
+    if (!isTrustedDesktopFrame(event, mainWindow)) {
+      throw new Error("窗口材质设置仅允许桌面主窗口修改");
+    }
+    if (rawSurface === undefined) {
+      throw new TypeError("窗口底层材质必须为字符串（clear / solid）");
+    }
+    const surface = assertValidWindowBaseSurface(rawSurface);
+    const currentSettings = loadDesktopSettings();
+    persistDesktopSettings({ ...currentSettings, windowBaseSurface: surface });
+    const supported = isWin11MicaSupported();
+    const theme =
+      typeof windowManager !== "undefined" && typeof windowManager?.getTheme === "function"
+        ? windowManager.getTheme()
+        : normalizeTitleBarTheme(typeof currentWindowTheme === "string" ? currentWindowTheme : "light");
+    if (mainWindow && !mainWindow.isDestroyed?.()) {
+      applyWindowMaterial(mainWindow, { baseSurface: surface, theme, isMediaPreview: false, supported });
+    }
+    if (typeof windowManager !== "undefined" && typeof windowManager?.setBaseSurface === "function") {
+      windowManager.setBaseSurface(surface);
+    }
+    if (typeof windowManager !== "undefined" && typeof windowManager?.broadcastToAllWindows === "function") {
+      windowManager.broadcastToAllWindows("desktop:settingsChanged", { windowBaseSurface: surface });
+    } else if (mainWindow && !mainWindow.isDestroyed?.()) {
+      mainWindow.webContents?.send?.("desktop:settingsChanged", { windowBaseSurface: surface });
+    }
+    return {
+      ok: true,
+      appliedMaterial: supported && surface === "clear" ? "mica" : "none",
+      supported,
+    };
   });
 
   ipcMain.handle("app:getAutoLaunch", () => {
@@ -1972,8 +3231,6 @@ function registerWindowIpc() {
     return !!(settings.openAtLogin || settings.executableWillLaunchAtLogin);
   });
 
-  ipcMain.handle("app:getCloseBehavior", () => getCloseBehavior());
-
   ipcMain.handle("app:isDebugEnabled", () => {
     try {
       return debugEnabled();
@@ -1983,25 +3240,21 @@ function registerWindowIpc() {
     }
   });
 
-  ipcMain.on("debug:log", (event, payload) => {
+  ipcMain.on("debug:log", (_event, payload) => {
+    if (!debugEnabled()) return;
     const scope = String(payload?.scope || "renderer").trim() || "renderer";
     const message = String(payload?.message || "").trim() || "(empty)";
-    const url = String(payload?.url || event?.sender?.getURL?.() || "").trim();
     const details = stringifyDebugDetails(payload?.details);
     const suffix = details ? ` details=${details}` : "";
-    appendRendererDebugLog(`[${nowIso()}] [${scope}] ${message} url=${url}${suffix}\n`);
-  });
-
-  ipcMain.handle("app:setCloseBehavior", (_event, behavior) => {
-    const next = setCloseBehavior(behavior);
-    ensureTrayForCloseBehavior();
-    return next;
+    appendRendererDebugLog(`[${nowIso()}] [${scope}] ${message}${suffix}\n`);
   });
 
   ipcMain.handle("backend:getPort", () => getBackendPort());
 
   ipcMain.handle("backend:setPort", async (_event, port) => {
-    if (backendPortChangeInProgress) throw new Error("端口切换中，请稍后重试");
+    if (appLockSettingsOperation) throw new Error("应用锁设置操作期间不能切换后端");
+    if (appLock.isEnabled()) throw new Error("已启用应用锁，请在退出应用后调整后端端口");
+    if (backendChange) throw new Error("后端切换中，请稍后重试");
     if (outputDirChangeInProgress) {
       throw new Error("后端维护中，请稍后重试");
     }
@@ -2009,31 +3262,22 @@ function registerWindowIpc() {
       throw new Error("开发模式不支持界面修改端口；请设置 WECHAT_TOOL_PORT 环境变量后重启");
     }
 
-    const nextPort = parsePort(port);
-    if (nextPort == null) throw new Error("端口无效，请输入 1-65535 的整数");
+    const nextPort = validateBackendPort(port);
 
     const prevPort = getBackendPort();
     if (nextPort === prevPort) {
       return { success: true, changed: false, port: prevPort, uiUrl: getDesktopUiUrl() };
     }
 
-    backendPortChangeInProgress = true;
-    try {
+    if (windowManager?.getPopoutWindows().length) {
+      throw new Error("请先关闭独立会话窗口，避免它们继续访问旧端口");
+    }
+    return runBackendChange(async () => {
       const bindHost = getBackendBindHost();
       const ok = await isPortAvailable(nextPort, bindHost);
       if (!ok) throw new Error(`端口 ${nextPort} 已被占用，请换一个端口`);
 
-      setBackendPortSetting(nextPort);
-      try {
-        await restartBackend();
-      } catch (err) {
-        // Roll back to the previous port so the UI can keep working.
-        setBackendPortSetting(prevPort);
-        try {
-          await restartBackend();
-        } catch {}
-        throw err;
-      }
+      await changeBackendSetting(setBackendPortSetting, nextPort, prevPort);
 
       const uiUrl = getDesktopUiUrl();
       setTimeout(() => {
@@ -2046,9 +3290,7 @@ function registerWindowIpc() {
       }, 50);
 
       return { success: true, changed: true, port: nextPort, uiUrl };
-    } finally {
-      backendPortChangeInProgress = false;
-    }
+    });
   });
 
   ipcMain.handle("backend:getMcpLanAccess", () => {
@@ -2058,7 +3300,9 @@ function registerWindowIpc() {
   });
 
   ipcMain.handle("backend:setMcpLanAccess", async (_event, enabled) => {
-    if (backendPortChangeInProgress) throw new Error("后端切换中，请稍后重试");
+    if (appLockSettingsOperation) throw new Error("应用锁设置操作期间不能切换后端");
+    if (appLock.isEnabled()) throw new Error("已启用应用锁，请在退出应用后调整局域网访问");
+    if (backendChange) throw new Error("后端切换中，请稍后重试");
     if (outputDirChangeInProgress) {
       throw new Error("后端维护中，请稍后重试");
     }
@@ -2079,18 +3323,8 @@ function registerWindowIpc() {
       };
     }
 
-    backendPortChangeInProgress = true;
-    try {
-      setMcpLanAccessSetting(nextEnabled);
-      try {
-        await restartBackend();
-      } catch (err) {
-        setMcpLanAccessSetting(prevEnabled);
-        try {
-          await restartBackend();
-        } catch {}
-        throw err;
-      }
+    return runBackendChange(async () => {
+      await changeBackendSetting(setMcpLanAccessSetting, nextEnabled, prevEnabled);
 
       const uiUrl = getDesktopUiUrl();
       logMain(`[main] MCP access changed enabled=${nextEnabled}; backend restarted without UI reload`);
@@ -2104,9 +3338,7 @@ function registerWindowIpc() {
         uiUrl,
         ...getMcpAccessInfo(),
       };
-    } finally {
-      backendPortChangeInProgress = false;
-    }
+    });
   });
 
   ipcMain.handle("app:getVersion", () => app.getVersion());
@@ -2131,7 +3363,9 @@ function registerWindowIpc() {
     if (!outputTransactionPending) {
       try {
         fs.mkdirSync(outDir, { recursive: true });
-      } catch {}
+      } catch (err) {
+        logMain(`[main] ensure output dir before open failed (${outDir}): ${err?.message || err}`);
+      }
     }
     try {
       const err = await shell.openPath(outDir);
@@ -2147,14 +3381,15 @@ function registerWindowIpc() {
   // 年度总结分享出图（单页）。截取与收口逻辑在 captureRegionToPngBuffer 里，
   // 这里只负责落盘到 output/年度总结/ 并在访达里揭示。
   ipcMain.handle("app:captureRegion", async (event, options = {}) => {
+    const epoch = desktopLockEpoch;
     const wc = event?.sender;
     if (!wc || wc.isDestroyed()) return { ok: false, error: "窗口不可用" };
 
     const safeName = sanitizeCaptureName(options?.name, "wrapped");
 
     try {
-      const outDir = path.join(resolveOutputDir({ ensureExists: true }) || app.getPath("pictures"), "年度总结");
-      fs.mkdirSync(outDir, { recursive: true });
+      const outDir = path.join(resolveOutputDir({ ensureExists: false }) || app.getPath("pictures"), "年度总结");
+      await fs.promises.mkdir(outDir, { recursive: true });
 
       const shot = await captureRegionToPngBuffer(wc, options);
 
@@ -2163,8 +3398,28 @@ function registerWindowIpc() {
         .replace(/[:.]/g, "-")
         .replace("T", "_")
         .slice(0, 19);
-      const file = path.join(outDir, `${safeName}_${stamp}.png`);
-      fs.writeFileSync(file, shot.buffer);
+      await verifyWrappedSelection(options);
+      requireCurrentDesktopAccess(epoch);
+      let file = path.join(outDir, `${safeName}_${stamp}.png`);
+      for (let seq = 1; ; seq += 1) {
+        const candidate = seq === 1
+          ? path.join(outDir, `${safeName}_${stamp}.png`)
+          : path.join(outDir, `${safeName}_${stamp}_${seq}.png`);
+        try {
+          await fs.promises.writeFile(candidate, shot.buffer, { flag: "wx" });
+          file = candidate;
+          break;
+        } catch (writeErr) {
+          if (writeErr?.code === "EEXIST" && seq < 99) continue;
+          throw writeErr;
+        }
+      }
+      try {
+        requireCurrentDesktopAccess(epoch);
+      } catch (lockErr) {
+        await fs.promises.unlink(file).catch(() => {});
+        throw lockErr;
+      }
       logMain(`[main] captureRegion saved ${file} (${shot.rawWidth}x${shot.rawHeight})`);
       // 存完直接在访达/资源管理器里选中它——不然用户根本不知道图去哪了
       try {
@@ -2185,14 +3440,37 @@ function registerWindowIpc() {
   // 主进程这边只提供攒图和打包的容器。
   ipcMain.handle("app:wrappedBatchBegin", async (_event, options = {}) => {
     try {
-      sweepStaleWrappedBatches();
+      const epoch = desktopLockEpoch;
+      const { account, exclusionVersion } = options;
+      await verifyWrappedSelection({ account, exclusionVersion });
+      requireCurrentDesktopAccess(epoch);
+      await sweepStaleWrappedBatchesAsync();
       if (wrappedExportBatches.size >= WRAPPED_BATCH_MAX_LIVE) {
         return { ok: false, error: "已有导出任务在进行中，请稍后再试" };
       }
       const label = String(options?.label || "年度总结").slice(0, 120);
-      const dir = fs.mkdtempSync(path.join(app.getPath("temp"), "xwechat-wrapped-"));
+      const dir = await fs.promises.mkdtemp(path.join(app.getPath("temp"), "xwechat-wrapped-"));
+      try {
+        requireCurrentDesktopAccess(epoch);
+      } catch (lockErr) {
+        await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+        throw lockErr;
+      }
+      if (wrappedExportBatches.size >= WRAPPED_BATCH_MAX_LIVE) {
+        await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+        return { ok: false, error: "已有导出任务在进行中，请稍后再试" };
+      }
       const batchId = `wb_${Date.now().toString(36)}_${crypto.randomBytes(6).toString("hex")}`;
-      wrappedExportBatches.set(batchId, { dir, label, createdAt: Date.now(), count: 0 });
+      wrappedExportBatches.set(batchId, {
+        dir,
+        label,
+        epoch,
+        account,
+        exclusionVersion,
+        createdAt: Date.now(),
+        count: 0,
+        finishing: false,
+      });
       logMain(`[main] wrappedBatchBegin ${batchId} label=${label} dir=${dir}`);
       return { ok: true, batchId };
     } catch (err) {
@@ -2207,14 +3485,28 @@ function registerWindowIpc() {
     const wc = event?.sender;
     if (!wc || wc.isDestroyed()) return { ok: false, error: "窗口不可用" };
     const batch = getWrappedBatch(options?.batchId);
-    if (!batch) return { ok: false, error: "导出任务不存在或已结束" };
+    if (!batch || batch.finishing) return { ok: false, error: "导出任务不存在或已结束" };
 
     try {
       const shot = await captureRegionToPngBuffer(wc, options);
+      await verifyWrappedSelection(batch);
+      requireCurrentDesktopAccess(batch.epoch);
+      if (getWrappedBatch(options.batchId) !== batch || batch.finishing) throw new Error("年度导出已取消");
       const index = Math.max(0, Math.min(999, Math.round(Number(options?.index) || 0)));
       // index 是数字、name 过了安全化，拼出来的名字里不可能有分隔符，写不出 batch 目录
       const fileName = `${String(index).padStart(2, "0")}_${sanitizeCaptureName(options?.name, "page")}.png`;
-      fs.writeFileSync(path.join(batch.dir, fileName), shot.buffer);
+      const targetFile = path.join(batch.dir, fileName);
+      await fs.promises.writeFile(targetFile, shot.buffer);
+      try {
+        requireCurrentDesktopAccess(batch.epoch);
+        if (getWrappedBatch(options.batchId) !== batch || batch.finishing) throw new Error("年度导出已取消");
+      } catch (postWriteErr) {
+        await fs.promises.rm(targetFile, { force: true }).catch(() => {});
+        if (getWrappedBatch(options.batchId) !== batch) {
+          await removeWrappedBatchDirAsync(batch.dir);
+        }
+        throw postWriteErr;
+      }
       batch.count += 1;
       logMain(`[main] wrappedBatchCapture ${batch.label} ${fileName} (${shot.width}x${shot.height})`);
       return { ok: true, width: shot.width, height: shot.height };
@@ -2228,31 +3520,56 @@ function registerWindowIpc() {
   ipcMain.handle("app:wrappedBatchFinish", async (_event, options = {}) => {
     const batchId = String(options?.batchId || "");
     const batch = getWrappedBatch(batchId);
-    if (!batch) return { ok: false, error: "导出任务不存在或已结束" };
+    if (!batch || batch.finishing) return { ok: false, error: "导出任务不存在或已结束" };
+    batch.finishing = true;
 
     try {
       // 按文件名排序就是按 index 排序（前面 padStart 过），解压出来即页面顺序
-      const names = fs
-        .readdirSync(batch.dir)
+      const rawNames = await fs.promises.readdir(batch.dir);
+      const names = rawNames
         .filter((name) => name.toLowerCase().endsWith(".png"))
         .sort();
       if (!names.length) throw new Error("没有可打包的图片");
 
-      const entries = names.map((name) => ({
-        name,
-        data: fs.readFileSync(path.join(batch.dir, name)),
-      }));
+      const entries = [];
+      for (const name of names) {
+        requireCurrentDesktopAccess(batch.epoch);
+        if (getWrappedBatch(batchId) !== batch) throw new Error("年度导出已取消");
+        entries.push({
+          name,
+          data: await fs.promises.readFile(path.join(batch.dir, name)),
+        });
+      }
+      requireCurrentDesktopAccess(batch.epoch);
+      if (getWrappedBatch(batchId) !== batch) throw new Error("年度导出已取消");
       const zipBuffer = buildStoreZipBuffer(entries);
 
-      const outDir = path.join(resolveOutputDir({ ensureExists: true }) || app.getPath("pictures"), "年度总结");
-      fs.mkdirSync(outDir, { recursive: true });
+      const outDir = path.join(resolveOutputDir({ ensureExists: false }) || app.getPath("pictures"), "年度总结");
+      await fs.promises.mkdir(outDir, { recursive: true });
+      await verifyWrappedSelection(batch);
+      requireCurrentDesktopAccess(batch.epoch);
+      if (getWrappedBatch(batchId) !== batch) throw new Error("年度导出已取消");
       const zipBase = sanitizeCaptureName(options?.zipName, "年度总结");
       let file = path.join(outDir, `${zipBase}.zip`);
-      // 同名不覆盖：用户连点两次不该把上一包吃掉
-      for (let seq = 2; fs.existsSync(file) && seq < 100; seq += 1) {
-        file = path.join(outDir, `${zipBase}_${seq}.zip`);
+      // 同名不覆盖：以 wx 原子写入并在撞名时顺序递增，避免并发或连点覆盖上一包
+      for (let seq = 1; ; seq += 1) {
+        const candidate = seq === 1 ? path.join(outDir, `${zipBase}.zip`) : path.join(outDir, `${zipBase}_${seq}.zip`);
+        try {
+          await fs.promises.writeFile(candidate, zipBuffer, { flag: "wx" });
+          file = candidate;
+          break;
+        } catch (writeErr) {
+          if (writeErr?.code === "EEXIST" && seq < 99) continue;
+          throw writeErr;
+        }
       }
-      fs.writeFileSync(file, zipBuffer);
+      try {
+        requireCurrentDesktopAccess(batch.epoch);
+        if (getWrappedBatch(batchId) !== batch) throw new Error("年度导出已取消");
+      } catch (postWriteErr) {
+        await fs.promises.unlink(file).catch(() => {});
+        throw postWriteErr;
+      }
       logMain(`[main] wrappedBatchFinish ${batchId} -> ${file} (${entries.length} images, ${zipBuffer.length} bytes)`);
       try {
         shell.showItemInFolder(file);
@@ -2265,15 +3582,19 @@ function registerWindowIpc() {
       logMain(`[main] wrappedBatchFinish failed: ${message}`);
       return { ok: false, error: message };
     } finally {
-      // 成功失败都要把临时目录收掉，batchId 用完即废
-      disposeWrappedBatch(batchId);
+      // 成功失败都要把临时目录收掉，batchId 用完即废；
+      // 若中断/锁屏在文件句柄打开期间提前移除了 batchId（Windows EBUSY），收尾再清一次目录。
+      const disposed = await disposeWrappedBatchAsync(batchId);
+      if (!disposed) {
+        await removeWrappedBatchDirAsync(batch.dir);
+      }
     }
   });
 
   ipcMain.handle("app:wrappedBatchAbort", async (_event, options = {}) => {
     const batchId = String(options?.batchId || "");
     // 校验只是为了不去 rm 一个来路不明的路径；找不到也回 ok，中断路径不该再抛错
-    const removed = getWrappedBatch(batchId) ? disposeWrappedBatch(batchId) : false;
+    const removed = getWrappedBatch(batchId) ? await disposeWrappedBatchAsync(batchId) : false;
     logMain(`[main] wrappedBatchAbort ${batchId} removed=${removed}`);
     return { ok: true };
   });
@@ -2301,7 +3622,8 @@ function registerWindowIpc() {
   });
 
   ipcMain.handle("app:setOutputDir", async (_event, nextDir) => {
-    if (outputDirChangeInProgress || backendPortChangeInProgress) {
+    if (appLockSettingsOperation) throw new Error("应用锁设置操作期间不能迁移输出目录");
+    if (outputDirChangeInProgress || backendChange) {
       return {
         success: false,
         error: "后端或 output 目录维护中，请稍后重试",
@@ -2309,7 +3631,7 @@ function registerWindowIpc() {
     }
     outputDirChangeInProgress = true;
     try {
-      return await applyOutputDirChange(nextDir);
+      return await runBackendChange(() => applyOutputDirChange(nextDir));
     } catch (err) {
       const message = err?.message || String(err);
       logMain(`[main] app:setOutputDir failed: ${message}`);
@@ -2324,27 +3646,28 @@ function registerWindowIpc() {
   });
 
   ipcMain.handle("dialog:chooseDirectory", async (_event, options) => {
+    if (screenLocked || isQuitting) throw new Error("当前无法从桌面窗口选择目录");
+    let result;
     try {
-      const result = await dialog.showOpenDialog({
+      result = await dialog.showOpenDialog(mainWindow, {
         title: String(options?.title || "选择文件夹"),
         properties: ["openDirectory", "createDirectory"],
       });
-      return {
-        canceled: !!result?.canceled,
-        filePaths: Array.isArray(result?.filePaths) ? result.filePaths : [],
-      };
     } catch (err) {
       logMain(`[main] dialog:chooseDirectory failed: ${err?.message || err}`);
-      return {
-        canceled: true,
-        filePaths: [],
-      };
+      throw err;
     }
+    if (result?.canceled === true) return { canceled: true, filePaths: [] };
+    if (result?.canceled !== false || !Array.isArray(result.filePaths) || result.filePaths.length !== 1 ||
+        typeof result.filePaths[0] !== "string" || !path.isAbsolute(result.filePaths[0])) {
+      throw new Error("系统未返回有效的目录选择结果");
+    }
+    return { canceled: false, filePaths: result.filePaths };
   });
 
   ipcMain.handle("dialog:chooseImage", async (event) => {
     try {
-      return await chooseChatImage({ event, parentWindow: mainWindow, dialog, nativeImage });
+      return await chooseChatImage({ event, parentWindow: requireChatToolWindow(event), dialog, nativeImage });
     } catch (err) {
       logMain(`[main] dialog:chooseImage failed: ${err?.stack || err}`);
       throw err;
@@ -2353,7 +3676,7 @@ function registerWindowIpc() {
 
   ipcMain.handle("dialog:chooseFile", async (event) => {
     try {
-      return await chooseChatFile({ event, parentWindow: mainWindow, dialog, nativeImage });
+      return await chooseChatFile({ event, parentWindow: requireChatToolWindow(event), dialog, nativeImage });
     } catch (err) {
       logMain(`[main] dialog:chooseFile failed: ${err?.stack || err}`);
       throw err;
@@ -2361,6 +3684,7 @@ function registerWindowIpc() {
   });
 
   ipcMain.handle('chat:importAttachments', async (event, entries) => {
+    const parentWindow = requireChatToolWindow(event);
     chatAttachmentImportsInProgress += 1;
     try {
       if (outputDirChangeInProgress || loadDesktopSettings().pendingOutputDir !== null) {
@@ -2368,7 +3692,7 @@ function registerWindowIpc() {
       }
       const outputDir = resolveOutputDir({ ensureExists: false });
       if (!outputDir) throw new Error('无法定位 output 目录，不能保存粘贴附件');
-      return await importChatAttachments({ event, parentWindow: mainWindow, entries, nativeImage,
+      return await importChatAttachments({ event, parentWindow, entries, nativeImage,
         tempRoot: path.join(outputDir, 'cache', 'chat-attachments'), tempDirectories: chatAttachmentTempDirectories });
     } catch (err) {
       logMain(`[main] chat:importAttachments failed: ${err?.stack || err}`);
@@ -2391,6 +3715,279 @@ function registerWindowIpc() {
       });
     } catch (err) {
       logMain(`[main] dialog:chooseArchive failed: ${err?.message || err}`);
+      throw err;
+    }
+  });
+
+  function isLocalOrLoopbackHost(hostname) {
+    const host = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+    return (
+      host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host === "0.0.0.0" ||
+      host === "::" ||
+      host === "::1" ||
+      host.startsWith("127.") ||
+      host.startsWith("::ffff:7f") ||
+      host.startsWith("::ffff:127.")
+    );
+  }
+
+  function hasValidSessionPin(win) {
+    return typeof win?.__sessionAccount === "string" && win.__sessionAccount.trim() !== ""
+      && typeof win?.__sessionUsername === "string" && win.__sessionUsername.trim() !== "";
+  }
+
+  function hasValidMediaPreviewPin(win) {
+    return typeof win?.__mediaPreviewAccount === "string" && win.__mediaPreviewAccount.trim() !== ""
+      && typeof win?.__mediaPreviewUsername === "string" && win.__mediaPreviewUsername.trim() !== "";
+  }
+
+  const ALLOWED_MEDIA_PREVIEW_ACTION_PATHS = new Set([
+    "/api/chat/media/image",
+    "/api/chat/media/emoji",
+    "/api/chat/media/video",
+    "/api/chat/media/video_thumb",
+  ]);
+  const MEDIA_PREVIEW_VIDEO_PREVIEW_PATH_RE = /^\/api\/chat\/media\/video\/preview\/[a-f0-9]{64}$/;
+
+  function assertMediaPreviewUrlScope(rawUrl, win, backendOrigin, actionLabel) {
+    const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+    if (!trimmed || trimmed.startsWith("//")) {
+      throw new Error(`独立媒体预览窗口仅允许本机 /api/ 媒体地址，${actionLabel}已取消`);
+    }
+    let parsed;
+    let backendParsed;
+    try {
+      backendParsed = new URL(backendOrigin);
+      parsed = trimmed.startsWith("/") ? new URL(trimmed, backendOrigin) : new URL(trimmed);
+    } catch {
+      throw new Error(`媒体 URL 格式无效，${actionLabel}已取消`);
+    }
+    const protocol = String(parsed.protocol || "").toLowerCase();
+    if (protocol !== "http:" && protocol !== "https:") {
+      throw new Error(`不支持的媒体 URL 协议：${protocol || "unknown"}`);
+    }
+    const allowedLocalOrigins = new Set([backendParsed.origin]);
+    const uiUrl = getDesktopUiUrl();
+    if (URL.canParse(uiUrl)) {
+      allowedLocalOrigins.add(new URL(uiUrl).origin);
+    }
+    if (!isLocalOrLoopbackHost(parsed.hostname) || !allowedLocalOrigins.has(parsed.origin)) {
+      throw new Error(`独立媒体预览窗口禁止访问外部媒体 URL，${actionLabel}已取消`);
+    }
+    const isVideoPreview = MEDIA_PREVIEW_VIDEO_PREVIEW_PATH_RE.test(parsed.pathname);
+    if (!ALLOWED_MEDIA_PREVIEW_ACTION_PATHS.has(parsed.pathname) && !isVideoPreview) {
+      throw new Error(`独立媒体预览窗口仅允许访问本机聊天媒体接口，${actionLabel}已取消`);
+    }
+    const accounts = parsed.searchParams.getAll("account");
+    const usernames = parsed.searchParams.getAll("username");
+    if (accounts.length !== 1 || accounts[0] !== win.__mediaPreviewAccount) {
+      throw new Error(`账号、会话或资料已变化，${actionLabel}已取消`);
+    }
+    if (isVideoPreview) {
+      if (usernames.length > 1 || (usernames.length === 1 && usernames[0] !== win.__mediaPreviewUsername)) {
+        throw new Error(`账号、会话或资料已变化，${actionLabel}已取消`);
+      }
+    } else if (usernames.length !== 1 || usernames[0] !== win.__mediaPreviewUsername) {
+      throw new Error(`账号、会话或资料已变化，${actionLabel}已取消`);
+    }
+  }
+
+  function collectExplicitMediaScopes(options) {
+    const scopes = [];
+    if (!options || typeof options !== "object" || Array.isArray(options)) return scopes;
+    if (options.verifiedFile != null) scopes.push(options.verifiedFile);
+    if (options.imageScope != null) scopes.push(options.imageScope);
+    if (options.account !== undefined || options.username !== undefined) {
+      scopes.push({ account: options.account, username: options.username });
+    }
+    return scopes;
+  }
+
+  function assertPopoutMediaUrlScope(rawUrl, win, backendOrigin, actionLabel) {
+    const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+    if (!trimmed) {
+      throw new Error(`媒体 URL 无效，${actionLabel}已取消`);
+    }
+    let parsed;
+    let backendParsed;
+    try {
+      backendParsed = new URL(backendOrigin);
+      parsed = trimmed.startsWith("/") ? new URL(trimmed, backendOrigin) : new URL(trimmed);
+    } catch {
+      throw new Error(`媒体 URL 格式无效，${actionLabel}已取消`);
+    }
+    const protocol = String(parsed.protocol || "").toLowerCase();
+    if (protocol !== "http:" && protocol !== "https:") {
+      throw new Error(`不支持的媒体 URL 协议：${protocol || "unknown"}`);
+    }
+    const allowedLocalOrigins = new Set([backendParsed.origin]);
+    const uiUrl = getDesktopUiUrl();
+    if (URL.canParse(uiUrl)) {
+      allowedLocalOrigins.add(new URL(uiUrl).origin);
+    }
+    const targetsLocal =
+      trimmed.startsWith("/") ||
+      allowedLocalOrigins.has(parsed.origin) ||
+      isLocalOrLoopbackHost(parsed.hostname);
+    if (!targetsLocal) return;
+    if (!allowedLocalOrigins.has(parsed.origin) || !parsed.pathname.startsWith("/api/")) {
+      throw new Error(`独立会话窗口仅允许访问本机 /api/ 媒体路径，${actionLabel}已取消`);
+    }
+    const accounts = parsed.searchParams.getAll("account");
+    const usernames = parsed.searchParams.getAll("username");
+    if (
+      accounts.length !== 1 ||
+      usernames.length !== 1 ||
+      accounts[0] !== win.__sessionAccount ||
+      usernames[0] !== win.__sessionUsername
+    ) {
+      throw new Error(`账号、会话或资料已变化，${actionLabel}已取消`);
+    }
+  }
+
+  function authorizeMediaAction({ event, senderWindow, options, actionLabel, epoch, scope, backendOrigin }) {
+    requireCurrentDesktopAccess(epoch);
+    const win = requireMediaActionWindow(event);
+    if (win !== senderWindow || win.isDestroyed?.()) {
+      throw new Error(`${actionLabel}请求来源窗口已失效`);
+    }
+    const isMain = win === mainWindow;
+    const isMediaPreview = !isMain && win === windowManager?.getMediaPreviewWindow?.();
+    const isPopout = !isMain && !isMediaPreview;
+    if (isPopout && !hasValidSessionPin(win)) {
+      throw new Error(`独立会话窗口缺少会话标识，${actionLabel}已取消`);
+    }
+    if (isMediaPreview && (!hasValidMediaPreviewPin(win) || win.__mediaPreviewLockEpoch !== epoch)) {
+      throw new Error(`独立媒体预览窗口缺少有效会话标识，${actionLabel}已取消`);
+    }
+    const activeAccount = chatNotifications?.getActiveAccount?.();
+    const current = isMain
+      ? (chatNotifications?.getActiveChat?.() || {})
+      : isMediaPreview
+        ? { account: win.__mediaPreviewAccount, username: win.__mediaPreviewUsername }
+        : { account: win.__sessionAccount, username: win.__sessionUsername };
+    const scopes = collectExplicitMediaScopes(options);
+
+    if (isPopout) {
+      if (win.__sessionAccount !== activeAccount || isQuitting || outputDirChangeInProgress) {
+        throw new Error(`账号、会话或资料已变化，${actionLabel}已取消`);
+      }
+      if (options && typeof options === "object" && !Array.isArray(options)) {
+        if (options.sourcePath !== undefined && options.sourcePath !== null && String(options.sourcePath).trim() !== "") {
+          throw new Error(`独立会话窗口不支持按本地路径读取媒体，${actionLabel}已取消`);
+        }
+        if (options.sourceUrl !== undefined && options.sourceUrl !== null && String(options.sourceUrl).trim() !== "") {
+          assertPopoutMediaUrlScope(options.sourceUrl, win, backendOrigin, actionLabel);
+        }
+      }
+    } else if (isMediaPreview) {
+      if (win.__mediaPreviewAccount !== activeAccount || isQuitting || outputDirChangeInProgress) {
+        throw new Error(`账号、会话或资料已变化，${actionLabel}已取消`);
+      }
+      if (options && typeof options === "object" && !Array.isArray(options)) {
+        if (options.sourcePath !== undefined && options.sourcePath !== null && String(options.sourcePath).trim() !== "") {
+          throw new Error(`独立媒体预览窗口不支持按本地路径读取媒体，${actionLabel}已取消`);
+        }
+        if (options.sourceUrl !== undefined && options.sourceUrl !== null && String(options.sourceUrl).trim() !== "") {
+          assertMediaPreviewUrlScope(options.sourceUrl, win, backendOrigin, actionLabel);
+        }
+      }
+    }
+
+    for (const source of scopes) {
+      if (!source || typeof source !== "object" || Array.isArray(source)) {
+        throw new Error(`账号、会话或资料已变化，${actionLabel}已取消`);
+      }
+      if (
+        (isMain && scope !== chatMinutesScopeEpoch) ||
+        source.account !== activeAccount ||
+        source.account !== current.account ||
+        source.username !== current.username ||
+        isQuitting ||
+        outputDirChangeInProgress
+      ) {
+        throw new Error(`账号、会话或资料已变化，${actionLabel}已取消`);
+      }
+    }
+  }
+
+  ipcMain.handle("media:copyImage", async (event, options) => {
+    const epoch = desktopLockEpoch;
+    const scope = chatMinutesScopeEpoch;
+    try {
+      const senderWindow = requireMediaActionWindow(event);
+      const isMediaPreview = senderWindow !== mainWindow && senderWindow === windowManager?.getMediaPreviewWindow?.();
+      const backendOrigin = `http://${formatHostForUrl(getBackendAccessHost())}:${getBackendPort()}`;
+      const allowedRoots = [resolveOutputDir({ ensureExists: false }), resolveDataDir()].filter(Boolean);
+      const authorize = () => authorizeMediaAction({
+        event,
+        senderWindow,
+        options,
+        actionLabel: "复制图片",
+        epoch,
+        scope,
+        backendOrigin,
+      });
+      authorize();
+      const validateFinalUrl = senderWindow === mainWindow
+        ? null
+        : isMediaPreview
+          ? (finalUrl) => assertMediaPreviewUrlScope(finalUrl, senderWindow, backendOrigin, "复制图片")
+          : (finalUrl) => assertPopoutMediaUrlScope(finalUrl, senderWindow, backendOrigin, "复制图片");
+      return await copyImageToClipboard({
+        event,
+        parentWindow: senderWindow,
+        options,
+        nativeImage,
+        clipboard,
+        backendOrigin,
+        allowedRoots,
+        authorizeCommit: authorize,
+        validateFinalUrl,
+      });
+    } catch (err) {
+      logMain(`[main] media:copyImage failed: ${err?.stack || err}`);
+      throw err;
+    }
+  });
+
+  ipcMain.handle("media:saveAs", async (event, options) => {
+    const epoch = desktopLockEpoch;
+    const scope = chatMinutesScopeEpoch;
+    try {
+      const senderWindow = requireMediaActionWindow(event);
+      const isMediaPreview = senderWindow !== mainWindow && senderWindow === windowManager?.getMediaPreviewWindow?.();
+      const backendOrigin = `http://${formatHostForUrl(getBackendAccessHost())}:${getBackendPort()}`;
+      const allowedRoots = [resolveOutputDir({ ensureExists: false }), resolveDataDir()].filter(Boolean);
+      const authorize = () => authorizeMediaAction({
+        event,
+        senderWindow,
+        options,
+        actionLabel: "另存为",
+        epoch,
+        scope,
+        backendOrigin,
+      });
+      authorize();
+      const validateFinalUrl = senderWindow === mainWindow
+        ? null
+        : isMediaPreview
+          ? (finalUrl) => assertMediaPreviewUrlScope(finalUrl, senderWindow, backendOrigin, "另存为")
+          : (finalUrl) => assertPopoutMediaUrlScope(finalUrl, senderWindow, backendOrigin, "另存为");
+      return await saveMediaAs({
+        event,
+        parentWindow: senderWindow,
+        options,
+        dialog,
+        backendOrigin,
+        allowedRoots,
+        authorizeCommit: authorize,
+        validateFinalUrl,
+      });
+    } catch (err) {
+      logMain(`[main] media:saveAs failed: ${err?.stack || err}`);
       throw err;
     }
   });
@@ -2430,6 +4027,7 @@ async function ensureBackendReadyWithFallback() {
           setBackendPortSetting(nextPort);
           await restartBackend({ timeoutMs: startupTimeoutMs });
           logMain(`[main] backend retry succeeded on port ${nextPort}`);
+          return;
         } catch (retryErr) {
           logMain(`[main] backend retry failed: ${retryErr?.stack || String(retryErr)}`);
           try {
@@ -2449,9 +4047,10 @@ async function ensureBackendReadyWithFallback() {
       throw err;
     }
   }
+  await confirmDesktopBackend(startupTimeoutMs);
 }
 
-async function ensureMainWindowReady() {
+async function ensureMainWindowReady({ silent = false } = {}) {
   if (showMainWindow()) return mainWindow;
   if (mainWindowLaunchPromise) return mainWindowLaunchPromise;
 
@@ -2460,19 +4059,42 @@ async function ensureMainWindowReady() {
 
     if (showMainWindow()) return mainWindow;
 
+    const needsUnlock = appLock?.isLocked() === true;
+    if (needsUnlock) {
+      await appUnlockWindow.waitForUnlock();
+      if (appLock.isLocked()) throw new Error("启动解锁已失效，未加载主窗口");
+    }
     const win = createMainWindow();
     mainWindow = win;
-    ensureTrayForCloseBehavior();
-
+    mainWindowLoaded = false;
+    // Keep at least one BrowserWindow alive during the cold-start handoff.
+    appUnlockWindow?.dismiss();
     const startUrl = getDesktopUiUrl();
     logMain(`[main] debugEnabled=${debugEnabled()} startUrl=${startUrl}`);
     await loadWithRetry(win, startUrl);
 
-    // 首次创建不能只依赖构造器的显示行为；隐藏启动标志可能留下不可见主窗口。
-    if (mainWindow === win && !win.isDestroyed()) showMainWindow();
+    if (mainWindow === win && !win.isDestroyed()) {
+      mainWindowLoaded = true;
+      if (appLock?.isLocked()) {
+        if (!screenLocked) {
+          await appUnlockWindow.waitForUnlock();
+          if (showMainWindow()) appUnlockWindow.dismiss();
+        }
+      } else if (needsUnlock || !silent || userRequestedShowDuringStartup) {
+        showMainWindow();
+      } else {
+        try {
+          windowManager.hideMainToTray(win);
+        } catch (error) {
+          showMainWindow();
+          logMain(`[main] silent startup failed: ${error.message}`);
+          dialog.showErrorBox("xwechat", error.message);
+        }
+      }
+    }
 
     // 常规开发版启动也先显示应用；仅显式调试启动自动打开工具窗口。
-    if (debugEnabled() && (process.env.WECHAT_DESKTOP_DEBUG === "1" || process.argv.includes("--debug") || process.argv.includes("--devtools"))) {
+    if (!appLock?.isLocked() && !screenLocked && debugEnabled() && (process.env.WECHAT_DESKTOP_DEBUG === "1" || process.argv.includes("--debug") || process.argv.includes("--devtools"))) {
       try {
         // 调试窗口不抢走主窗口焦点，启动后用户能直接看到应用。
         win.webContents.openDevTools({ mode: "detach", activate: false });
@@ -2493,6 +4115,14 @@ async function main() {
   await app.whenReady();
   await refreshRendererCacheForPackagedUi();
   Menu.setApplicationMenu(null);
+  desktopStorageCache = createDesktopStorageCacheController({
+    session,
+    app,
+    isTrustedSender: (event) => isTrustedDesktopFrame(event, mainWindow),
+    isBlocked: () => screenLocked || appLock?.isLocked() === true || isQuitting,
+    getLockEpoch: () => desktopLockEpoch,
+    log: logMain,
+  });
   registerWindowIpc();
   registerDebugShortcuts();
 
@@ -2500,27 +4130,204 @@ async function main() {
   // next to the installed exe for easier access.
   resolveDataDir();
   loadDesktopSettings();
+  appLock = createAppLockManager({
+    vaultFilePath: path.join(resolveDataDir(), "app-lock.vault.json"),
+    getBackendOrigin: () => `http://127.0.0.1:${getBackendPort()}`,
+    getBackendControl: () => appLockBackendControl,
+    getOutputDir: () => resolveOutputDir({ ensureExists: false }),
+    runOfflineMigration: runOfflineAppLockMigration,
+    resumeAfterOfflineMigration: resumeOfflineAppLockMigration,
+    getPopoutWindows: () => windowManager?.getPopoutWindows() || [],
+    powerMonitor,
+    globalShortcut,
+    getReservedAccelerators: () => [...RESERVED_WINDOW_HOTKEYS, desktopSettings.globalShowHideHotkey],
+    onLockStateChange: concealAppWindows,
+    onBackendSessionUnknown: async (error) => {
+      if (!(await stopBackendAndWait())) throw new Error("应用锁未能确认后端已停止", { cause: error });
+    },
+    log: logMain,
+  });
+  const applyTaskbarIdentity = (win, icon) => applyDevTaskbarIdentity(win, icon, { app });
+  appUnlockWindow = createAppUnlockWindow({
+    BrowserWindow, ipcMain, session, manager: appLock, executeRecovery: executeAppUnlockRecovery, getIcon: getTrayIconPath, applyTaskbarIdentity,
+    canUnlock: () => !isQuitting && !screenLocked && !appLockSettingsOperation, onClose: requestQuit,
+  });
+  appLockSettingsWindow = createAppLockSettingsWindow({
+    BrowserWindow, ipcMain, session, getIcon: getTrayIconPath, applyTaskbarIdentity,
+    getState: appLock.getState, authorize: requireAppLockSettingsReady,
+    execute: executeAppLockSettings, onClose: ({ restartRequired }) => {
+      if (restartRequired) requestQuit();
+      else requestMainWindow("app-lock-settings-closed");
+    },
+  });
+  if (appLock.isLocked() && desktopSettings.pendingOutputDir !== null) {
+    throw new Error("应用锁处于锁定状态，已阻止启动时切换输出目录");
+  }
   await applyPendingOutputDirOnStartup();
   ensureOutputLink();
   await ensureBackendPortAvailableOnStartup();
   logMain(`[main] app.isPackaged=${app.isPackaged} argv=${JSON.stringify(process.argv)}`);
 
-  await ensureMainWindowReady();
+  trayManager = createTrayManager({
+    Tray, Menu, nativeImage, getIconPath: getTrayIconPath,
+    getMainWindow: () => mainWindow, isMainWindowVisible, showMainWindow: requestMainWindow, toggleMainWindow,
+    openSettings: () => requestMainWindow(appLock.isLocked() ? "tray-settings-locked" : "tray-settings"),
+    getMuted: () => desktopSettings.notifications.muted,
+    setMuted: muted => {
+      const notifications = { ...desktopSettings.notifications, muted };
+      persistDesktopSettings({ ...desktopSettings, notifications });
+      if (muted) notificationSoundPlayer?.stopPlayback?.();
+      chatNotifications.invalidatePresentation();
+      mainWindow?.webContents.send("desktop:settingsChanged", { notificationsMuted: muted });
+    },
+    getUnreadCount: () => chatNotifications?.getUnreadCount() ?? 0,
+    isAppLockEnabled: appLock.isEnabled,
+    isAppLocked: appLock.isLocked,
+    lockAppNow: () => { void appLock.lock("tray").catch(reportAppLockError); },
+    safeQuit: requestQuit,
+    logMain,
+    reportError: error => dialog.showErrorBox("xwechat", error.message),
+  });
+  windowManager = createWindowManager({
+    BrowserWindow, dialog, globalShortcut, getMainWindow: () => mainWindow, getBaseUrl: getDesktopUiUrl,
+    getWindowIcon: getTrayIconPath, getTitleBarOverlayOptions, setupChildWindowBranding,
+    initialBaseSurface: desktopSettings.windowBaseSurface,
+    isMicaSupported: () => isWin11MicaSupported(),
+    applyWindowMaterial,
+    auxiliaryWindows,
+    getLockEpoch: () => desktopLockEpoch,
+    getSettings: () => desktopSettings,
+    updateSettings: patch => persistDesktopSettings({ ...desktopSettings, ...patch }),
+    onSettingsChanged: patch => mainWindow?.webContents.send("desktop:settingsChanged", patch),
+    isLocked: () => screenLocked || appLock?.isLocked() === true,
+    ensureTray: () => trayManager.ensure(),
+    onMinimizeToTray: () => { void appLock.handleMinimizeToTray().catch(reportAppLockError); },
+    requestQuit, toggleMainWindow, logMain,
+  });
 
   const { createAiNotifications } = require('./ai-notifications.cjs');
   aiDiagnostics = require('./ai-diagnostics.cjs').createAiDiagnostics({ getPort: getBackendPort, log: logMain });
+  perfSampler = createPerfSampler({ app, getBackendDiagnostics, onFailure: error => {
+    logMain(`[perf] sampling stopped: ${error.message}`);
+    mainWindow?.webContents.send("desktop:settingsChanged", { perfSamplerEnabled: false });
+  } });
+  if (desktopSettings.perfSamplerEnabled) {
+    try { perfSampler.start(); }
+    catch (error) { logMain(`[perf] startup failed: ${error.message}`); }
+  }
+  screenLocked = powerMonitor.getSystemIdleState(1) === "locked";
+  powerSaveGuard = createPowerSaveGuard({
+    powerSaveBlocker,
+    isEnabled: () => Boolean(loadDesktopSettings()?.preventSleepDuringActiveTasks),
+    isLocked: () => screenLocked || appLock?.isLocked() === true,
+    isBackendRunning: () =>
+      Boolean(
+        backendProc &&
+        backendProc.exitCode == null &&
+        !backendChange &&
+        !outputDirChangeInProgress &&
+        appLock?.getState?.()?.backendSynced !== false
+      ),
+    isQuitting: () => isQuitting,
+    getLockEpoch: () => desktopLockEpoch,
+    probeActiveTasks: createBackendActiveTaskProber({
+      getBackendOrigin: () => `http://${formatHostForUrl(getBackendAccessHost())}:${getBackendPort()}`,
+      getActiveAccount: () => chatNotifications?.getActiveAccount?.() || "",
+    }),
+    onStatusChanged: (status) => {
+      sendToRenderer("app:powerSaveStatusChanged", status);
+    },
+    log: logMain,
+  });
+  notificationSoundPlayer = createNotificationSoundPlayer({
+    BrowserWindow,
+    shell,
+    isLocked: () => screenLocked || appLock?.isLocked() === true || isQuitting,
+    getLockEpoch: () => desktopLockEpoch,
+    log: logMain,
+    diagnostics: aiDiagnostics,
+  });
+  const reportNotificationSoundWarning = (warningPayload) => {
+    logMain(`[notification-sounds] rule=${warningPayload?.rule || "unknown"} code=${warningPayload?.code || "UNKNOWN"} fallback=system`);
+    if (!screenLocked && !appLock?.isLocked() && !isQuitting && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("notifications:soundWarning", warningPayload);
+    }
+  };
+  chatNotifications = createChatNotifications({
+    Notification, BrowserWindow, screen, getPort: getBackendPort,
+    getSettings: () => notificationSettingsForAccount(desktopSettings, chatNotifications.getActiveAccount()),
+    getMainWindow: () => mainWindow,
+    getPopoutWindows: () => windowManager.getPopoutWindows(),
+    isLocked: () => screenLocked || appLock?.isLocked() === true,
+    isPrivacyMode: () => privacyModeEnabled,
+    soundPlayer: notificationSoundPlayer,
+    onSoundWarning: reportNotificationSoundWarning,
+    diagnostics: aiDiagnostics,
+    log: logMain,
+    onUnreadChange: () => trayManager.refresh(),
+    onNavigate: async () => {
+      const win = await activateMainWindow();
+      if (!win || win.isDestroyed() || isQuitting || screenLocked || appLock.isLocked() || backendChange) {
+        throw new Error("通知目标窗口已失效");
+      }
+      win.webContents.send("chat:navigate");
+    },
+    onStreamError: ({ code }) => {
+      logMain(`[chat-notifications] ${code}`);
+      mainWindow?.webContents.send("chat:notificationError", { code });
+    },
+  });
+  app.on("browser-window-focus", chatNotifications.markFocusedChatRead);
+  powerMonitor.on("lock-screen", () => {
+    screenLocked = true;
+    ++desktopLockEpoch;
+    pendingMediaPreviewLocate = null;
+    powerSaveGuard?.onLockStateChange(true);
+    syncRendererLock(appLock.isLocked());
+    revokeMinutesAccess();
+    applyLockEffect("关闭密码设置", () => appLockSettingsWindow.closeIdle());
+    applyLockEffect("隐藏密码设置", () => appLockSettingsWindow.hide());
+    withdrawLockNotifications();
+    syncPopoutLock(true);
+    for (const win of [...auxiliaryWindows]) {
+      if (!win.isDestroyed()) applyLockEffect("关闭辅助窗口", () => win.destroy());
+    }
+    void Promise.resolve(appLock.lockForSystemSession()).catch(reportAppLockError);
+  });
+  powerMonitor.on("unlock-screen", () => {
+    screenLocked = false;
+    syncRendererLock(appLock.isLocked());
+    syncPopoutLock(false);
+    powerSaveGuard?.onLockStateChange(Boolean(appLock?.isLocked()));
+  });
+
+  trayManager.ensure();
+  windowManager.initGlobalHotkey({
+    reservedAccelerators: [...RESERVED_WINDOW_HOTKEYS, appLock.getState().policy.lockHotkey],
+  });
+  await ensureMainWindowReady({ silent: desktopSettings.silentStart });
+
   aiNotifications = createAiNotifications({
     diagnostics: aiDiagnostics,
     Notification,
     getPort: getBackendPort,
+    log: logMain,
     dataDir: app.getPath('userData'),
-    navigate: async (target) => {
+    isLocked: () => screenLocked || appLock?.isLocked() === true,
+    getSettings: () => desktopSettings.notifications,
+    soundPlayer: notificationSoundPlayer,
+    onSoundWarning: reportNotificationSoundWarning,
+    navigate: async () => {
+      if (screenLocked || appLock.isLocked() || backendChange || isQuitting) return;
+      const epoch = desktopLockEpoch;
       await ensureMainWindowReady();
+      if (screenLocked || appLock.isLocked() || backendChange || isQuitting || epoch !== desktopLockEpoch) return;
       requestMainWindow('ai-notification');
-      mainWindow?.webContents.send('ai:navigate', target);
+      if (mainWindowLoaded && !screenLocked && !appLock.isLocked()) mainWindow?.webContents.send('ai:navigate');
     },
   });
   aiNotifications.start();
+  powerSaveGuard?.start();
 
 }
 
@@ -2532,10 +4339,21 @@ app.on("activate", () => {
   requestMainWindow("activate");
 });
 
-app.on("will-quit", () => {
+let quitDrainPending = false;
+
+function releaseDesktopResources() {
+  if (typeof powerSaveGuard !== "undefined") {
+    try {
+      powerSaveGuard?.dispose();
+    } catch (err) {
+      logMain(`[main] power-save cleanup failed: ${err?.stack || err}`);
+    }
+  }
   try {
     globalShortcut.unregisterAll();
-  } catch {}
+  } catch (err) {
+    logMain(`[main] shortcut cleanup failed: ${err?.stack || err}`);
+  }
   // 导出到一半退出时，临时目录里可能还躺着几十 MB 的 PNG
   disposeAllWrappedBatches();
   // Keep pasted files alive for pending sends and explicit retries until the app exits.
@@ -2545,14 +4363,83 @@ app.on("will-quit", () => {
     logMain(`[main] chat attachment cleanup failed: ${err?.stack || err}`);
     console.error(err);
   }
+}
+
+async function drainBackendForQuit(proc) {
+  let accepted = false;
+  let detail;
+  while (backendProc === proc) {
+    try {
+      if (!accepted) {
+        await appLock.requestBackendShutdown();
+        accepted = true;
+      }
+      await waitForBackendExit(proc, 45_000);
+      if (backendProc !== proc) break;
+      detail = "后端已接受退出请求，等待 45 秒后仍未停止。";
+    } catch (err) {
+      detail = err.message;
+      if (backendProc !== proc) break;
+    }
+    logMain(`[main] backend quit pending: ${detail}`);
+    const { response } = await dialog.showMessageBox({
+      type: "warning", title: "xwechat", message: "后端尚未正常退出",
+      detail: `${detail}\n强制退出可能中断正在保存的文件。`,
+      buttons: [accepted ? "继续等待" : "重试正常退出", "强制退出"],
+      defaultId: 0, cancelId: 0, noLink: true,
+    });
+    if (response === 1 && backendProc === proc) {
+      stopProcessTree(proc);
+      return 1;
+    }
+  }
+  if (accepted && proc.exitCode === 0 && !backendProc) return 0;
+  const message = `后端未正常退出：${accepted ? "" : detail} (code=${proc.exitCode}, signal=${proc.signalCode})`;
+  logMain(`[main] ${message}`);
+  dialog.showErrorBox("xwechat", message);
+  return 1;
+}
+
+// Close renderer streams first; keep the parent and pasted files alive until writers exit.
+app.on("will-quit", async event => {
+  if (quitDrainPending) return event.preventDefault();
+  if (!backendProc) return releaseDesktopResources();
+  event.preventDefault();
+  quitDrainPending = true;
+  let code = 1;
+  try {
+    code = await drainBackendForQuit(backendProc);
+  } catch (err) {
+    logMain(`[main] quit failed: ${err?.stack || err}`);
+    dialog.showErrorBox("xwechat 退出失败", err.message);
+  } finally {
+    releaseDesktopResources();
+    app.exit(code);
+  }
 });
 
-app.on("before-quit", () => {
+app.on("before-quit", event => {
+  if (quitDrainPending) return event.preventDefault();
+  isQuitting = true;
+  if (typeof powerSaveGuard !== "undefined") powerSaveGuard?.dispose();
+  const maintenance = appLockMaintenance || backendChange;
+  if (maintenance) {
+    event.preventDefault();
+    const finishQuit = () => setImmediate(() => app.quit());
+    void maintenance.then(finishQuit, finishQuit);
+    return;
+  }
+  if (typeof notificationSoundPlayer !== "undefined") notificationSoundPlayer?.stop();
+  chatNotifications?.stop();
   aiNotifications?.stop();
   aiDiagnostics?.stop();
-  isQuitting = true;
-  destroyTray();
-  stopBackend();
+  perfSampler?.stop({ quitting: true });
+  appLock?.dispose();
+  try {
+    windowManager?.dispose();
+  } finally {
+    trayManager?.destroy();
+  }
 });
 
 function handleStartupFailure(err) {
@@ -2561,7 +4448,7 @@ function handleStartupFailure(err) {
     logMain(`[main] fatal: ${err?.stack || String(err)}`);
     dialog.showErrorBox("xwechat 启动失败", `启动失败：${err?.stack || String(err)}`);
   } finally {
-    // The existing before-quit handler stops the backend and other services.
+    // Use the same shutdown path as a normal quit.
     app.quit();
   }
 }

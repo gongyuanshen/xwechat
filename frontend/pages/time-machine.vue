@@ -20,7 +20,7 @@
           </form>
           <p class="time-meta">仅显示当前账号的本地聊天，不包含公众号和隐藏会话。原文与图片保留出处，不会调用 AI。</p>
           <p v-if="applied" class="time-meta" :class="{ 'privacy-blur': privacyMode }">当前显示：{{ applied.name }} · {{ applied.mode === 'day' ? `${applied.day.slice(5).replace('-', ' 月 ')} 日的跨年记录` : `${applied.start} 至 ${applied.end}` }}。修改筛选后点击“开始回看”应用。</p>
-          <p v-if="catalog" class="time-meta">索引建立于 {{ new Date(catalog.built_at * 1000).toLocaleString('zh-CN') }}；日期按此电脑时区（{{ catalog.timezone }}）划分。<strong v-if="!catalog.up_to_date">源数据已有更新，点击“更新本地索引”后重新回看。</strong></p>
+          <p v-if="catalog" class="time-meta">索引建立于 {{ catalogBuiltAtText }}；日期按此电脑时区（{{ catalog.timezone }}）划分。<strong v-if="!catalog.up_to_date">源数据已有更新，点击“更新本地索引”后重新回看。</strong></p>
           <p v-if="notice" class="time-notice" role="status">{{ notice }}</p>
           <p v-if="error || navigationError" class="time-error" :class="{ 'privacy-blur': privacyMode }" role="alert">{{ error || navigationError }} <button type="button" class="time-button" @click="explore">重新回看</button></p>
           <p v-if="loading && !columns.length" class="time-state" role="status">正在读取年份与聊天目录…</p>
@@ -30,7 +30,7 @@
               <header class="time-year-heading"><h2>{{ column.year }}</h2><p>{{ column.start === column.end ? column.start.slice(5).replace('-', ' / ') : `${column.start} — ${column.end}` }}</p></header>
               <p v-if="column.missingDate" class="time-state">这一年没有 2 月 29 日。</p>
               <template v-else>
-                <TimeMachineMessage v-for="item in column.items" :key="`${item.username}:${item.id}`" :item="item" :image-url="attachments.contentUrl(selectedAccount, item)" :privacy="privacyMode" @locate="locate" />
+                <TimeMachineMessage v-for="item in column.items" :key="`${item.username}:${item.id}`" :item="item" :image-url="item.kind === 'image' ? attachments.contentUrl(selectedAccount, item) : ''" :privacy="privacyMode" @locate="locate" />
                 <p v-if="column.error" class="time-error" :class="{ 'privacy-blur': privacyMode }" role="alert">{{ column.error }} <button class="time-button" type="button" :disabled="column.loading" @click="loadColumn(column)">重试本页</button></p>
                 <p v-else-if="column.loading" class="time-state" role="status">正在读取聊天…</p>
                 <p v-else-if="column.loaded && !column.items.length" class="time-state">这些日子没有聊天记录。</p>
@@ -45,8 +45,12 @@
   </main>
 </template>
 
+<script>
+const CATALOG_BUILT_AT_FORMATTER = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+</script>
+
 <script setup>
-import { onMounted, ref, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { storeToRefs } from 'pinia';
 import { isNavigationFailure } from 'vue-router';
 import { useChatAccountsStore } from '~/stores/chatAccounts';
@@ -60,6 +64,11 @@ const accounts = useChatAccountsStore(), { selectedAccount } = storeToRefs(accou
 const { privacyMode } = storeToRefs(usePrivacyStore());
 const filters = ref({ mode: 'day', day: localDate(), start: localDate(), end: localDate(), username: '' });
 const { catalog, columns, applied, error, loading, refreshing, notice, explore, loadColumn, refreshIndex } = useTimeMachine(selectedAccount, filters);
+const catalogBuiltAtText = computed(() => {
+  if (!catalog.value) return '';
+  const dt = new Date(catalog.value.built_at * 1000);
+  return Number.isNaN(dt.getTime()) ? 'Invalid Date' : CATALOG_BUILT_AT_FORMATTER.format(dt);
+});
 const attachments = useAttachmentsApi(), navigation = useState('ai-navigation-target', () => null), navigationError = ref('');
 watch(selectedAccount, () => { navigationError.value = ''; });
 onMounted(() => accounts.ensureLoaded());
@@ -98,7 +107,7 @@ async function locate(item) {
 .time-notice { color: var(--chat-accent); font-size: 13px; }
 .time-state { padding: 24px 0; font-size: 13px; line-height: 1.7; color: var(--wx-text-muted); }
 .time-years { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(290px, 1fr); gap: 24px; overflow-x: auto; align-items: start; padding-bottom: 12px; }
-.time-year { min-width: 0; }
+.time-year { min-width: 0; content-visibility: auto; contain-intrinsic-size: auto 900px; }
 .time-year-heading { display: flex; align-items: baseline; gap: 14px; padding: 18px 0 12px; border-bottom: 2px solid var(--chat-input-border); }
 .time-year-heading h2 { margin: 0; color: var(--chat-accent); font-size: 30px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .time-year-heading p { margin: 0; color: var(--wx-text-muted); font-size: 12px; }

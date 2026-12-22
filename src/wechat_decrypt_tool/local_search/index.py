@@ -34,6 +34,17 @@ def retrieval_text(message):
     return '\n'.join((original, f'[{labels[method]}]', extracted)).strip()
 
 
+def load_vectors(db):
+    import sqlite_vec
+    if not hasattr(db, 'enable_load_extension'):
+        raise RuntimeError('当前 Python 的 SQLite 不支持本地检索扩展，请使用应用内置后端或 uv 管理的 Python 3.11')
+    try:
+        db.enable_load_extension(True)
+        sqlite_vec.load(db)
+    finally:
+        db.enable_load_extension(False)
+
+
 class SemanticIndex:
     def __init__(self, path):
         self.path = Path(path)
@@ -63,17 +74,10 @@ class SemanticIndex:
 
     @contextmanager
     def connection(self):
-        import sqlite_vec
         db = sqlite3.connect(self.path, timeout=30)
         db.row_factory = sqlite3.Row
         try:
-            if not hasattr(db, 'enable_load_extension'):
-                raise RuntimeError('当前 Python 的 SQLite 不支持本地检索扩展，请使用应用内置后端或 uv 管理的 Python 3.11')
-            try:
-                db.enable_load_extension(True)
-                sqlite_vec.load(db)
-            finally:
-                db.enable_load_extension(False)
+            load_vectors(db)
             db.execute('PRAGMA journal_mode=WAL')
             with db: yield db
         except Exception as error:

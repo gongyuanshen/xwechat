@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from typing import Literal
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .compaction_policy import CompactionPolicy
 
 
@@ -18,6 +18,7 @@ class ModelOverrides(BaseModel):
 
 
 class ProviderInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=80)
     provider: Literal[
         "deepseek", "xiaomi", "claude", "kimi", "openai", "gemini", "qwen", "zhipu",
@@ -27,18 +28,25 @@ class ProviderInput(BaseModel):
     base_url: str = Field(min_length=1, max_length=2048)
     api_key: str | None = Field(default=None, max_length=4096)
     model: str = Field(min_length=1, max_length=200)
+    saved_models: list[str] = Field(default_factory=list, max_length=200)
+    catalog_id: str | None = Field(default=None, pattern='^[a-f0-9]{32}$')
+    manual_model: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def validate_models(self):
+        ids = [self.model, *self.saved_models]
+        if len(set(ids)) != len(ids) or any(not 0 < len(m) <= 200 or m.strip() != m for m in ids):
+            raise ValueError('请保存有效且不重复的模型 ID')
+        return self
+
     vision: bool = False
     context_window: int | None = Field(default=None, ge=4096, le=10000000)
     model_overrides: ModelOverrides = Field(default_factory=ModelOverrides)
     compaction_policy: CompactionPolicy = Field(default_factory=CompactionPolicy)
 
 
-class Defaults(BaseModel):
-    text: str = ""
-    vision: str = ""
-
-
 class ModelListInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     # 拉取模型不要求先填写配置名称和模型名称。
     provider: str = ''
     base_url: str = Field(min_length=1, max_length=2048)
@@ -48,6 +56,7 @@ class ModelListInput(BaseModel):
 
 
 class MessageRange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     mode: Literal["count", "hours", "dates", "since"] = "count"
     count: int = Field(default=100, ge=1, le=100000)
     hours: float = Field(default=24, gt=0, le=87600)
@@ -62,11 +71,17 @@ class MessageRange(BaseModel):
 
 
 class TaskInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     account: str = Field(min_length=1)
     conversations: list[str] = Field(min_length=1, max_length=200)
     range: MessageRange = Field(default_factory=MessageRange)
     profile_id: str = ""
+    model_id: str = Field("", max_length=200)
+    profile_revision: int | None = Field(None, gt=0)
     vision_profile_id: str = ""
+    vision_model_id: str = Field("", max_length=200)
+    vision_profile_revision: int | None = Field(None, gt=0)
+    routing_version: int | None = Field(None, ge=0)
     media: bool = True
     max_attachment_mb: int = Field(default=20, ge=1, le=200)
     notify: bool = True
@@ -74,6 +89,13 @@ class TaskInput(BaseModel):
 
     @model_validator(mode="after")
     def unique_conversations(self):
+        for prefix in ("", "vision_"):
+            ref = (getattr(self, prefix + "profile_id"), getattr(self, prefix + "model_id"),
+                   getattr(self, prefix + "profile_revision"))
+            if any(ref) and not all(ref):
+                raise ValueError("请重新选择已保存的服务、模型和版本")
+        if not self.media and self.vision_profile_id:
+            raise ValueError("未启用附件时不能指定视觉模型")
         self.conversations = list(dict.fromkeys(x.strip() for x in self.conversations if x.strip()))
         if not self.conversations:
             raise ValueError("请选择会话")
@@ -81,6 +103,10 @@ class TaskInput(BaseModel):
 
 
 class RuleInput(TaskInput):
+    proof: str = ""
+    resume: list[str] = Field(default_factory=list)
+    revision: int = Field(0, ge=0)
+    authorize_plan: bool = Field(False, strict=True)
     name: str = Field(min_length=1, max_length=100)
     kind: Literal["summary", "alert"] = "summary"
     trigger: Literal["interval", "daily", "count"] = "interval"
@@ -105,10 +131,11 @@ class Point(BaseModel):
 
 
 class Summary(BaseModel):
+    # Like MinutesSummary, extract assignments before decisions in constrained decoding.
     overview: str
-    topics: list[Point] = Field(default_factory=list)
-    conclusions: list[Point] = Field(default_factory=list)
-    todos: list[Point] = Field(default_factory=list)
+    todos: list[Point] = Field(default_factory=list, description="明确交办或承诺要做的工作")
+    conclusions: list[Point] = Field(default_factory=list, description="已确认的决定或安排，不含待办")
+    topics: list[Point] = Field(default_factory=list, description="讨论主题或未决问题")
 
 
 class Match(BaseModel):

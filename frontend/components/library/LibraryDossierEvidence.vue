@@ -21,9 +21,11 @@
         :citations="item.report.citations" :references="item.report.references" @locate="$emit('locate', $event)" />
     </template>
     <p v-if="item.kind === 'attachment'" :class="{ 'privacy-blur': privacyMode }">{{ item.attachment.name }} · {{ item.attachment.preservation_note }}</p>
-    <p v-if="item.source" class="source" :class="{ 'privacy-blur': privacyMode }">来源会话：{{ item.source.username }}<template v-if="item.source.sender"> · {{ item.source.sender }}</template></p>
+    <p v-if="item.kind === 'favorite' && item.source" class="source" :class="{ 'privacy-blur': privacyMode }">来源：微信收藏 · {{ item.source.type_label || '收藏' }}（{{ item.source.favorite_id || item.source.anchor }}）<template v-if="item.source.sender"> · {{ item.source.sender }}</template></p>
+    <p v-else-if="item.kind === 'biz' && item.source" class="source" :class="{ 'privacy-blur': privacyMode }">来源公众号：{{ item.source.biz_name || item.source.sender || item.source.username }}<template v-if="item.source.url"> · {{ item.source.url }}</template></p>
+    <p v-else-if="item.source" class="source" :class="{ 'privacy-blur': privacyMode }">来源会话：{{ item.source.username }}<template v-if="item.source.sender"> · {{ item.source.sender }}</template></p>
     <div class="evidence-actions">
-      <button v-if="item.source?.username && item.source?.anchor" type="button" @click="$emit('locate', item.source)">打开原消息</button>
+      <button v-if="chatLocateTarget" type="button" @click="$emit('locate', chatLocateTarget)">打开原消息</button>
       <button v-if="item.kind === 'attachment'" :disabled="busy" type="button" @click="$emit('download', { item, versionId })">下载附件副本</button>
     </div>
   </details>
@@ -34,7 +36,18 @@ import { computed } from 'vue';
 import AgentAnswer from '~/components/chat/AgentAnswer.vue';
 const props = defineProps({ item: { type: Object, required: true }, privacyMode: Boolean, expanded: Boolean, busy: Boolean, versionId: String });
 defineEmits(['locate', 'download']);
-const kindLabel = computed(() => ({ message: '聊天原文', report: 'AI 报告', attachment: '附件副本', extracted_text: '识别/提取文字' })[props.item.kind]);
+const kindLabel = computed(() => ({ message: '聊天原文', report: 'AI 报告', attachment: '附件副本', extracted_text: '识别/提取文字', favorite: '微信收藏', biz: '公众号 / 服务号' })[props.item.kind] || '资料');
+const chatLocateTarget = computed(() => {
+  const source = props.item?.source;
+  if (!source || typeof source !== 'object') return null;
+  const anchor = String(source.anchor || '').trim();
+  const lower = anchor.toLowerCase();
+  if (lower.startsWith('favorite:') || lower.startsWith('biz:') || source.source_kind === 'favorite' || source.source_kind === 'biz') {
+    const oc = source.original_chat;
+    return oc && typeof oc === 'object' && oc.username && oc.anchor ? { username: oc.username, anchor: oc.anchor } : null;
+  }
+  return source.username && anchor ? source : null;
+});
 </script>
 
 <style scoped>

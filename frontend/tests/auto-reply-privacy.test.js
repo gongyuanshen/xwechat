@@ -16,6 +16,7 @@ const status = { account: 'fixture-account', state: 'off', sessions: [{ session_
 const attempt = { id: 'fixture-attempt', account: 'fixture-account', session_id: session.session_id, target_name: session.target_name,
   draft: 'Fixture private reply', messages: [{ sender: 'Fixture sender', content: 'Fixture private trigger' }],
   evidence: { text: 'Fixture private receipt' }, error: failure, model: { profile_id: 'fixture-local' },
+  segments: [{ confirmation: 'server_accepted', server_message_id: 'fixture-private-server-id' }],
   status: 'needs_review', created_at: 100, submission_count: 1 }
 let wrapper, request, privacy
 const masked = node => !!node.element.closest('.privacy-blur')
@@ -38,18 +39,38 @@ afterEach(() => { wrapper?.unmount(); wrapper = null; vi.useRealTimers(); vi.uns
 it('protects reply records and account confirmation while keeping status and actions readable', async () => {
   wrapper = mount(AutoReplySettings, { props: { account: 'fixture-account', api: { request } }, global: { stubs: { AgentModelPicker: true } } })
   await flushPromises()
-  for (const selector of ['.ar-account p', '.ar-consent strong', '.ar-configuration textarea', '.ar-record-heading strong', '.ar-draft', '.ar-records .ar-warning', '.ar-records pre', '.ar-records dd:last-child']) {
+  for (const selector of ['.ar-account p', '.ar-consent strong', '.ar-configuration textarea', '.ar-record-heading strong', '.ar-draft', '.ar-records .ar-warning', '.ar-records pre', '[data-testid="auto-reply-batch-evidence"]']) {
     expect(wrapper.find(selector).exists(), selector).toBe(true)
     expect(masked(wrapper.find(selector)), selector).toBe(true)
   }
   expect(masked(wrapper.find('[data-testid=auto-reply-state]'))).toBe(false)
   expect(wrapper.findAll('button').every(node => !masked(node))).toBe(true)
   expect(masked(wrapper.find('.ar-records dd'))).toBe(false)
+  expect(masked(wrapper.get('[data-testid="auto-reply-segment-evidence"]'))).toBe(false)
+  expect(wrapper.get('[data-testid="auto-reply-segment-evidence"]').text()).toContain('服务端已受理')
+  expect(wrapper.html()).not.toContain('fixture-private-server-id')
   privacy.set(false)
   await flushPromises()
   expect(wrapper.findAll('.privacy-blur')).toHaveLength(0)
   expect(wrapper.find('.ar-draft').text()).toBe(attempt.draft)
   expect(request.mock.calls.every(([, options]) => !options?.method)).toBe(true)
+})
+
+it('removes the approval preview and trigger text from the DOM in privacy mode', async () => {
+  const original = request.getMockImplementation()
+  const pending = { ...attempt, status: 'awaiting_approval', submission_count: 0, assisted: true,
+    messages: [{ text: 'Private approval input' }], draft_digest: 'd'.repeat(64), draft_review: { issues: ['fact'] } }
+  request.mockImplementation(async path => path.startsWith('/auto-reply/history?')
+    ? { items: [pending], total: 1, page: 1, page_size: 5 } : original(path))
+  privacy.set(false)
+  wrapper = mount(AutoReplySettings, { props: { api: { request } }, global: { stubs: { AgentModelPicker: true } } })
+  await flushPromises()
+  expect(wrapper.text()).toContain(pending.draft)
+  privacy.set(true)
+  await flushPromises()
+  expect(wrapper.html()).not.toContain(pending.draft)
+  expect(wrapper.html()).not.toContain(pending.messages[0].text)
+  expect(wrapper.find('.ar-review button').element.disabled).toBe(true)
 })
 
 it('protects actual teleported account and session options, searches and selected names', async () => {
@@ -93,4 +114,133 @@ it('protects toolbar error content and its native tooltip without hiding the swi
   privacy.set(false); await flushPromises()
   expect(masked(error)).toBe(false)
   expect(error.attributes('title')).toContain(failure.detail)
+})
+
+function mockDocumentVisibility(initialState = 'visible') {
+  let current = initialState
+  const descriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+  Object.defineProperty(document, 'visibilityState', {
+    configurable: true,
+    get: () => current,
+  })
+  return {
+    set(nextState, { dispatch = true } = {}) {
+      current = nextState
+      if (dispatch) document.dispatchEvent(new Event('visibilitychange'))
+    },
+    restore() {
+      if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor)
+      else delete document.visibilityState
+    },
+  }
+}
+
+it('pauses AutoReplyControl polling while hidden and refreshes immediately upon becoming visible', async () => {
+  const visibility = mockDocumentVisibility('visible')
+  let setLocked
+  vi.stubGlobal('wechatDesktop', {
+    onAppLockChanged: cb => { setLocked = cb; return vi.fn() },
+    onBackendChanging: () => vi.fn(),
+  })
+  try {
+    wrapper = mount(AutoReplyControl, {
+      props: { account: 'fixture-account', sessionId: session.session_id, targetName: session.target_name, api: { request } },
+    })
+    await flushPromises()
+    expect(request).toHaveBeenCalledTimes(2)
+
+    visibility.set('hidden')
+    await vi.advanceTimersByTimeAsync(30_000)
+    await flushPromises()
+    expect(request).toHaveBeenCalledTimes(2)
+
+    visibility.set('visible')
+    await flushPromises()
+    expect(request).toHaveBeenCalledTimes(4)
+
+    await vi.advanceTimersByTimeAsync(5_000)
+    await flushPromises()
+    expect(request).toHaveBeenCalledTimes(6)
+
+    // Locked state must block resume refresh when returning to visible
+    setLocked(true)
+    visibility.set('hidden')
+    await vi.advanceTimersByTimeAsync(15_000)
+    visibility.set('visible')
+    await flushPromises()
+    expect(request).toHaveBeenCalledTimes(6)
+
+    // Unmount detaches visibility listener and timers
+    setLocked(false)
+    await flushPromises()
+    const beforeUnmount = request.mock.calls.length
+    wrapper.unmount()
+    wrapper = null
+    visibility.set('hidden')
+    visibility.set('visible')
+    await vi.advanceTimersByTimeAsync(15_000)
+    await flushPromises()
+    expect(request).toHaveBeenCalledTimes(beforeUnmount)
+  } finally {
+    visibility.restore()
+  }
+})
+
+it('pauses AutoReplySettings polling while hidden and refreshes immediately upon becoming visible', async () => {
+  const visibility = mockDocumentVisibility('visible')
+  try {
+    wrapper = mount(AutoReplySettings, {
+      props: { account: 'fixture-account', api: { request } },
+      global: { stubs: { AgentModelPicker: true } },
+    })
+    await flushPromises()
+    const afterInitial = request.mock.calls.length
+
+    visibility.set('hidden')
+    await vi.advanceTimersByTimeAsync(30_000)
+    await flushPromises()
+    expect(request).toHaveBeenCalledTimes(afterInitial)
+
+    visibility.set('visible')
+    await flushPromises()
+    const afterResume = request.mock.calls.length
+    expect(afterResume).toBeGreaterThan(afterInitial)
+    expect(request.mock.calls.slice(afterInitial).some(([path]) => path.startsWith('/auto-reply/status?'))).toBe(true)
+
+    wrapper.unmount()
+    wrapper = null
+    visibility.set('hidden')
+    visibility.set('visible')
+    await vi.advanceTimersByTimeAsync(15_000)
+    await flushPromises()
+    expect(request).toHaveBeenCalledTimes(afterResume)
+  } finally {
+    visibility.restore()
+  }
+})
+
+it('blurs catchup pause error details and disables reset-baseline buttons in privacy mode', async () => {
+  const original = request.getMockImplementation()
+  request.mockImplementation(async path => path.startsWith('/auto-reply/status?')
+    ? {
+        account: 'fixture-account',
+        state: 'off',
+        sessions: [{
+          session_id: session.session_id,
+          status: 'paused',
+          error: failure,
+          catchup: { pending: true, start: 123, end: null, confirmed: ['s:1'] },
+        }],
+        error: null,
+      }
+    : original(path))
+  wrapper = mount(AutoReplySettings, { props: { account: 'fixture-account', api: { request } }, global: { stubs: { AgentModelPicker: true } } })
+  await flushPromises()
+  const catchupCard = wrapper.find('.ar-history .ar-review')
+  expect(masked(catchupCard.find('.ar-warning'))).toBe(true)
+  expect(catchupCard.findAll('button').every(node => !masked(node) && node.element.disabled)).toBe(true)
+  privacy.set(false)
+  await flushPromises()
+  expect(masked(catchupCard.find('.ar-warning'))).toBe(false)
+  expect(catchupCard.find('[data-testid="catchup-reset-baseline"]').element.disabled).toBe(false)
 })

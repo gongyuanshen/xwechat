@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import ApplicationBackupSettings from '../components/ApplicationBackupSettings.vue';
 import LibraryPage from '../pages/library.vue';
 import { useApplicationAccountsStore } from '../stores/applicationAccounts';
+import { appDialog } from '~/composables/useAppDialog';
 
 const state = vi.hoisted(() => ({ chat:null, api:null }));
 vi.mock('~/stores/chatAccounts', () => ({ useChatAccountsStore: () => state.chat }));
@@ -27,7 +28,7 @@ it('changing only the export account never changes the real application store or
   expect(library.get('textarea').element.value).toBe('未保存的本机备注');
   const input=backup.get('input[type="file"]'); Object.defineProperty(input.element,'files',{value:[new File(['zip'],'backup.zip')]}); await input.trigger('change');
   await backup.findAll('button').find(button=>button.text()==='恢复缺失资料，保留本机版本').trigger('click'); await flushPromises();
-  const confirm=vi.spyOn(window,'confirm').mockReturnValue(false);
+  const confirm=vi.spyOn(appDialog,'confirm').mockResolvedValue(false);
   await backup.findAll('button').find(button=>button.text()==='查看资料').trigger('click'); await flushPromises();
   expect(confirm).toHaveBeenCalledTimes(1); expect(useApplicationAccountsStore().selectedAccount).toBe('a');
   expect(library.get('textarea').element.value).toBe('未保存的本机备注'); expect(navigateTo).not.toHaveBeenCalled();

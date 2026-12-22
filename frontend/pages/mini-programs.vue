@@ -75,32 +75,32 @@
             </div>
           </div>
           <div v-else class="mini-index">
-            <article v-for="(item, index) in items" :key="item.userName || index" class="mini-entry">
+            <article v-for="row in displayRows" :key="row.key" class="mini-entry">
               <div class="mini-entry__icon">
                 <img
-                  v-if="item.brandIconUrl && !iconBroken[miniIconKey(item)]"
-                  :src="item.brandIconUrl"
-                  :alt="`${displayTitle(item)}图标`"
+                  v-if="row.brandIconUrl && !iconBroken[row.iconKey]"
+                  :src="row.brandIconUrl"
+                  :alt="`${row.title}图标`"
                   loading="lazy"
                   decoding="async"
                   referrerpolicy="no-referrer"
-                  @error="markMiniIconBroken(item)"
+                  @error="markMiniIconBrokenKey(row.iconKey)"
                 />
                 <i v-else class="fa-solid fa-cube" aria-hidden="true"></i>
               </div>
               <div class="mini-entry__content" :class="{ 'privacy-blur': privacyMode }">
                 <div class="mini-entry__head">
-                  <div class="mini-entry__title">{{ displayTitle(item) }}</div>
-                  <time class="mini-entry__time">{{ item.lastUpdateText || '时间未记录' }}</time>
+                  <div class="mini-entry__title">{{ row.title }}</div>
+                  <time class="mini-entry__time">{{ row.lastUpdateText }}</time>
                 </div>
-                <p v-if="registerSummary(item)" class="mini-entry__summary">{{ registerSummary(item) }}</p>
-                <div v-if="categoryTags(item).length || secondaryTitles(item).length" class="mini-entry__meta">
-                  <div v-if="categoryTags(item).length" class="mini-entry__meta-line">
+                <p v-if="row.summary" class="mini-entry__summary">{{ row.summary }}</p>
+                <div v-if="row.categoriesText || row.secondaryText" class="mini-entry__meta">
+                  <div v-if="row.categoriesText" class="mini-entry__meta-line">
                     <i class="fa-solid fa-tag" aria-hidden="true"></i>
-                    <span>{{ categoryTags(item).join(' · ') }}</span>
+                    <span>{{ row.categoriesText }}</span>
                   </div>
-                  <div v-if="secondaryTitles(item).length" class="mini-entry__meta-line mini-entry__meta-line--plain">
-                    <span>{{ secondaryTitles(item).join(' · ') }}</span>
+                  <div v-if="row.secondaryText" class="mini-entry__meta-line mini-entry__meta-line--plain">
+                    <span>{{ row.secondaryText }}</span>
                   </div>
                 </div>
               </div>
@@ -115,7 +115,8 @@
       </main>
     </div>
     <RecordExportDialog
-      :open="exportDialogOpen"
+      v-if="exportDialogOpen"
+      :open="true"
       dataset="mini-programs"
       title="小程序"
       :account="selectedAccount || ''"
@@ -126,9 +127,15 @@
 </template>
 
 <script setup>
+import { computed, reactive, ref } from 'vue'
 import { storeToRefs } from 'pinia'
+import { useAccountRecordList } from '~/composables/useAccountRecordList'
+import { useDesktopSuspended } from '~/composables/useDesktopSuspended'
 import { useChatAccountsStore } from '~/stores/chatAccounts'
 import { usePrivacyStore } from '~/stores/privacy'
+import { defineNamedAsyncComponent } from '~/utils/asyncComponent'
+
+const RecordExportDialog = defineNamedAsyncComponent('RecordExportDialog', () => import('~/components/RecordExportDialog.vue'))
 
 useHead({ title: '小程序 - xwechat' })
 
@@ -137,18 +144,38 @@ const chatAccounts = useChatAccountsStore()
 const { selectedAccount } = storeToRefs(chatAccounts)
 const privacyStore = usePrivacyStore()
 const { privacyMode } = storeToRefs(privacyStore)
+const isSuspended = useDesktopSuspended()
 
-const keyword = ref('')
-const items = ref([])
-const total = ref(0)
-const hasMore = ref(false)
-const loading = ref(false)
-const error = ref('')
 const exportDialogOpen = ref(false)
-const PAGE_SIZE = 80
-let requestId = 0
-let keywordTimer = null
 const iconBroken = reactive({})
+
+const {
+  keyword,
+  items,
+  total,
+  hasMore,
+  loading,
+  error,
+  loadItems,
+} = useAccountRecordList({
+  api,
+  chatAccounts,
+  selectedAccount,
+  privacyStore,
+  isSuspended,
+  pageSize: 80,
+  fetchPage: ({ account, q, limit, offset, signal }) => api.listMiniPrograms({
+    account,
+    q,
+    limit,
+    offset,
+    signal,
+  }),
+  onClearPageState: () => {
+    exportDialogOpen.value = false
+  },
+  loadErrorMessage: '加载小程序数据失败',
+})
 
 const entryTitles = (item) => {
   const titles = Array.isArray(item?.titles) ? item.titles : []
@@ -189,71 +216,29 @@ const categoryTags = (item) => {
     .filter(Boolean)
 }
 
-const miniIconKey = (item) => `${selectedAccount.value || ''}::${item?.userName || item?.brandIconUrl || ''}`
-
-const markMiniIconBroken = (item) => {
-  const key = miniIconKey(item)
+const markMiniIconBrokenKey = (key) => {
   if (key) iconBroken[key] = true
 }
 
-const resetItems = () => {
-  items.value = []
-  total.value = 0
-  hasMore.value = false
-  error.value = ''
-}
-
-const loadItems = async (options = {}) => {
-  await chatAccounts.ensureLoaded()
-  if (!selectedAccount.value) {
-    requestId += 1
-    resetItems()
-    error.value = '未找到可用账号，先完成检测或导入。'
-    return
-  }
-
-  const append = !!options.append
-  const rid = ++requestId
-  loading.value = true
-  error.value = ''
-  try {
-    const resp = await api.listMiniPrograms({
-      account: selectedAccount.value,
-      q: keyword.value || '',
-      limit: PAGE_SIZE,
-      offset: append ? items.value.length : 0,
-    })
-    if (rid !== requestId) return
-    const next = Array.isArray(resp?.items) ? resp.items : []
-    items.value = append ? [...items.value, ...next] : next
-    total.value = Number(resp?.total || 0)
-    hasMore.value = !!resp?.hasMore
-  } catch (e) {
-    if (rid === requestId) {
-      if (!append) items.value = []
-      total.value = append ? total.value : 0
-      hasMore.value = false
-      error.value = e?.message || '加载小程序数据失败'
+const displayRows = computed(() => {
+  const accountPrefix = `${selectedAccount.value || ''}::`
+  return items.value.map((item, index) => {
+    const titles = entryTitles(item)
+    const registerBody = String(item?.summary?.registerBody || '').trim()
+    const title = titles[0] || registerBody || '未命名小程序'
+    const secondary = titles.filter((entry) => entry !== title)
+    const summary = registerBody && registerBody !== title ? registerBody : ''
+    const categories = categoryTags(item)
+    return {
+      key: item.userName || index,
+      title,
+      summary,
+      categoriesText: categories.join(' · '),
+      secondaryText: secondary.join(' · '),
+      iconKey: `${accountPrefix}${item?.userName || item?.brandIconUrl || ''}`,
+      brandIconUrl: item.brandIconUrl || '',
+      lastUpdateText: item.lastUpdateText || '时间未记录',
     }
-  } finally {
-    if (rid === requestId) loading.value = false
-  }
-}
-
-watch(keyword, () => {
-  if (keywordTimer) clearTimeout(keywordTimer)
-  keywordTimer = setTimeout(() => { void loadItems() }, 250)
-})
-
-watch(() => selectedAccount.value, () => { void loadItems() })
-
-onMounted(async () => {
-  privacyStore.init()
-  await chatAccounts.ensureLoaded()
-  await loadItems()
-})
-
-onBeforeUnmount(() => {
-  if (keywordTimer) clearTimeout(keywordTimer)
+  })
 })
 </script>

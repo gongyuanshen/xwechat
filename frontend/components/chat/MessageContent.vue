@@ -28,7 +28,7 @@
                       <span>微信电脑版</span>
                     </div>
                   </div>
-                  <ImageGroupStack
+                  <AsyncImageGroupStack
                     v-else-if="message.renderType === 'image' && message.imageGroupCollapsed"
                     :message="message"
                     :state="state"
@@ -42,7 +42,7 @@
                     :data-image-group-key="message.imageGroupKey || undefined"
                     :data-image-group-item-index="message.imageGroupExpanded ? message.imageGroupItemIndex : undefined"
                     :data-image-group-message-id="message.imageGroupExpanded ? message.id : undefined"
-                    @click="message.imageUrl && openImagePreview(message.imageUrl)"
+                    @click="message.imageUrl && openImagePreview(message.imageUrl, null, 'image', message.id)"
                     @contextmenu="openMediaContextMenu($event, message, 'image')"
                   >
                       <img
@@ -53,7 +53,7 @@
                         loading="lazy"
                         decoding="async"
                         fetchpriority="low"
-                        v-chat-media-perf="{ kind: 'message-image', meta: { conversation: selectedContact?.username || '', messageId: message.id, serverId: message.serverIdStr || '', imageMd5: message.imageMd5 || '', imageFileId: message.imageFileId || '' } }"
+                        v-chat-media-perf="'message-image'"
                         @error="onMessageImageRenderError(message)"
                       >
                       <div v-else-if="message.imageUrl" class="wechat-media-placeholder wechat-media-placeholder--image">
@@ -61,7 +61,7 @@
                         <span>图片未缓存</span>
                       </div>
                       <div v-else class="px-3 py-1.5 text-[13px] max-w-sm relative msg-bubble whitespace-pre-wrap break-words leading-relaxed"
-                        :class="message.isSent ? 'bg-[#95EC69] text-black bubble-tail-r' : 'bg-white text-gray-800 bubble-tail-l'">
+                        :class="message.isSent ? 'bubble-tail-r' : 'bubble-tail-l'">
                         {{ message.content }}
                       </div>
                     </div>
@@ -111,7 +111,7 @@
                         loading="lazy"
                         decoding="async"
                         fetchpriority="low"
-                        v-chat-media-perf="{ kind: 'message-video-thumb', meta: { conversation: selectedContact?.username || '', messageId: message.id, serverId: message.serverIdStr || '', videoThumbMd5: message.videoThumbMd5 || '', videoThumbFileId: message.videoThumbFileId || '' } }"
+                        v-chat-media-perf="'message-video-thumb'"
                         @error="onMessageVideoThumbRenderError(message)"
                       >
                       <div v-else-if="message.videoThumbUrl" class="wechat-media-placeholder wechat-media-placeholder--video">
@@ -119,7 +119,7 @@
                         <span>视频未缓存</span>
                       </div>
                       <div v-else class="px-3 py-1.5 text-[13px] relative msg-bubble whitespace-pre-wrap break-words leading-relaxed"
-                        :class="message.isSent ? 'bg-[#95EC69] text-black bubble-tail-r' : 'bg-white text-gray-800 bubble-tail-l'">
+                        :class="message.isSent ? 'bubble-tail-r' : 'bubble-tail-l'">
                         {{ message.content }}
                       </div>
                       <button
@@ -274,7 +274,7 @@
                       <span role="status">表情加载失败</span>
                     </div>
                     <div v-else class="px-3 py-1.5 text-[13px] max-w-sm relative msg-bubble whitespace-pre-wrap break-words leading-relaxed"
-                      :class="message.isSent ? 'bg-[#95EC69] text-black bubble-tail-r' : 'bg-white text-gray-800 bubble-tail-l'">
+                      :class="message.isSent ? 'bubble-tail-r' : 'bubble-tail-l'">
                       {{ message.content }}
                     </div>
                     <button
@@ -287,11 +287,17 @@
                       {{ message._emojiDownloading ? '下载中...' : (message._emojiRenderError ? '下载并重试' : (message._emojiDownloaded ? '已下载' : '下载')) }}
                     </button>
                   </div>
-                  <template v-else-if="message.renderType === 'quote'">
+                  <div
+                    v-else-if="message.renderType === 'quote'"
+                    class="wechat-quote-stack flex flex-col gap-[5px]"
+                    :class="message.isSent ? 'items-end' : 'items-start'"
+                    :data-quote-layout="resolvedQuoteLayout"
+                  >
                     <div
+                      v-if="resolvedQuoteLayout !== 'quote-top'"
                       class="px-3 py-1.5 text-[13px] max-w-sm relative msg-bubble whitespace-pre-wrap break-words leading-relaxed"
-                      :class="message.isSent ? 'bg-[#95EC69] text-black bubble-tail-r' : 'bg-white text-gray-800 bubble-tail-l'">
-                      <span v-for="(seg, idx) in parseMessageTextSegments(message)" :key="idx">
+                      :class="message.isSent ? 'bubble-tail-r' : 'bubble-tail-l'">
+                      <span v-for="(seg, idx) in quoteTextSegments" :key="idx">
                         <span v-if="seg.type === 'text'">{{ seg.content }}</span>
                         <a
                           v-else-if="seg.type === 'link'"
@@ -312,7 +318,8 @@
                     </div>
                       <div
                         v-if="message.quoteTitle || message.quoteContent"
-                       class="wechat-quote-preview mt-[5px] px-2 text-xs rounded max-w-[404px] max-h-[65px] overflow-hidden flex items-start">
+                       :class="{ 'privacy-blur': privacyMode }"
+                       class="wechat-quote-preview quote-well px-2 text-xs max-w-[404px] max-h-[65px] overflow-hidden flex items-start">
                        <div class="py-2 min-w-0 flex-1">
                          <div v-if="isQuotedVoice(message)" class="flex items-center gap-1 min-w-0">
                            <span v-if="message.quoteTitle" class="truncate flex-shrink-0">{{ message.quoteTitle }}:</span>
@@ -382,7 +389,7 @@
                             decoding="async"
                             fetchpriority="low"
                             referrerpolicy="no-referrer"
-                            v-chat-media-perf="{ kind: 'quote-thumb', meta: { conversation: selectedContact?.username || '', messageId: message.id, quoteServerId: message.quoteServerId || '' } }"
+                            v-chat-media-perf="'quote-thumb'"
                            @error="onQuoteThumbError(message)"
                          />
                        </div>
@@ -398,12 +405,35 @@
                             loading="lazy"
                             decoding="async"
                             fetchpriority="low"
-                            v-chat-media-perf="{ kind: 'quote-image', meta: { conversation: selectedContact?.username || '', messageId: message.id, quoteServerId: message.quoteServerId || '' } }"
+                            v-chat-media-perf="'quote-image'"
                            @error="onQuoteImageError(message)"
                          />
                        </div>
                      </div>
-                   </template>
+                    <div
+                      v-if="resolvedQuoteLayout === 'quote-top'"
+                      class="px-3 py-1.5 text-[13px] max-w-sm relative msg-bubble whitespace-pre-wrap break-words leading-relaxed"
+                      :class="message.isSent ? 'bubble-tail-r' : 'bubble-tail-l'">
+                      <span v-for="(seg, idx) in quoteTextSegments" :key="idx">
+                        <span v-if="seg.type === 'text'">{{ seg.content }}</span>
+                        <a
+                          v-else-if="seg.type === 'link'"
+                          class="chat-message-link"
+                          :href="seg.url"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          @click.prevent.stop="openMessageUrl(seg.url)"
+                        >{{ seg.content }}</a>
+                        <span
+                          v-else-if="seg.type === 'mention'"
+                          class="chat-mention"
+                          @mouseenter="handleMentionMouseEnter(message, seg.user)"
+                          @mouseleave="handleMentionMouseLeave"
+                        >{{ seg.content }}</span>
+                        <img v-else :src="seg.emojiSrc" :alt="seg.content" class="inline-block w-[1.25em] h-[1.25em] align-text-bottom mx-px" loading="lazy" decoding="async">
+                      </span>
+                    </div>
+                   </div>
                   <!-- 合并转发聊天记录（Chat History） -->
                   <div
                     v-else-if="message.renderType === 'chatHistory'"
@@ -413,9 +443,9 @@
                   >
                     <div class="wechat-chat-history-body">
                       <div class="wechat-chat-history-title">{{ message.title || '聊天记录' }}</div>
-                      <div class="wechat-chat-history-preview" v-if="getChatHistoryPreviewLines(message).length">
+                      <div class="wechat-chat-history-preview" v-if="chatHistoryPreviewLines.length">
                         <div
-                          v-for="(line, idx) in getChatHistoryPreviewLines(message)"
+                          v-for="(line, idx) in chatHistoryPreviewLines"
                           :key="idx"
                           class="wechat-chat-history-line"
                         >
@@ -460,13 +490,13 @@
                     </div>
                   </div>
                   <div v-else-if="message.renderType === 'location'" class="max-w-sm">
-                    <ChatLocationCard :message="message" />
+                    <AsyncChatLocationCard :message="message" />
                   </div>
                   <!-- 文本消息 -->
                   <div v-else-if="message.renderType === 'text'"
                     class="px-3 py-1.5 text-[13px] max-w-sm relative msg-bubble whitespace-pre-wrap break-words leading-relaxed"
-                    :class="message.isSent ? 'bg-[#95EC69] text-black bubble-tail-r' : 'bg-white text-gray-800 bubble-tail-l'">
-                    <span v-for="(seg, idx) in parseMessageTextSegments(message)" :key="idx">
+                    :class="message.isSent ? 'bubble-tail-r' : 'bubble-tail-l'">
+                    <span v-for="(seg, idx) in displayedTextSegments" :key="idx">
                       <span v-if="seg.type === 'text'">{{ seg.content }}</span>
                       <a
                         v-else-if="seg.type === 'link'"
@@ -482,25 +512,43 @@
                         @mouseenter="handleMentionMouseEnter(message, seg.user)"
                         @mouseleave="handleMentionMouseLeave"
                       >{{ seg.content }}</span>
-                      <img v-else :src="seg.emojiSrc" :alt="seg.content" class="inline-block w-[1.25em] h-[1.25em] align-text-bottom mx-px">
+                      <img v-else :src="seg.emojiSrc" :alt="seg.content" class="inline-block w-[1.25em] h-[1.25em] align-text-bottom mx-px" loading="lazy" decoding="async">
                     </span>
+                    <div v-if="solitaireThresholdError && message.content?.trimStart().startsWith('#接龙')" role="alert" class="mt-1 text-xs text-red-700">
+                      {{ solitaireThresholdError }}
+                    </div>
+                    <div v-if="solitaireInfo?.shouldFold" class="solitaire-fold-footer mt-1.5 pt-1.5 border-t border-black/10">
+                      <button
+                        type="button"
+                        class="solitaire-toggle-btn text-xs font-medium text-[#576b95] hover:underline"
+                        data-testid="solitaire-toggle"
+                        :aria-expanded="solitaireExpanded ? 'true' : 'false'"
+                        @click.stop="toggleSolitaireExpanded"
+                      >
+                        {{ solitaireExpanded ? '收起接龙' : `展开接龙（共 ${solitaireInfo.itemCount} 项）` }}
+                      </button>
+                    </div>
                   </div>
                   <!-- 未识别类型保留原文，并在缺少原文时显示消息类型。 -->
                   <div v-else
-                    class="px-3 py-2 text-xs max-w-sm relative msg-bubble whitespace-pre-wrap break-words leading-relaxed text-gray-700"
-                    :class="message.isSent ? 'bg-[#95EC69] text-black bubble-tail-r' : 'bg-white text-gray-800 bubble-tail-l'">
+                    class="px-3 py-2 text-xs max-w-sm relative msg-bubble whitespace-pre-wrap break-words leading-relaxed"
+                    :class="message.isSent ? 'bubble-tail-r' : 'bubble-tail-l'">
                     {{ message.content || ('[未知消息类型：' + (message.type || 'unknown') + ']') }}
                   </div>
 </template>
 
 <script>
-import { defineComponent, toRef } from 'vue'
+import { computed, defineComponent, ref, toRef, watch } from 'vue'
 import wechatPcLogoUrl from '~/assets/images/wechat/WeChat-Icon-Logo.wine.svg'
-import ChatLocationCard from '~/components/ChatLocationCard.vue'
 import FileTypeIcon from '~/components/chat/FileTypeIcon.vue'
-import ImageGroupStack from '~/components/chat/ImageGroupStack.vue'
 import LinkCard from '~/components/chat/LinkCard.vue'
+import { defineNamedAsyncComponent } from '~/utils/asyncComponent'
 import { linkifyMessageSegments, openMessageExternalUrl } from '~/lib/chat/message-links'
+import { parseSolitaireMessage, solitaireLineThreshold, solitaireThresholdError } from '~/utils/solitaire'
+import { useQuoteLayout } from '~/utils/quoteLayout'
+
+const ChatLocationCard = defineNamedAsyncComponent('ChatLocationCard', () => import('~/components/ChatLocationCard.vue'))
+const ImageGroupStack = defineNamedAsyncComponent('ImageGroupStack', () => import('~/components/chat/ImageGroupStack.vue'))
 
 const MENTION_SEPARATOR_RE = /[\s\u00a0\u1680\u180e\u2000-\u200b\u2028\u2029\u202f\u205f\u3000\ufeff]/
 const MENTION_TRAILING_BOUNDARY_RE = /[\s\u00a0\u1680\u180e\u2000-\u200b\u2028\u2029\u202f\u205f\u3000\ufeff,，.。!！?？:：;；、)]/
@@ -597,7 +645,12 @@ const buildMentionRanges = (message) => {
 
 export default defineComponent({
   name: 'MessageContent',
-  components: { ChatLocationCard, FileTypeIcon, ImageGroupStack, LinkCard },
+  components: {
+    AsyncChatLocationCard: ChatLocationCard,
+    FileTypeIcon,
+    AsyncImageGroupStack: ImageGroupStack,
+    LinkCard
+  },
   props: {
     state: { type: Object, required: true },
     message: { type: Object, required: true },
@@ -754,10 +807,59 @@ export default defineComponent({
       }
     }
 
+    const { quoteLayout } = useQuoteLayout()
+    const resolvedQuoteLayout = computed(() => {
+      const override = readMaybeRef(props.state?.quoteLayout)
+      return override === 'quote-top' || override === 'body-top' ? override : quoteLayout.value
+    })
+
+    const solitaireExpanded = ref(false)
+    watch(
+      [() => props.message?.id, solitaireLineThreshold],
+      () => {
+        solitaireExpanded.value = false
+      }
+    )
+    const solitaireInfo = computed(() => {
+      if (props.message?.renderType !== 'text' || solitaireThresholdError.value) return null
+      return parseSolitaireMessage(props.message.content, { lineThreshold: solitaireLineThreshold.value })
+    })
+    const displayedTextSegments = computed(() => {
+      const info = solitaireInfo.value
+      if (info?.shouldFold && !solitaireExpanded.value) {
+        return parseMessageTextSegments({
+          ...props.message,
+          content: info.previewText,
+        })
+      }
+      return parseMessageTextSegments(props.message)
+    })
+    const quoteTextSegments = computed(() => (
+      props.message?.renderType === 'quote' ? parseMessageTextSegments(props.message) : []
+    ))
+    const chatHistoryPreviewLines = computed(() => (
+      props.message?.renderType === 'chatHistory'
+        ? (typeof props.state?.getChatHistoryPreviewLines === 'function'
+          ? props.state.getChatHistoryPreviewLines(props.message)
+          : [])
+        : []
+    ))
+    const toggleSolitaireExpanded = () => {
+      solitaireExpanded.value = !solitaireExpanded.value
+    }
+
     return {
       ...props.state,
       message: toRef(props, 'message'),
       hideTypeFooter: toRef(props, 'hideTypeFooter'),
+      resolvedQuoteLayout,
+      solitaireExpanded,
+      solitaireThresholdError,
+      solitaireInfo,
+      displayedTextSegments,
+      quoteTextSegments,
+      chatHistoryPreviewLines,
+      toggleSolitaireExpanded,
       isVoiceTranscriptIdle,
       isVoiceTranscriptActionState,
       canShowLocalVoiceAction,
@@ -860,5 +962,19 @@ html[data-theme='dark'] .wechat-media-placeholder {
 
 html[data-theme='dark'] .wechat-media-placeholder--emoji {
   background: rgba(255, 255, 255, 0.08);
+}
+
+.solitaire-toggle-btn:focus-visible {
+  outline: 2px solid rgba(7, 193, 96, 0.72);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+html[data-theme='dark'] .solitaire-fold-footer {
+  border-top-color: rgba(255, 255, 255, 0.14);
+}
+
+html[data-theme='dark'] .solitaire-toggle-btn {
+  color: #8fa8dc;
 }
 </style>

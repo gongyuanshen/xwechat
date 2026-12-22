@@ -1,6 +1,5 @@
 <template>
   <aside class="ai-sidebar ai-ui" aria-label="聊天 AI 助手">
-    <header class="ai-sidebar-header"><span class="ai-assistant-icon"><WandSparkles :size="16" :stroke-width="1.8" aria-hidden="true" /></span><strong class="ai-title">AI 助手</strong><button type="button" class="ai-icon-button" title="AI 服务设置" aria-label="AI 服务设置" @click="settings.openDialog('ai')"><SlidersHorizontal :size="16" :stroke-width="1.8" aria-hidden="true" /></button><button type="button" class="ai-icon-button" aria-label="关闭 AI 面板" @click="$emit('close')"><X :size="16" :stroke-width="1.8" aria-hidden="true" /></button></header>
     <nav class="ai-sidebar-tabs" aria-label="AI 功能"><button v-for="item in tabs" :key="item.key" type="button" :aria-current="tab === item.key ? 'page' : undefined" @click="tab = item.key; editId = ''">{{ item.label }}</button></nav>
     <div class="ai-sidebar-body">
     <p v-if="error" class="ai-error" role="alert">{{ error }}</p>
@@ -13,9 +12,17 @@
         <button v-else type="button" class="ai-text-button" @click="useCurrent">返回当前</button>
       </div>
       <div v-if="scope === 'batch'" class="ai-batch-picker">
+      <SavedChatSetsBar
+        :account="account"
+        :candidates="batchCandidates"
+        :selected="selected"
+        :privacy-mode="privacyMode"
+        :disabled="busy || !account"
+        @apply="applySavedSet"
+      />
       <label><span class="ai-visually-hidden">搜索群聊或好友</span><input v-model="query" type="search" placeholder="搜索要一起处理的会话" /></label>
       <div class="ai-targets" aria-label="批量会话选择">
-        <label v-for="c in filteredContacts" :key="c.username" class="ai-check"><input v-model="selected" type="checkbox" :value="c.username" />{{ c.name || c.displayName || c.username }}</label>
+        <label v-for="c in filteredContacts" :key="c.username" class="ai-check"><input v-model="selected" type="checkbox" :value="c.username" /><span :class="{ 'privacy-blur': privacyMode }">{{ c.name || c.displayName || c.username }}</span></label>
       </div>
       <p v-if="contactsLoading" class="ai-muted">正在加载更多会话…</p>
       <p v-if="contactsError" class="ai-error">{{ contactsError }} <button type="button" @click="loadContacts">重试</button></p>
@@ -40,13 +47,15 @@
         <label v-if="intervalPreset === 'custom'">间隔秒数<input v-model.number="rule.interval_seconds" type="number" min="10" /></label>
       </div>
       <label class="ai-check ai-media-toggle"><input v-model="media" type="checkbox" /><span>包含图片与附件<small>同时分析图片和文档中的内容</small></span></label>
+      <AiPlanUsage v-if="planSelected" />
       <details class="ai-more-settings"><summary>更多设置<span>模型 · 附件 · 通知</span></summary><div>
+      <button type="button" class="ai-text-button" @click="settings.openDialog('ai')">管理 AI 服务与授权</button>
       <label>文本模型<UiSelect v-model="profileId" label="文本模型" :options="textModelOptions" /></label>
       <div v-if="media" class="ai-row"><label>视觉模型<UiSelect v-model="visionProfileId" label="视觉模型" :options="visionModelOptions" /></label><label>单附件上限（MB）<input v-model.number="maxMb" type="number" min="1" max="200" /></label></div>
       <div class="ai-row ai-wrap"><label class="ai-check"><input v-model="notify" type="checkbox" />桌面通知</label><label v-if="notify" class="ai-check"><input v-model="hideContent" type="checkbox" />隐藏通知内容</label></div>
       </div></details>
       <template v-if="tab !== 'summary'"><label class="ai-check"><input v-model="rule.enabled" type="checkbox" />启用此规则</label><p class="ai-muted">仅应用运行期间执行，最小化到托盘后仍有效。无新增消息不调用模型。</p></template>
-      <div class="ai-submit-area"><p v-if="tab === 'summary'" class="ai-muted">{{ scope === 'current' ? '仅处理当前会话' : `处理已选 ${targets.length} 个会话` }} · {{ profileId ? '使用指定模型' : '使用全局默认模型' }}</p><button class="ai-primary ai-submit" type="button" :disabled="busy || !account || !targets.length || (tab === 'summary' && taskRunning)" @click="submit"><WandSparkles :size="16" :stroke-width="1.8" aria-hidden="true" />{{ busy ? '处理中…' : tab === 'summary' ? taskRunning ? '总结进行中…' : '开始总结' : editId ? '保存规则修改' : '创建规则' }}</button></div>
+      <div class="ai-submit-area"><p v-if="tab === 'summary'" class="ai-muted">{{ scope === 'current' ? '仅处理当前会话' : `处理已选 ${targets.length} 个会话` }} · {{ profileId ? '使用指定模型' : '跟随手动总结设置' }}</p><button class="ai-primary ai-submit" type="button" :disabled="busy || !account || !targets.length || (tab === 'summary' && taskRunning)" @click="submit"><WandSparkles :size="16" :stroke-width="1.8" aria-hidden="true" />{{ busy ? '处理中…' : tab === 'summary' ? taskRunning ? '总结进行中…' : '开始总结' : editId ? '保存规则修改' : '创建规则' }}</button></div>
       <div v-if="tab !== 'summary'">
         <article v-for="r in rules.filter(r => r.kind === (tab === 'alert' ? 'alert' : 'summary'))" :key="r.id" class="ai-card">
           <strong>{{ r.name }}</strong><p class="ai-muted">{{ r.enabled ? '已启用' : '已暂停' }} · {{ r.conversations.length }} 个会话</p><p v-if="r.error" class="ai-error">{{ r.error }}</p>
@@ -78,22 +87,33 @@
       <div v-if="taskRunning" class="ai-task-controls"><button type="button" :disabled="busy" @click="taskAction('cancel')"><CircleStop :size="16" :stroke-width="1.8" aria-hidden="true" />停止处理</button><span>可切换聊天，任务会继续</span></div>
       <template v-if="activeTask.conversations.length > 1 && hasOverview"><h4 class="ai-section-title">跨会话总览</h4><AiSummaryResult :account="account" :sources="activeTask.results.flatMap(r => r.sources)" :summary="activeTask.overview" @locate="locate" /></template>
       <section v-for="result in activeTask.results" :key="result.username" class="ai-task-result"><h4 class="ai-title">{{ result.name }}</h4><p class="ai-muted">已分析 {{ result.count }} 条消息</p><p v-if="result.warning">{{ result.warning }}</p><p v-if="result.error" class="ai-error">{{ result.error }}</p><template v-if="activeTask.kind === 'alert' && result.summary && !result.error"><div v-for="(match, index) in result.summary.matches || []" :key="index" class="ai-alert-match"><p>{{ match.reason }}</p><button v-for="(source, sourceIndex) in match.sources" :key="source" type="button" class="ai-source" @click="locate(source)">查看原消息{{ match.sources.length > 1 ? ` ${sourceIndex + 1}` : '' }}</button></div><p v-if="!result.summary.matches?.length" class="ai-muted">本次未发现符合关注条件的新消息。</p></template><AiSummaryResult v-else-if="result.summary && activeTask.kind !== 'alert'" :account="account" :sources="result.sources" :summary="result.summary" @locate="locate" /><details v-if="result.coverage?.length"><summary>媒体处理情况</summary><p v-for="c in result.coverage" :key="c.source">{{ c.status }} <button type="button" class="ai-source" @click="locate(c.source)">原消息</button></p></details></section>
-      <div v-if="!taskRunning" class="ai-task-actions"><button v-if="hasResult" type="button" @click="copyResult"><Copy :size="16" :stroke-width="1.8" aria-hidden="true" />复制结果</button><button v-if="['failed', 'partial', 'cancelled'].includes(activeTask.status)" type="button" :disabled="busy" @click="taskAction('retry')">重试</button><button type="button" :disabled="busy" @click="deleteTask">删除记录</button></div>
+      <div v-if="!taskRunning" class="ai-task-actions"><button v-if="hasResult" type="button" @click="copyResult"><Copy :size="16" :stroke-width="1.8" aria-hidden="true" />复制结果</button><button v-if="['failed', 'partial', 'cancelled'].includes(activeTask.status)" type="button" :disabled="busy" @click="taskAction('retry')">重试</button><button v-if="activeTask.status === 'waiting_confirmation'" type="button" @click="settings.openDialog('ai')">前往 AI 服务确认旧任务</button><button v-else type="button" :disabled="busy" @click="deleteTask">删除记录</button></div>
       <button v-if="tab === 'summary' && !taskRunning && !composerExpanded" class="ai-new-summary" type="button" @click="expandComposer"><Plus :size="16" :stroke-width="1.8" aria-hidden="true" />调整范围，再次总结</button>
     </article>
     </div>
+    <AiChangeDialog ref="changeDialog" />
   </aside>
 </template>
 
 <script setup>
+import { appConfirm } from '~/composables/useAppDialog'
 import { ref, reactive, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
-import { CircleCheck, CircleStop, Copy, Info, Layers, LoaderCircle, MessageCircleMore, Plus, SlidersHorizontal, WandSparkles, X } from '@lucide/vue'
+import { storeToRefs } from 'pinia'
+import { CircleCheck, CircleStop, Copy, Info, Layers, LoaderCircle, MessageCircleMore, Plus, WandSparkles } from '@lucide/vue'
+import { usePrivacyStore } from '~/stores/privacy'
 import AiSummaryResult from './AiSummaryResult.vue'
+import SavedChatSetsBar from './SavedChatSetsBar.vue'
+import AiChangeDialog from '../AiChangeDialog.vue'
+import AiPlanUsage from '../AiPlanUsage.vue'
+import { approveModels, configuredTarget, reviewChange, savedTargets, targetKey } from '~/lib/ai-routing'
 import UiSelect from '../UiSelect.vue'
 import '~/assets/css/ai.css'
 const props = defineProps({ account: String, contact: Object, contacts: Array, focusTaskId: String })
-const emit = defineEmits(['close', 'locate'])
-const api = useAiApi(), settings = useSettingsDialog()
+const emit = defineEmits(['locate'])
+const api = useAiApi()
+const settings = useSettingsDialog()
+const { privacyMode } = storeToRefs(usePrivacyStore())
+const changeDialog = ref(null), routing = ref(null), editRevision = ref(0)
 const tabs = [{ key: 'summary', label: '消息总结' }, { key: 'auto', label: '自动任务' }, { key: 'alert', label: '关注提醒' }, { key: 'history', label: '历史记录' }]
 const tab = ref('summary'), query = ref(''), selected = ref(props.contact ? [props.contact.username] : [])
 const scope = ref('current'), contactsLoading = ref(false), contactsError = ref('')
@@ -120,7 +140,7 @@ const duration = seconds => { const s = Math.max(0, Math.floor(seconds)); return
 const taskActivity = computed(() => activeTask.value?.activity || [])
 const hasOverview = computed(() => !!activeTask.value?.overview && Object.keys(activeTask.value.overview).length > 0)
 const hasResult = computed(() => hasOverview.value || activeTask.value?.results?.some(r => r.summary))
-const taskStatus = computed(() => ({ queued: '正在排队', running: '正在处理你的消息', completed: activeTask.value?.kind === 'alert' ? '关注检测已完成' : '总结已完成', partial: '部分会话已完成', failed: '本次处理未完成', cancelled: '已停止处理' }[activeTask.value?.status] || '正在获取状态'))
+const taskStatus = computed(() => ({ waiting_confirmation: '等待确认', discarded: '已放弃', queued: '正在排队', running: '正在处理你的消息', completed: activeTask.value?.kind === 'alert' ? '关注检测已完成' : '总结已完成', partial: '部分会话已完成', failed: '本次处理未完成', cancelled: '已停止处理' }[activeTask.value?.status] || '正在获取状态'))
 const waitingHint = computed(() => /生成摘要|合并|整理/.test(activeTask.value?.stage || '') ? '正在等待模型返回结果，较长的对话可能需要几分钟。' : '进度随实际处理阶段更新，图片和附件可能需要更久。')
 const taskRequest = computed(() => {
   const task = activeTask.value
@@ -133,21 +153,54 @@ const taskRequest = computed(() => {
 })
 const busy = ref(false), error = ref(''), notice = ref(''), editId = ref('')
 const profileId = ref(''), visionProfileId = ref(''), media = ref(true), maxMb = ref(20), notify = ref(true), hideContent = ref(false)
-const textModelOptions = computed(() => [{ value: '', label: '使用全局默认' }, ...profiles.value.map(p => ({ value: p.id, label: p.name, description: p.model }))])
-const visionModelOptions = computed(() => [{ value: '', label: '使用全局默认' }, ...profiles.value.filter(p => p.vision).map(p => ({ value: p.id, label: p.name, description: p.model }))])
+const choices = computed(() => savedTargets(profiles.value))
+const feature = computed(() => tab.value === 'summary' ? 'summary' : tab.value === 'alert' ? 'alert' : 'schedule')
+const planSelected = computed(() => {
+  const text = profileId.value || targetKey(routing.value?.effective[feature.value])
+  const vision = media.value && (visionProfileId.value || targetKey(routing.value?.effective[feature.value + '.vision']))
+  return choices.value.some(m => m.profile.provider === 'chatgpt' && (m.key === text || m.key === vision))
+})
+const modelOptions = key => {
+  const selected = choices.value.find(m => m.key === targetKey(routing.value?.effective[key]))
+  return [{ value: '', label: selected ? '跟随设置 · ' + selected.label : '跟随 AI 服务设置' },
+    ...choices.value.map(p => ({ value: p.key, label: p.label }))]
+}
+const textModelOptions = computed(() => modelOptions(feature.value))
+const visionModelOptions = computed(() => modelOptions(feature.value + '.vision'))
 const range = reactive({ mode: 'count', count: 100, hours: 24 }), startDate = ref(''), endDate = ref('')
 const rule = reactive({ name: '', condition: '', trigger: 'interval', interval_seconds: 60, daily_time: '09:00', threshold: 100, enabled: false })
 const intervalPreset = ref('60')
 const moreTasks = ref(false)
-const filteredContacts = computed(() => {
+const availableContacts = computed(() => {
   const list = [...(allContacts.value.length ? allContacts.value : props.contacts || [])]
   if (props.contact) {
     const currentIndex = list.findIndex(c => c.username === props.contact.username)
     if (currentIndex >= 0) list.splice(currentIndex, 1)
     list.unshift(props.contact)
   }
-  return list.filter(c => `${c.name || ''} ${c.displayName || ''} ${c.username}`.toLowerCase().includes(query.value.toLowerCase()))
+  return list
 })
+const batchCandidates = computed(() =>
+  availableContacts.value
+    .filter(c => typeof c?.username === 'string' && c.username.trim())
+    .map(c => ({
+      username: c.username,
+      name: c.name || c.displayName || c.username,
+      displayName: c.displayName || c.name || c.username,
+      isGroup: c.isGroup != null ? !!c.isGroup : c.username.endsWith('@chatroom'),
+      supported: c.supported !== false,
+      reason: c.reason || '',
+    }))
+)
+const applySavedSet = usernames => {
+  const validIds = new Set(batchCandidates.value.filter(c => c.supported !== false).map(c => c.username))
+  const confirmed = [...new Set((Array.isArray(usernames) ? usernames : []).filter(u => typeof u === 'string' && validIds.has(u)))]
+  if (!confirmed.length) return
+  selected.value = confirmed
+}
+const filteredContacts = computed(() =>
+  availableContacts.value.filter(c => `${c.name || ''} ${c.displayName || ''} ${c.username}`.toLowerCase().includes(query.value.toLowerCase()))
+)
 const date = value => new Date(value * 1000).toLocaleString()
 const action = async fn => { busy.value = true; error.value = ''; notice.value = ''; try { await fn() } catch (e) { error.value = e.message } finally { busy.value = false } }
 let generation = 0, closeEvents = null, refreshTimer = null, taskTimer = null, polling = false, lastPoll = 0, disposed = false
@@ -168,7 +221,7 @@ const refresh = async () => {
   if (!account) return
   const [s, r, t, a] = await Promise.all([api.request('/settings'), api.request('/rules', { query: { account } }), api.request('/tasks', { query: { account } }), api.request('/alerts', { query: { account } })])
   if (current !== generation || account !== props.account) { api.diagnostic?.('response.stale', { component: 'ai' }); return }
-  profiles.value = s.profiles; rules.value = r; tasks.value = t; alerts.value = a
+  profiles.value = s.profiles; routing.value = s.routing; rules.value = r; tasks.value = t; alerts.value = a
   moreTasks.value = t.length === 50
   // 重开面板时接回当前会话的未完成任务，避免误以为未提交而重复调用模型。
   const pending = t.find(task => ['queued', 'running'].includes(task.status) && task.conversations.includes(props.contact?.username))
@@ -191,33 +244,112 @@ const loadContacts = async () => {
   finally { if (account === props.account) contactsLoading.value = false }
 }
 const applyInterval = () => { if (intervalPreset.value !== 'custom') rule.interval_seconds = Number(intervalPreset.value) }
+function modelFields(key, prefix = '') {
+  if (!key) return {}
+  const choice = choices.value.find(p => p.key === key)?.choice
+  if (!choice) throw new Error('原模型不可用，请在更多设置中重新选择。')
+  return { [prefix + 'profile_id']: choice.profile_id, [prefix + 'model_id']: choice.model_id,
+    [prefix + 'profile_revision']: choice.revision }
+}
 const payload = () => ({ account: props.account, conversations: [...targets.value], range: { ...range,
   start: range.mode === 'dates' && startDate.value ? Math.floor(new Date(startDate.value).getTime() / 1000) : null,
   end: range.mode === 'dates' && endDate.value ? Math.floor(new Date(endDate.value).getTime() / 1000) : null },
-  profile_id: profileId.value, vision_profile_id: visionProfileId.value, media: media.value, max_attachment_mb: maxMb.value, notify: notify.value, hide_content: hideContent.value })
+  ...modelFields(profileId.value), ...(media.value && modelFields(visionProfileId.value, 'vision_')),
+  media: media.value, max_attachment_mb: maxMb.value, notify: notify.value, hide_content: hideContent.value })
+const modelRef = (data, prefix = '') => data[prefix + 'profile_id'] && {
+  id: data[prefix + 'profile_id'], model_id: data[prefix + 'model_id'], revision: data[prefix + 'profile_revision'],
+}
+async function confirmTargets(data, key, enabling = false) {
+  const value = routing.value, account = props.account, currentTab = tab.value
+  if (!value) throw new Error('尚未读取 AI 服务设置，请刷新。')
+  const current = () => !disposed && account === props.account && value.version === routing.value?.version && currentTab === tab.value
+  const config = { profiles: profiles.value, routing: value }
+  const text = configuredTarget(config, key, modelRef(data), '文本')
+  const roles = [text]
+  if (data.media) roles.push(configuredTarget(config, key + '.vision', modelRef(data, 'vision_'), '视觉', text))
+  const plans = roles.filter(role => profiles.value.find(p => p.id === role.profile_id)?.provider === 'chatgpt')
+  if (plans.length && key !== 'summary') {
+    if (!enabling || data.trigger === 'count') throw new Error('ChatGPT 套餐只允许已授权的时间表按时执行。立即执行、重试或按消息数触发均不会消耗套餐。')
+    const timing = data.trigger === 'daily' ? '每天 ' + data.daily_time : '每 ' + data.interval_seconds + ' 秒'
+    const models = [...new Set(plans.map(p => p.model_id))].join('、')
+    if (!(await appConfirm(account + ' · ' + data.name + ' · ' + data.conversations.length + ' 个会话\n' + timing +
+      '在后台检查并使用本人 ChatGPT 套餐（' + models + '）。只有新增消息才会调用，可能消耗额度。确认授权此时间表？'))) return false
+    if (!current()) return false
+    data.authorize_plan = true
+  }
+  data.routing_version = value.version
+  return approveModels(api.request, account, key, roles, current)
+}
+async function saveRule(data, id) {
+  const account = props.account
+  if (data.enabled && !await confirmTargets(data, data.kind === 'alert' ? 'alert' : 'schedule', true)) return
+  data.routing_version = routing.value.version
+  if (id && data.enabled) {
+    data = await reviewChange(api.request, '/rules/' + id, data, rows => changeDialog.value.ask(rows),
+      () => account === props.account && !disposed)
+    if (!data) return
+  }
+  await api.request(id ? '/rules/' + id : '/rules', { method: id ? 'PUT' : 'POST', body: data })
+  if (account !== props.account || disposed) return
+  editId.value = ''; notice.value = '规则已保存'
+  await refresh()
+}
 const submit = () => action(async () => {
   const account = props.account
   if (!account || !targets.value.length) return
-  if (tab.value === 'summary' && taskRunning.value) return
   if (tab.value === 'summary') {
-    const task = await api.request('/tasks', { method: 'POST', body: payload() })
-    if (account !== props.account) return
+    if (taskRunning.value) return
+    const body = payload()
+    if (!await confirmTargets(body, 'summary')) return
+    const task = await api.request('/tasks', { method: 'POST', body })
+    if (account !== props.account || disposed) return
     activeTask.value = task
     composerExpanded.value = false
+    await refresh()
+    return
   }
-  else {
-    const data = { ...payload(), ...rule, kind: tab.value === 'alert' ? 'alert' : 'summary' }
-    if (tab.value === 'alert') data.range = { mode: 'since' }
-    await api.request(editId.value ? `/rules/${editId.value}` : '/rules', { method: editId.value ? 'PUT' : 'POST', body: data })
-    editId.value = ''; notice.value = '规则已保存'
-  }
+  const data = { ...payload(), ...rule, revision: editId.value ? editRevision.value : 0,
+    kind: tab.value === 'alert' ? 'alert' : 'summary' }
+  if (tab.value === 'alert') { data.range = { mode: 'since' }; data.trigger = 'interval' }
+  await saveRule(data, editId.value)
+})
+const editRule = r => {
+  scope.value = 'batch'; void loadContacts(); editId.value = r.id; editRevision.value = r.revision
+  selected.value = [...r.conversations]
+  for (const key of Object.keys(rule)) rule[key] = r[key]
+  Object.assign(range, r.range)
+  profileId.value = targetKey(r)
+  visionProfileId.value = targetKey({ profile_id: r.vision_profile_id, model_id: r.vision_model_id })
+  media.value = r.media; maxMb.value = r.max_attachment_mb; notify.value = r.notify; hideContent.value = r.hide_content
+  intervalPreset.value = 'custom'
+  const local = t => t ? new Date(t * 1000 - new Date(t * 1000).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : ''
+  startDate.value = local(r.range.start); endDate.value = local(r.range.end)
+}
+const toggleRule = r => action(async () => {
+  const keys = ['account', 'conversations', 'range', 'media', 'max_attachment_mb', 'notify', 'hide_content', 'revision', 'kind',
+    'profile_id', 'model_id', 'profile_revision', 'vision_profile_id', 'vision_model_id', 'vision_profile_revision', ...Object.keys(rule)]
+  await saveRule({ ...Object.fromEntries(keys.map(k => [k, r[k]])), enabled: !r.enabled }, r.id)
+})
+const deleteRule = r => action(async () => { await api.request('/rules/' + r.id, { method: 'DELETE', query: { account: props.account } }); await refresh() })
+const runRule = r => action(async () => {
+  const account = props.account, data = { ...r }
+  if (!await confirmTargets(data, r.kind === 'alert' ? 'alert' : 'schedule')) return
+  const result = await api.request('/rules/' + r.id + '/run', { method: 'POST', query: { account, version: data.routing_version } })
+  if (account !== props.account || disposed) return
+  activeTask.value = result.task
+  if (!result.task) notice.value = '没有新增消息，或该规则已有任务正在执行'
   await refresh()
 })
-const editRule = r => { scope.value = 'batch'; void loadContacts(); editId.value = r.id; selected.value = [...r.conversations]; for (const key of Object.keys(rule)) rule[key] = r[key]; Object.assign(range, r.range); profileId.value = r.profile_id; visionProfileId.value = r.vision_profile_id; media.value = r.media; maxMb.value = r.max_attachment_mb; notify.value = r.notify; hideContent.value = r.hide_content; intervalPreset.value = 'custom'; const local = t => t ? new Date(t * 1000 - new Date(t * 1000).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : ''; startDate.value = local(r.range.start); endDate.value = local(r.range.end) }
-const toggleRule = r => action(async () => { await api.request(`/rules/${r.id}`, { method: 'PUT', body: { ...r, enabled: !r.enabled } }); await refresh() })
-const deleteRule = r => action(async () => { await api.request(`/rules/${r.id}`, { method: 'DELETE', query: { account: props.account } }); await refresh() })
-const runRule = r => action(async () => { const result = await api.request(`/rules/${r.id}/run`, { method: 'POST', query: { account: props.account } }); activeTask.value = result.task; if (!result.task) notice.value = '没有新增消息，或该规则已有任务正在执行'; await refresh() })
-const taskAction = verb => action(async () => { const account = props.account; const task = await api.request(`/tasks/${activeTask.value.id}/${verb}`, { method: 'POST', query: { account } }); if (account !== props.account) return; activeTask.value = task; await refresh() })
+const taskAction = verb => action(async () => {
+  const account = props.account, original = activeTask.value
+  const data = { ...original }
+  if (verb === 'retry' && !await confirmTargets(data, data.rule_id ? data.kind === 'alert' ? 'alert' : 'schedule' : 'summary')) return
+  const task = await api.request('/tasks/' + original.id + '/' + verb,
+    { method: 'POST', query: { account, ...(verb === 'retry' && { version: data.routing_version }) } })
+  if (account !== props.account || original.id !== activeTask.value?.id || disposed) return
+  activeTask.value = task
+  await refresh()
+})
 const deleteTask = () => action(async () => { await api.request(`/tasks/${activeTask.value.id}`, { method: 'DELETE', query: { account: props.account } }); activeTask.value = null; await refresh() })
 const clearAlerts = () => action(async () => { await api.request('/alerts', { method: 'DELETE', query: { account: props.account } }); await refresh() })
 const locate = source => { const found = activeTask.value?.results.flatMap(r => r.sources).find(s => s.source === source); if (found) emit('locate', found); else error.value = '该来源暂不可定位' }
@@ -226,27 +358,38 @@ const connect = () => { closeEvents?.(); if (!props.account) return; closeEvents
 watch(() => props.account, () => { generation++; activeTask.value = null; tasks.value = []; rules.value = []; alerts.value = []; useCurrent(); allContacts.value = []; contactsLoading.value = false; contactsError.value = ''; editId.value = ''; connect(); action(refresh) })
 watch(() => props.focusTaskId, id => { if (id) { tab.value = 'history'; activeTask.value = null; action(refresh) } })
 watch(tab, value => {
+  profileId.value = ''; visionProfileId.value = ''; editId.value = ''
   // 操作提示只属于当前工具，切换后不沿用上一页的成功或失败提示。
   error.value = ''; notice.value = ''
   if (value === 'summary' && range.mode === 'since') range.mode = 'count'
 })
 watch(() => activeTask.value?.id, async () => { pollError.value = ''; lastPoll = 0; composerExpanded.value = false; observedFinish.value = Date.now() / 1000; await nextTick(); taskView.value?.scrollIntoView?.({ block: 'start', behavior: 'smooth' }) })
-watch(taskRunning, running => { if (!running) observedFinish.value = Date.now() / 1000 })
+const stopTaskTimer = () => { if (taskTimer) { clearInterval(taskTimer); taskTimer = null } }
+const syncTaskTimer = () => {
+  if (!disposed && taskRunning.value) {
+    clock.value = Date.now()
+    if (!taskTimer) {
+      // SSE 之外定期查询当前任务，断线或漏掉完成事件时也能拿到最终结果。
+      taskTimer = setInterval(() => { clock.value = Date.now(); if (Date.now() - lastPoll >= 3000) void pollTask() }, 1000)
+    }
+  } else {
+    stopTaskTimer()
+  }
+}
+watch(taskRunning, running => { if (!running) observedFinish.value = Date.now() / 1000; syncTaskTimer() })
+const onModelsChanged = () => action(refresh)
 onMounted(() => {
+  window.addEventListener('xwechat:ai-routing-changed', onModelsChanged)
   if (props.focusTaskId) tab.value = 'history'; connect(); action(refresh)
-  // SSE 之外定期查询当前任务，断线或漏掉完成事件时也能拿到最终结果。
-  taskTimer = setInterval(() => { clock.value = Date.now(); if (Date.now() - lastPoll >= 3000) void pollTask() }, 1000)
+  syncTaskTimer()
 })
-onUnmounted(() => { disposed = true; generation++; closeEvents?.(); clearTimeout(refreshTimer); clearInterval(taskTimer) })
+onUnmounted(() => { window.removeEventListener('xwechat:ai-routing-changed', onModelsChanged); disposed = true; generation++; closeEvents?.(); clearTimeout(refreshTimer); stopTaskTimer() })
 </script>
 
 <style scoped>
 .ai-ui svg.lucide { display:block; flex:none; }
-.ai-sidebar { --side-bg: var(--app-surface-bg, #fff); --side-soft: var(--app-surface-soft, #f7f8fa); --side-border: var(--app-border, #e7e9ed); width: 380px; max-width: calc(100vw - 70px); min-height: 0; flex-shrink: 0; display: flex; flex-direction: column; overflow: hidden; padding: 0; border-left: 1px solid var(--side-border); background: var(--side-bg); color: var(--app-text-primary, #25352d); z-index: 30; font-size: 12px; line-height: 1.5; }
-.ai-sidebar-header { display: flex; align-items: center; gap: 10px; padding: 17px 16px 13px; flex-shrink: 0; }
-.ai-sidebar-header .ai-title { margin: 0; flex: 1; font-size: 15px; }
+.ai-sidebar { --side-bg: var(--app-surface-bg, #fff); --side-soft: var(--app-surface-soft, #f7f8fa); --side-border: var(--app-border, #e7e9ed); width: 100%; min-height: 0; flex: 1; display: flex; flex-direction: column; overflow: hidden; padding: 0; background: var(--side-bg); color: var(--app-text-primary, #25352d); font-size: 12px; line-height: 1.5; }
 .ai-assistant-icon { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 9px; color: #079b57; background: #edf8f1; }
-.ai-ui .ai-icon-button { padding: 0; width: 28px; height: 28px; border-color: transparent; background: transparent; color: var(--app-text-secondary, #79828e); }
 .ai-sidebar-tabs { display: flex; flex-shrink: 0; margin: 0 16px; border-bottom: 1px solid var(--side-border); }
 .ai-ui .ai-sidebar-tabs button { flex: 1; padding: 10px 0; font-size: 12px; white-space: nowrap; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--app-text-secondary, #79828e); background: transparent; }
 .ai-ui .ai-sidebar-tabs button[aria-current=page] { color: #079b57; border-bottom-color: #079b57; font-weight: 600; }
@@ -314,7 +457,6 @@ onUnmounted(() => { disposed = true; generation++; closeEvents?.(); clearTimeout
 .ai-ui .ai-new-summary { width: 100%; margin-top: 10px; padding: 10px; color: #079b57; font-size: 11px; background: var(--side-soft); }
 .ai-new-summary :is(i, svg) { margin-right: 6px; }
 @media (prefers-reduced-motion: reduce) { .ai-task-progress progress::-webkit-progress-value { transition: none; } .ai-task-status .agent-icon-spin { animation: none; } }
-:global(html[data-theme=dark]) .ai-sidebar { --side-bg: #222629; --side-soft: #292e31; --side-border: #383e42; }
-:global(html[data-theme=dark]) .ai-assistant-icon { color: #65d29d; background: #173a2b; }
-@media (max-width: 1000px) { .ai-sidebar { position: absolute; top: 0; bottom: 0; right: 0; box-shadow: -8px 0 30px #0002; } }
+html[data-theme=dark] .ai-sidebar { --side-bg: #222629; --side-soft: #292e31; --side-border: #383e42; }
+html[data-theme=dark] .ai-assistant-icon { color: #65d29d; background: #173a2b; }
 </style>

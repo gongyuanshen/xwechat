@@ -321,13 +321,15 @@ def validate_search(root, spec, choice, cancelled):
     engine = LocalInference(gpu_root=choice['runtime_root'] if choice['backend'] == 'cuda' else None,
                             dml_root=choice['runtime_root'] if choice['backend'] == 'dml' else None)
     texts, queries = VALIDATION_TEXTS, VALIDATION_QUERIES
-    results = {}
+    results, sample_ms = {}, {}
     try:
         for backend in (choice['backend'], 'cpu'):
             passages = np.asarray(engine.encode(root, spec, texts, backend, cancelled=cancelled,
                                                 device_identity=choice['device_identity']), dtype=np.float32)
+            started = time.perf_counter()
             queries_encoded = np.asarray(engine.encode(root, spec, queries, backend, query=True, cancelled=cancelled,
                                                        device_identity=choice['device_identity']), dtype=np.float32)
+            sample_ms[backend] = round((time.perf_counter() - started) * 1000.0, 1)
             results[backend] = (passages, queries_encoded)
             if backend != 'cpu':
                 evidence = dict(engine.status['evidence'])
@@ -339,7 +341,8 @@ def validate_search(root, spec, choice, cancelled):
         if delta > .001 or cosine < .99995 or any(value != [0, 1, 2] for value in hits):
             raise AccelerationError(f'检索 GPU 与 CPU 基线不一致：max_abs={delta}, cosine={cosine}, hits={hits}', 'model')
         check_driver()
-        return {**evidence, 'max_abs_difference': delta, 'minimum_cosine': cosine, 'hits': hits}
+        return {**evidence, 'max_abs_difference': delta, 'minimum_cosine': cosine, 'hits': hits,
+                'gpu_sample_ms': sample_ms[choice['backend']], 'cpu_sample_ms': sample_ms['cpu']}
     finally:
         engine.close()
 

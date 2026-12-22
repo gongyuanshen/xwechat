@@ -13,13 +13,14 @@ const deferred = () => { let resolve; const promise = new Promise(done => { reso
 
 function setup(rows = [message(1)]) {
   const account = ref('account'), contact = ref({ username: 'friend' }), messages = ref(rows)
-  const engine = ref('api'), modelChoice = ref({ profile_id: 'provider', model_id: 'model' })
+  const modelChoice = ref({ profile_id: 'provider', model_id: 'model' })
   const server = { scopeId: 'scope-old', enabled: false, batch: null, cache: new Map(), pauseState: null, pausePost: null, pauseGet: null }
   let sequence = 0, callback, state
   const label = r => ({ ...r, source: r.identity, sender_id: 'friend', emotion: '期待', intent: '邀约', reason: '人工测试', sources: [r.identity] })
   const snapshot = refs => ({ scope_id: server.scopeId, enabled: server.enabled, batch: structuredClone(server.batch),
     mood: null, items: refs.map(r => server.cache.get(r.identity)).filter(Boolean) })
   const request = vi.fn(async (path, options) => {
+    if (path === '/permissions') return { ...options.query, targets: [{ profile_id: 'provider', recipient: 'synthetic', granted: true }] }
     if (path.endsWith('/state')) {
       const value = snapshot(options.body.messages)
       if (server.pauseState) { const gate = server.pauseState; server.pauseState = null; await gate.promise }
@@ -46,7 +47,7 @@ function setup(rows = [message(1)]) {
     return value
   })
   wrappers.push(mount(defineComponent({ setup() {
-    state = useMessageRecognition({ account, contact, messages, engine, modelChoice, api: {
+    state = useMessageRecognition({ account, contact, messages, modelChoice, api: {
       request, events: (_, fn) => { callback = fn; return vi.fn() },
     } })
     return () => null

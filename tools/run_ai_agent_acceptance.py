@@ -22,14 +22,19 @@ async def main(args):
     if active:
         raise RuntimeError('该验收目录仍有运行任务，请先等待完成')
     # 正常解析 UI 保存的服务，不接受或写入 API 密钥参数。
-    profile = ai.models.resolve(args.profile_id)
+    from wechat_decrypt_tool.ai.model_access import target
+    from wechat_decrypt_tool.ai.model_selection import reference, routing
+    profile = target(ai.models, 'wxid_ai_acceptance', 'agent')
+    if (profile['id'], profile['model'], profile.get('reasoning_effort')) != (
+            args.profile_id, args.model_id, args.reasoning_effort):
+        raise ValueError('Select and authorize the exact Agent model in the isolated settings first')
     if 'deepseek' not in profile.get('base_url', '').lower():
         raise ValueError('本次要求使用已配置的 DeepSeek 服务')
     agent = AgentService(ai)
     thread = await agent.create_thread('wxid_ai_acceptance', '', '新的对话')
     run = await agent.submit(thread['id'], 'wxid_ai_acceptance', {
         'text': args.question.read_text(encoding='utf-8-sig'), 'request_id': uuid.uuid4().hex,
-        'profile_id': args.profile_id, 'model_id': args.model_id, 'reasoning_effort': args.reasoning_effort,
+        'selected_model': reference(profile).model_dump(), 'routing_version': routing(ai.store).version,
     })
     identity = {'run_id': run['id'], 'thread_id': thread['id'], 'mode': 'production_agent_cli_real_model', 'native_ui': False}
     (args.output / 'identity.json').write_text(json.dumps(identity, indent=2), encoding='utf-8')
@@ -63,7 +68,7 @@ if __name__ == '__main__':
     parser.add_argument('--question', type=Path, required=True)
     parser.add_argument('--profile-id', required=True)
     parser.add_argument('--model-id', required=True)
-    parser.add_argument('--reasoning-effort', default='low')
+    parser.add_argument('--reasoning-effort')
     parser.add_argument('--expected-sha256', required=True)
     args = parser.parse_args()
     args.runtime = args.runtime.resolve()

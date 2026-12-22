@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXCLUDED = {'.git', '.venv', 'node_modules', '.nuxt', '.output', 'tmp', 'output', 'dist', '__pycache__', '.pytest_cache'}
-SOURCE_ROOTS = {'src', 'frontend', 'desktop', 'tools', 'docs', '.github'}
+SOURCE_ROOTS = {'src', 'frontend', 'desktop', 'tools', 'docs'}
 
 
 def files():

@@ -1,11 +1,10 @@
 from fastapi import APIRouter
 
 from ..logging_config import get_logger
-from ..path_fix import PathFixRoute
 
 logger = get_logger(__name__)
 
-router = APIRouter(route_class=PathFixRoute)
+router = APIRouter()
 
 
 @router.get("/api", summary="API 根端点")

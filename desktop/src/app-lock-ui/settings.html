@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; frame-src 'none'">
+  <title>xwechat 应用锁设置</title>
+  <link rel="stylesheet" href="./unlock.css">
+  <script src="./settings.js" defer></script>
+</head>
+<body>
+  <main class="settings">
+    <p class="brand">xwechat</p>
+    <h1>应用锁设置</h1>
+    <p class="description" id="description">正在读取应用锁状态…</p>
+    <button type="button" class="secondary" id="switch-policy" hidden>自动锁定设置</button>
+    <form id="password-form" hidden>
+      <fieldset id="actions" hidden>
+        <legend>操作</legend>
+        <label><input type="radio" name="action" value="changePassword" checked> 修改密码</label>
+        <label><input type="radio" name="action" value="setRecovery"> <span id="set-recovery-label">设置密保问题</span></label>
+        <label><input type="radio" name="action" value="disable"> 停用应用锁</label>
+      </fieldset>
+
+      <div class="question-box" id="recovery-question-box" hidden>
+        <div class="question-label" id="recovery-question-label">密保问题</div>
+        <p class="question-text" id="recovery-question-text"></p>
+      </div>
+
+      <div id="recovery-answer-row" class="field" hidden>
+        <label for="verify-recovery-answer">密保答案</label>
+        <input id="verify-recovery-answer" type="password" autocomplete="off" maxlength="128">
+      </div>
+
+      <div id="current-row" class="field">
+        <label for="current-password">当前密码</label>
+        <input id="current-password" type="password" autocomplete="current-password" maxlength="128">
+      </div>
+
+      <div id="new-rows">
+        <div class="field">
+          <label for="new-password">新密码</label>
+          <input id="new-password" type="password" autocomplete="new-password" minlength="6" maxlength="128">
+        </div>
+        <div class="field">
+          <label for="confirm-password">确认新密码</label>
+          <input id="confirm-password" type="password" autocomplete="new-password" minlength="6" maxlength="128">
+        </div>
+      </div>
+
+      <div id="recovery-setup-rows" hidden>
+        <div class="field">
+          <label for="recovery-question">密保问题</label>
+          <input id="recovery-question" type="text" autocomplete="off" minlength="2" maxlength="120" placeholder="例如：我小学班主任的姓氏？">
+        </div>
+        <div class="field">
+          <label for="recovery-answer">密保答案</label>
+          <input id="recovery-answer" type="password" autocomplete="off" minlength="1" maxlength="128">
+        </div>
+        <div class="field">
+          <label for="confirm-recovery-answer">确认密保答案</label>
+          <input id="confirm-recovery-answer" type="password" autocomplete="off" minlength="1" maxlength="128">
+        </div>
+      </div>
+
+      <button type="submit" id="submit">确认</button>
+      <button type="button" class="secondary" id="toggle-change-mode" hidden>改用当前密码验证并重设密保</button>
+    </form>
+    <form id="policy-form" hidden>
+      <div class="field">
+        <label for="idle-timeout">系统空闲后锁定</label>
+        <select id="idle-timeout">
+          <option value="0">关闭</option>
+          <option value="5">5 分钟</option>
+          <option value="15">15 分钟</option>
+          <option value="30">30 分钟</option>
+        </select>
+      </div>
+      <label class="tray-option"><input type="checkbox" id="tray-lock"> 隐藏到托盘时锁定</label>
+      <div class="field">
+        <label for="lock-hotkey">全局锁定快捷键（留空关闭）</label>
+        <input id="lock-hotkey" type="text" maxlength="64" placeholder="CommandOrControl+Shift+L">
+      </div>
+      <button type="submit">保存自动锁定设置</button>
+    </form>
+    <p id="message" role="status" aria-live="polite"></p>
+    <button type="button" class="secondary" id="close">取消</button>
+  </main>
+</body>
+</html>

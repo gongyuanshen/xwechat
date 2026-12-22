@@ -2,15 +2,20 @@
   <main class="library-page theme-scope">
     <header>
       <h1>本地资料夹</h1>
-      <span>聊天原文、附件、识别/提取文字与 AI 报告 · 专题版本与变化对照</span>
-      <div class="library-account-toolbar"><label>应用资料账号<select :value="selectedAccount" aria-label="应用资料账号" :class="{ 'privacy-blur': privacyMode }" :disabled="busy || dossierBusy || accounts.loading" @change="changeAccount"><option v-if="!accounts.accounts.length" value="">暂无资料账号</option><option v-for="name in accounts.accounts" :key="name" :value="name">{{ name }}</option></select></label><button :disabled="loading || busy || dossierBusy || accounts.loading" @click="refresh">刷新资料</button></div>
+      <span>聊天原文、附件、识别/提取文字、微信收藏、公众号与 AI 报告 · 专题版本与变化对照</span>
+      <div class="library-account-toolbar">
+        <label>应用资料账号<select :value="selectedAccount" aria-label="应用资料账号" :class="{ 'privacy-blur': privacyMode }" :disabled="busy || dossierBusy || accounts.loading" @change="changeAccount"><option v-if="!accounts.accounts.length" value="">暂无资料账号</option><option v-for="name in accounts.accounts" :key="name" :value="name">{{ name }}</option></select></label>
+        <button :disabled="loading || busy || dossierBusy || accounts.loading" @click="refresh">刷新资料</button>
+        <button type="button" aria-haspopup="dialog" :disabled="!selectedAccount || suspended || busy || dossierBusy || accounts.loading" @click="knowledgeOpen = true">沟通策略包</button>
+      </div>
     </header>
+    <KnowledgePacks v-if="knowledgeOpen && selectedAccount" :key="selectedAccount" :account="selectedAccount" :privacy-mode="privacyMode" @close="knowledgeOpen = false" />
     <p v-if="accounts.error || error" class="library-error" role="alert">
       {{ accounts.error || error }} <button @click="refresh">重试加载</button>
     </p>
-    <p v-if="!selectedAccount">暂无应用资料账号。可以导入微信账号，或在设置的“资料备份”中恢复。</p>
+    <p v-if="!selectedAccount">暂无应用资料账号。可以导入微信账号，或在设置的“备份应用资料”中恢复。</p>
     <p v-else-if="!canOpenChat" class="library-account-note">当前账号的应用资料可直接使用；打开原消息或重新搜索前，请导入对应账号的聊天数据。</p>
-    <div v-if="selectedAccount" class="library-layout" :class="{ 'has-detail': selected || showDossier }">
+    <div v-if="selectedAccount" class="library-layout" :class="{ 'has-detail': selected || detailLoading || showDossier }">
       <aside>
         <SavedSearches :account="selectedAccount" />
         <h2>资料夹</h2>
@@ -54,7 +59,7 @@
           ><button :disabled="busy || dossierBusy" @click="removeFolder">删除资料夹</button>
         </div>
       </aside>
-      <section class="item-list">
+      <section class="item-list" @scroll.passive="onItemListScroll">
         <button v-if="folderId" class="dossier-entry" :disabled="busy || dossierBusy" @click="openDossier">专题档案 · 版本与变化</button>
         <input
           v-model="query"
@@ -67,18 +72,21 @@
           暂无资料。可从聊天消息、“搜索 → 附件”或 AI 回答保存。
         </p>
         <button
-          v-for="item in filtered"
-          :key="item.id"
+          v-for="entry in visibleDisplayItems"
+          :key="entry.raw.id"
           class="item"
-          :class="{ active: selected?.id === item.id }"
+          :class="{ active: (selected?.id || loadingItemId) === entry.raw.id }"
           :disabled="dossierBusy"
-          @click="select(item)"
+          @click="select(entry.raw)"
         >
-          <strong :class="{ 'privacy-blur': privacyMode }">{{ item.title }}</strong
+          <strong :class="{ 'privacy-blur': privacyMode }">{{ entry.raw.title }}</strong
           ><small
-            >{{ itemKind(item) }} ·
-            {{ item.verified ? "已人工核验" : "待人工核验" }}</small
-          ><small :class="{ 'privacy-blur': privacyMode }">{{ item.tags.join(" · ") }}</small>
+            >{{ entry.kindLabel }} ·
+            {{ entry.raw.verified ? "已人工核验" : "待人工核验" }}</small
+          ><small :class="{ 'privacy-blur': privacyMode }">{{ entry.tagsText }}</small>
+        </button>
+        <button v-if="filtered.length > visibleLimit" type="button" class="item-load-more" @click="visibleLimit += LIBRARY_PAGE_SIZE">
+          显示更多资料（剩余 {{ filtered.length - visibleLimit }} 条）
         </button>
       </section>
       <section v-if="selected" class="detail">
@@ -98,6 +106,16 @@
           <p v-if="selected.extraction.extraction_method === 'local_ocr'">OCR 引擎：{{ selected.extraction.ocr_engine }} · 识别 {{ selected.extraction.ocr_units }} 个图片部件</p>
           <p>提取于 {{ formatDate(selected.extraction.updated) }} · 正文只读，可编辑备注与标签。</p>
           <p class="extraction-source" :class="{ 'privacy-blur': privacyMode }">原消息：{{ selected.source.text }}</p>
+        </div>
+        <div v-else-if="selected.kind === 'favorite' && selected.source" class="extraction-summary metadata" data-testid="library-favorite-provenance">
+          <p :class="{ 'privacy-blur': privacyMode }">微信收藏 · {{ selected.source.type_label || '收藏' }} · 编号 {{ selected.source.favorite_id || selected.source.anchor }}</p>
+          <p :class="{ 'privacy-blur': privacyMode }">来源：{{ selected.source.sender || selected.source.username }} · 收藏时间 {{ formatDate(selected.source.create_time) }} · 正文只读，可编辑备注与标签。</p>
+          <p v-if="isSafeHttpUrl(selected.source.url)" :class="{ 'privacy-blur': privacyMode }">外部链接：<a :href="selected.source.url" target="_blank" rel="noopener noreferrer">{{ selected.source.url }}</a></p>
+        </div>
+        <div v-else-if="selected.kind === 'biz' && selected.source" class="extraction-summary metadata" data-testid="library-biz-provenance">
+          <p :class="{ 'privacy-blur': privacyMode }">来源公众号：{{ selected.source.biz_name || selected.source.sender || selected.source.username }} · 发布时间 {{ formatDate(selected.source.create_time) }}</p>
+          <p>正文只读，可编辑备注与标签；未抓取外链网页内容。</p>
+          <p v-if="isSafeHttpUrl(selected.source.url)" :class="{ 'privacy-blur': privacyMode }">原文链接：<a :href="selected.source.url" target="_blank" rel="noopener noreferrer">{{ selected.source.url }}</a></p>
         </div>
         <form @submit.prevent="save">
           <fieldset :disabled="busy">
@@ -140,10 +158,13 @@
               </label>
               <AgentAnswer
                 v-else
+                :key="`${selectedAccount}:${selected.id}:content`"
                 :class="{ 'privacy-blur': privacyMode }"
                 :text="draft.content"
-                :citations="selected.report.citations"
-                :references="selected.report.references"
+                :citations="selected.report?.citations || []"
+                :references="selected.report?.references || []"
+                :privacy-mode="privacyMode"
+                :suspended="suspended"
                 @locate="locate"
               />
             </template>
@@ -167,18 +188,30 @@
         <p v-if="dirty">请先保存修改，再导出当前资料。</p>
         <div class="inline">
           <button v-if="selected.kind === 'attachment'" :disabled="busy" @click="downloadAttachment">下载附件副本</button>
-          <button :disabled="busy || dirty" @click="exportFile('markdown')">
+          <button type="button" :disabled="busy || dirty" @click="exportFile('markdown')">
             导出 Markdown</button
-          ><button :disabled="busy || dirty" @click="exportFile('html')">
+          ><button type="button" :disabled="busy || dirty" @click="exportFile('html')">
             导出 HTML</button
+          ><button type="button" :disabled="busy || dirty || suspended" @click="exportFile('docx')">
+            导出 Word</button
+          ><button v-if="hasDesktopPdf()" type="button" :disabled="busy || dirty || suspended" @click="exportFile('pdf')">
+            导出 PDF</button
+          ><span v-else class="metadata export-pdf-hint">导出 PDF 仅桌面端支持</span
           ><button
-            v-if="selected.source?.username && selected.source?.anchor"
-            @click="locate(selected.source)"
+            v-if="selected.kind === 'favorite' && selected.source?.local_id && selected.source?.server_id"
+            type="button"
+            @click="openFavorite(selected.source)"
+          >
+            查看原收藏
+          </button><button
+            v-if="chatLocateTarget(selected.source)"
+            type="button"
+            @click="locate(chatLocateTarget(selected.source))"
           >
             打开原消息
           </button>
         </div>
-        <p v-if="selected.kind === 'attachment'" class="metadata">Markdown / HTML 仅导出文字说明，附件文件请单独下载。</p>
+        <p v-if="selected.kind === 'attachment'" class="metadata">Markdown / HTML / Word / PDF 仅导出文字说明，附件文件请单独下载。</p>
         <template v-if="selected.kind === 'report'"
           ><h3>原始报告与证据</h3>
           <p>
@@ -218,10 +251,13 @@
           <details>
             <summary>查看原始回答</summary>
             <AgentAnswer
+              :key="`${selectedAccount}:${selected.id}:original`"
               :class="{ 'privacy-blur': privacyMode }"
               :text="selected.report.answer"
-              :citations="selected.report.citations"
-              :references="selected.report.references"
+              :citations="selected.report?.citations || []"
+              :references="selected.report?.references || []"
+              :privacy-mode="privacyMode"
+              :suspended="suspended"
               @locate="locate"
             />
           </details>
@@ -239,36 +275,71 @@
           </div></template
         >
       </section>
+      <section v-else-if="detailLoading" class="detail" role="status">
+        正在加载资料详情…
+      </section>
       <LibraryDossier v-else-if="showDossier && folderId" :key="`${selectedAccount}:${folderId}`" class="detail"
         :account="selectedAccount" :folder-id="folderId" :privacy-mode="privacyMode" :busy="busy" :revision="dossierRevision"
-        @locate="locate" @close="closeDossier" @dirty="dossierDirty = $event" @busy="dossierBusy = $event" />
+        @locate="locate" @changed="load" @close="closeDossier" @dirty="dossierDirty = $event" @busy="dossierBusy = $event" />
       <section v-else class="detail empty">
         选择一份资料查看内容与来源。
       </section>
     </div>
   </main>
 </template>
+<script>
+const LIBRARY_PAGE_SIZE = 80;
+const REPORT_TIME_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  timeZone: "UTC",
+});
+const LIBRARY_DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "numeric",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
+const ITEM_KIND_LABELS = {
+  report: 'AI 报告',
+  message: '聊天原文',
+  attachment: '附件副本',
+  extracted_text: '识别/提取文字',
+  favorite: '微信收藏',
+  biz: '公众号 / 服务号',
+};
+</script>
 <script setup>
+import { appConfirm } from '~/composables/useAppDialog'
 import AgentAnswer from "~/components/chat/AgentAnswer.vue";
 import LibraryDossier from "~/components/library/LibraryDossier.vue";
 import "~/assets/css/agent.css";
 import { useLibraryApi } from "~/composables/useLibraryApi";
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, provide, ref, shallowRef, watch } from "vue";
 import { storeToRefs } from "pinia";
 import { isNavigationFailure } from "vue-router";
 import { useApplicationAccountsStore } from "~/stores/applicationAccounts";
 import SavedSearches from '~/components/library/SavedSearches.vue';
+import KnowledgePacks from '~/components/KnowledgePacks.vue';
+import { useDesktopSuspended } from '~/composables/useDesktopSuspended';
+import { useSearchVisit } from '~/composables/useSearchVisit';
 import { usePrivacyStore } from "~/stores/privacy";
 import { formatFileSize } from "~/lib/chat/formatters";
 import { saveAttachmentDownload } from "~/utils/attachmentDownload";
+
 useHead({ title: "本地资料夹 - xwechat" });
 const accounts = useApplicationAccountsStore(),
   { selectedAccount, revisions } = storeToRefs(accounts),
   api = useLibraryApi();
 const canOpenChat = computed(() => accounts.chatAccounts.includes(selectedAccount.value));
 const { privacyMode } = storeToRefs(usePrivacyStore());
-const folders = ref([]),
-  items = ref([]),
+const folders = shallowRef([]),
+  items = shallowRef([]),
   folderId = ref(""),
   folderName = ref(""),
   renameName = ref(""),
@@ -277,49 +348,111 @@ const folders = ref([]),
   draft = ref({}),
   error = ref(""),
   loading = ref(false),
+  detailLoading = ref(false),
+  loadingItemId = ref(""),
   busy = ref(false),
   savedNotice = ref(""),
   editingReport = ref(false);
 const showAttachmentPreview = ref(false), attachmentPreviewError = ref('');
 const showDossier = ref(false), dossierDirty = ref(false), dossierBusy = ref(false);
-const dossierRevision = computed(() => JSON.stringify([
-  revisions.value[selectedAccount.value] || 0,
-  folders.value.find(folder => folder.id === folderId.value)?.name,
-  items.value.filter(item => item.folder_id === folderId.value).map(item => [item.id, item.updated_at]),
-]));
+const knowledgeOpen = ref(false);
+const suspended = useDesktopSuspended();
+provide('agentAnswerGuard', { privacyMode, suspended, account: selectedAccount });
+const hasDesktopPdf = () =>
+  typeof window !== "undefined" &&
+  typeof window.wechatDesktop?.exportReportPdf === "function" &&
+  window.wechatDesktop?.isSessionWindow !== true;
+watch(suspended, blocked => {
+  if (blocked) {
+    knowledgeOpen.value = false;
+    detailRequest++;
+    exportRequest++;
+    detailLoading.value = false;
+    loadingItemId.value = "";
+  }
+}, { flush: 'sync' });
+const dossierRevision = computed(() => {
+  if (!showDossier.value || !folderId.value) return '';
+  return JSON.stringify([
+    revisions.value[selectedAccount.value] || 0,
+    folders.value.find(folder => folder.id === folderId.value)?.name,
+    items.value.filter(item => item.folder_id === folderId.value).map(item => [item.id, item.updated_at]),
+  ]);
+});
 watch(selected, () => { showAttachmentPreview.value = false; attachmentPreviewError.value = ''; });
-const itemKind = (item) => ({ report: 'AI 报告', message: '聊天原文', attachment: '附件副本', extracted_text: '识别/提取文字' })[item.kind];
+const itemKind = (item) => ITEM_KIND_LABELS[item.kind] || '资料';
+const isSafeHttpUrl = (value) => /^https?:\/\//i.test(String(value || "").trim());
+const chatLocateTarget = (source) => {
+  if (!source || typeof source !== "object") return null;
+  const anchor = String(source.anchor || "").trim();
+  const lower = anchor.toLowerCase();
+  if (lower.startsWith("favorite:") || lower.startsWith("biz:") || source.source_kind === "favorite" || source.source_kind === "biz") {
+    const oc = source.original_chat;
+    if (oc && typeof oc === "object" && oc.username && oc.anchor) {
+      return { username: oc.username, anchor: oc.anchor };
+    }
+    return null;
+  }
+  return source.username && anchor ? source : null;
+};
+const { open: openSearchVisit } = useSearchVisit();
 const navigation = useState("ai-navigation-target", () => null);
 const libraryNavigation = useState('library-navigation-target', () => null);
 let pendingLibraryTarget = null;
 let generation = 0;
 let loadRequest = 0;
-const filtered = computed(() =>
-  items.value.filter(
+let detailRequest = 0;
+let exportRequest = 0;
+const visibleLimit = ref(LIBRARY_PAGE_SIZE);
+const filtered = computed(() => {
+  const q = query.value.toLowerCase();
+  const activeFolder = folderId.value;
+  if (!q) {
+    return activeFolder ? items.value.filter((item) => item.folder_id === activeFolder) : items.value;
+  }
+  return items.value.filter(
     (item) =>
-      (!folderId.value || item.folder_id === folderId.value) &&
+      (!activeFolder || item.folder_id === activeFolder) &&
       [item.title, item.notes, ...item.tags]
         .join(" ")
         .toLowerCase()
-        .includes(query.value.toLowerCase()),
-  ),
+        .includes(q),
+  );
+});
+const visibleFiltered = computed(() =>
+  filtered.value.length <= visibleLimit.value
+    ? filtered.value
+    : filtered.value.slice(0, visibleLimit.value),
 );
+const visibleDisplayItems = computed(() =>
+  visibleFiltered.value.map((item) => ({
+    raw: item,
+    kindLabel: ITEM_KIND_LABELS[item.kind] || '资料',
+    tagsText: Array.isArray(item.tags) ? item.tags.join(" · ") : "",
+  })),
+);
+const onItemListScroll = (event) => {
+  const el = event.target;
+  if (!el || visibleLimit.value >= filtered.value.length) return;
+  if (el.scrollHeight - el.scrollTop - el.clientHeight < 200) {
+    visibleLimit.value += LIBRARY_PAGE_SIZE;
+  }
+};
+watch([folderId, query, selectedAccount], () => {
+  visibleLimit.value = LIBRARY_PAGE_SIZE;
+});
 const message = (e) => typeof e.data?.detail === 'string' ? e.data.detail : e.data?.detail?.message || e.message;
-const formatDate = (value) => new Date(value * 1000).toLocaleString();
+const formatDate = (value) => {
+  const dt = new Date(value * 1000);
+  return Number.isNaN(dt.getTime()) ? "Invalid Date" : LIBRARY_DATE_FORMATTER.format(dt);
+};
 const reportSummary = computed(() => {
   const report = selected.value?.report;
   if (!report) return {};
   const chats = report.query_scope || [];
   const interval = report.time_range;
   const format = (seconds) =>
-    new Intl.DateTimeFormat("zh-CN", {
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      timeZone: "UTC",
-    }).format(new Date((seconds + (report.timezone_offset || 0)) * 1000));
+    REPORT_TIME_FORMATTER.format(new Date((seconds + (report.timezone_offset || 0)) * 1000));
   const coverage =
     {
       complete: "范围已处理完成",
@@ -354,10 +487,15 @@ watch(
   selectedAccount,
   () => {
     generation++;
+    detailRequest++;
+    exportRequest++;
+    knowledgeOpen.value = false;
     if (pendingLibraryTarget?.account !== selectedAccount.value) pendingLibraryTarget = null;
     folders.value = [];
     items.value = [];
     selected.value = null;
+    detailLoading.value = false;
+    loadingItemId.value = "";
     showDossier.value = false;
     dossierDirty.value = false;
     dossierBusy.value = false;
@@ -372,10 +510,12 @@ watch(
   { immediate: true, flush: "sync" },
 );
 watch(() => revisions.value[selectedAccount.value], () => { if (selectedAccount.value) void load(); });
-watch(libraryNavigation, target => {
+watch(libraryNavigation, async target => {
   if (!target?.item_id) return;
   libraryNavigation.value = null;
-  if ((dirty.value || dossierDirty.value) && !window.confirm('打开资料会放弃尚未保存的修改，是否继续？')) return;
+  const token = generation;
+  if ((dirty.value || dossierDirty.value) && !(await appConfirm('打开资料会放弃尚未保存的修改，是否继续？', { danger: true }))) return;
+  if (token !== generation) return;
   if (!accounts.accounts.includes(target.account)) { error.value = '资料所属账号不可用，请刷新账号后重试。'; return; }
   selected.value = null;
   showDossier.value = false;
@@ -384,15 +524,45 @@ watch(libraryNavigation, target => {
   if (selectedAccount.value !== target.account) accounts.setSelectedAccount(target.account);
   else void load();
 }, { immediate: true });
-function changeAccount(event) {
-  if ((dirty.value || dossierDirty.value) && !window.confirm('切换账号会放弃尚未保存的修改，是否继续？')) { event.target.value = selectedAccount.value; return; }
-  accounts.setSelectedAccount(event.target.value);
+let confirmingAction = false
+async function changeAccount(event) {
+  const selectEl = event.target;
+  const nextAccount = selectEl.value;
+  if (confirmingAction) {
+    selectEl.value = selectedAccount.value;
+    return;
+  }
+  const token = generation;
+  if (dirty.value || dossierDirty.value) {
+    confirmingAction = true;
+    let ok = false;
+    try {
+      ok = await appConfirm('切换账号会放弃尚未保存的修改，是否继续？', { danger: true });
+    } finally {
+      confirmingAction = false;
+    }
+    if (!ok) {
+      selectEl.value = selectedAccount.value;
+      return;
+    }
+  }
+  if (token !== generation) {
+    selectEl.value = selectedAccount.value;
+    return;
+  }
+  accounts.setSelectedAccount(nextAccount);
 }
 async function refresh() {
   if (await accounts.ensureLoaded({ force: true })) await load();
 }
-function chooseFolder(id) {
-  if ((dirty.value || dossierDirty.value) && !window.confirm("放弃尚未保存的修改？")) return;
+async function chooseFolder(id) {
+  const token = generation;
+  if ((dirty.value || dossierDirty.value) && !(await appConfirm("放弃尚未保存的修改？", { danger: true }))) return;
+  if (token !== generation) return;
+  detailRequest++;
+  exportRequest++;
+  detailLoading.value = false;
+  loadingItemId.value = "";
   selected.value = null;
   dossierDirty.value = false;
   dossierBusy.value = false;
@@ -421,10 +591,11 @@ async function load() {
         pendingLibraryTarget = null;
         const item = items.value.find(item => item.id === target.item_id);
         if (!item) throw new Error('资料不存在，可能已被删除或恢复后的资料已变化，请返回搜索重新查询。');
-        if ((dirty.value || dossierDirty.value) && !window.confirm('打开资料会放弃尚未保存的修改，是否继续？')) return;
+        if ((dirty.value || dossierDirty.value) && !(await appConfirm('打开资料会放弃尚未保存的修改，是否继续？', { danger: true }))) return;
+        if (token !== generation || request !== loadRequest) return;
         folderId.value = item.folder_id;
         query.value = '';
-        select(item, true);
+        await select(item, true);
       }
     }
   } catch (e) {
@@ -436,12 +607,20 @@ async function load() {
     if (token === generation && request === loadRequest) loading.value = false;
   }
 }
-function select(item, confirmed = false) {
-  if (!confirmed && (dirty.value || dossierDirty.value) && !window.confirm("放弃尚未保存的修改？"))
-    return;
+const needsDetail = (item) =>
+  Boolean(
+    item &&
+      (item.content_omitted === true ||
+        typeof item.content !== "string" ||
+        (item.kind === "report" &&
+          (!item.report || typeof item.report.answer !== "string"))),
+  );
+function applySelected(item) {
   showDossier.value = false;
   dossierDirty.value = false;
   selected.value = item;
+  loadingItemId.value = "";
+  detailLoading.value = false;
   editingReport.value = false;
   draft.value = {
     title: item.title,
@@ -453,18 +632,75 @@ function select(item, confirmed = false) {
   };
   savedNotice.value = "";
 }
-function backToList() {
-  if (dirty.value && !window.confirm("放弃尚未保存的修改？")) return;
+async function select(item, confirmed = false) {
+  const token = generation;
+  if (!confirmed && (dirty.value || dossierDirty.value) && !(await appConfirm("放弃尚未保存的修改？", { danger: true })))
+    return;
+  if (token !== generation || suspended.value) return;
+  const reqId = ++detailRequest;
+  exportRequest++;
+  const account = selectedAccount.value;
+  error.value = "";
+  savedNotice.value = "";
+  showDossier.value = false;
+  dossierDirty.value = false;
+  if (!needsDetail(item)) {
+    applySelected(item);
+    return;
+  }
+  selected.value = null;
+  loadingItemId.value = item.id;
+  detailLoading.value = true;
+  try {
+    const full = await api.getItem(account, item.id);
+    if (token !== generation || reqId !== detailRequest || suspended.value) return;
+    if (
+      !full ||
+      typeof full.content !== "string" ||
+      (full.kind === "report" && typeof full.report?.answer !== "string")
+    ) {
+      throw new Error("资料详情不完整，请刷新后重试。");
+    }
+    applySelected(full);
+  } catch (e) {
+    if (token === generation && reqId === detailRequest && !suspended.value) {
+      selected.value = null;
+      loadingItemId.value = "";
+      error.value = message(e);
+    }
+  } finally {
+    if (token === generation && reqId === detailRequest) {
+      detailLoading.value = false;
+      if (!selected.value) loadingItemId.value = "";
+    }
+  }
+}
+async function backToList() {
+  const token = generation;
+  if (dirty.value && !(await appConfirm("放弃尚未保存的修改？", { danger: true }))) return;
+  if (token !== generation) return;
+  detailRequest++;
+  exportRequest++;
+  detailLoading.value = false;
+  loadingItemId.value = "";
   selected.value = null;
   savedNotice.value = "";
 }
-function openDossier() {
-  if (dirty.value && !window.confirm("放弃尚未保存的修改？")) return;
+async function openDossier() {
+  const token = generation;
+  if (dirty.value && !(await appConfirm("放弃尚未保存的修改？", { danger: true }))) return;
+  if (token !== generation) return;
+  detailRequest++;
+  exportRequest++;
+  detailLoading.value = false;
+  loadingItemId.value = "";
   selected.value = null;
   showDossier.value = true;
 }
-function closeDossier() {
-  if (dossierDirty.value && !window.confirm("放弃尚未保存的版本说明？")) return;
+async function closeDossier() {
+  const token = generation;
+  if (dossierDirty.value && !(await appConfirm("放弃尚未保存的版本说明？", { danger: true }))) return;
+  if (token !== generation) return;
   showDossier.value = false;
   dossierDirty.value = false;
   dossierBusy.value = false;
@@ -490,9 +726,9 @@ function createFolder() {
   return perform(async (account, current) => {
     const folder = await api.createFolder(account, { name });
     if (current()) {
-      folders.value.push(folder);
+      folders.value = [...folders.value, folder];
       folderName.value = "";
-      chooseFolder(folder.id);
+      await chooseFolder(folder.id);
     }
   });
 }
@@ -505,10 +741,19 @@ function renameFolder() {
       folders.value = folders.value.map((f) => (f.id === id ? folder : f));
   });
 }
-function removeFolder() {
+async function removeFolder() {
   const id = folderId.value;
-  if (!window.confirm("删除资料夹、全部历史版本及其中保存的副本？其他资料夹仍引用的附件会保留，微信原记录不会被删除。"))
-    return;
+  if (!id || busy.value || confirmingAction) return;
+  const token = generation;
+  confirmingAction = true;
+  let ok = false;
+  try {
+    ok = await appConfirm("删除资料夹、全部历史版本及其中保存的副本？其他资料夹仍引用的附件会保留，微信原记录不会被删除。", { danger: true });
+  } finally {
+    confirmingAction = false;
+  }
+  if (!ok) return;
+  if (token !== generation || busy.value || folderId.value !== id) return;
   const clearDeleted = () => {
     folderId.value = "";
     showDossier.value = false;
@@ -522,9 +767,19 @@ function removeFolder() {
     if (current()) clearDeleted();
   }, clearDeleted);
 }
-function removeItem() {
-  const id = selected.value.id;
-  if (!window.confirm("从当前资料中删除此副本？已保存的专题历史版本仍会保留这份资料及附件，微信原记录不会被删除。")) return;
+async function removeItem() {
+  const id = selected.value?.id;
+  if (!id || busy.value || confirmingAction) return;
+  const token = generation;
+  confirmingAction = true;
+  let ok = false;
+  try {
+    ok = await appConfirm("从当前资料中删除此副本？已保存的专题历史版本仍会保留这份资料及附件，微信原记录不会被删除。", { danger: true });
+  } finally {
+    confirmingAction = false;
+  }
+  if (!ok) return;
+  if (token !== generation || busy.value || selected.value?.id !== id) return;
   const clearDeleted = () => {
     items.value = items.value.filter((i) => i.id !== id);
     if (selected.value?.id === id) selected.value = null;
@@ -560,13 +815,60 @@ function save() {
 }
 function exportFile(format) {
   const item = selected.value;
+  if (!item || suspended.value) return;
+  if (format === "pdf") {
+    if (!hasDesktopPdf()) {
+      error.value = "导出 PDF 仅桌面端支持，请在桌面客户端中使用。";
+      return;
+    }
+    if (privacyMode.value) {
+      error.value = "隐私模式下暂不能导出 PDF，请先关闭隐私模式。";
+      return;
+    }
+  }
+  const reqId = ++exportRequest;
+  savedNotice.value = "";
+  const isExportCurrent = (account, current) =>
+    current() &&
+    reqId === exportRequest &&
+    !suspended.value &&
+    selectedAccount.value === account &&
+    selected.value?.id === item.id;
   return perform(async (account, current) => {
+    const safeStem = item.title.replace(/[<>:"/\\|?*]/g, "_") || "资料";
+    if (format === "pdf") {
+      const raw = await api.exportItem(account, item.id, "pdf");
+      if (!isExportCurrent(account, current)) return;
+      let payload = raw;
+      if (typeof Blob !== "undefined" && raw instanceof Blob) {
+        payload = JSON.parse(await raw.text());
+      } else if (typeof raw === "string") {
+        payload = JSON.parse(raw);
+      }
+      if (!payload || typeof payload.document !== "object" || !payload.document) {
+        throw new Error("后端未返回有效的 PDF 报告数据。");
+      }
+      if (!isExportCurrent(account, current)) return;
+      const result = await window.wechatDesktop.exportReportPdf({
+        account,
+        filename: payload.filename || `${safeStem}.pdf`,
+        document: payload.document,
+      });
+      if (!isExportCurrent(account, current)) return;
+      if (result?.canceled) return;
+      if (!result?.ok) {
+        throw new Error("桌面端未确认 PDF 已保存。");
+      }
+      savedNotice.value = result.filename ? `已导出 ${result.filename}` : "已导出 PDF";
+      return;
+    }
     const blob = await api.exportItem(account, item.id, format);
-    if (!current()) return;
+    if (!isExportCurrent(account, current)) return;
+    const suffix = format === "markdown" ? "md" : format === "docx" ? "docx" : "html";
     const url = URL.createObjectURL(blob),
       link = document.createElement("a");
     link.href = url;
-    link.download = `${item.title.replace(/[<>:"/\\|?*]/g, "_")}.${format === "markdown" ? "md" : "html"}`;
+    link.download = `${safeStem}.${suffix}`;
     link.click();
     URL.revokeObjectURL(url);
   });
@@ -579,9 +881,30 @@ function downloadAttachment() {
     saveAttachmentDownload(response);
   });
 }
-function locate(source) {
+async function openFavorite(source) {
+  if (!canOpenChat.value) { error.value = '请先导入对应账号的聊天数据，再查看原收藏。已恢复的资料副本可以继续查看。'; return; }
+  const token = generation;
+  if (dossierDirty.value && !(await appConfirm("查看原收藏会离开当前页，放弃尚未保存的版本说明？", { danger: true }))) return;
+  if (token !== generation) return;
+  return perform(async (account) => {
+    await openSearchVisit({
+      props: { account, revision: revisions.value[account] || 0, embedded: false },
+      view: "library",
+      path: "/favorites",
+      target: {
+        origin: "library",
+        account,
+        localId: Number(source.local_id),
+        serverId: String(source.server_id),
+      },
+    });
+  });
+}
+async function locate(source) {
   if (!canOpenChat.value) { error.value = '请先导入对应账号的聊天数据，再打开原消息。已恢复的资料副本可以继续查看。'; return; }
-  if (dossierDirty.value && !window.confirm("打开原消息会离开当前页，放弃尚未保存的版本说明？")) return;
+  const token = generation;
+  if (dossierDirty.value && !(await appConfirm("打开原消息会离开当前页，放弃尚未保存的版本说明？", { danger: true }))) return;
+  if (token !== generation) return;
   return perform(async (account, current) => {
     navigation.value = { ...source, kind: "source", account };
     const target = navigation.value;
@@ -596,7 +919,7 @@ function locate(source) {
   });
 }
 onMounted(() => accounts.ensureLoaded());
-onUnmounted(() => { generation++; loadRequest++; });
+onUnmounted(() => { generation++; loadRequest++; detailRequest++; exportRequest++; });
 </script>
 <style scoped>
 .library-account-toolbar { display: flex; align-items: end; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
@@ -609,6 +932,7 @@ onUnmounted(() => { generation++; loadRequest++; });
 .saved-attachment img, .saved-attachment video { display: block; max-width: 100%; max-height: 400px; margin: 12px 0; }
 .extraction-summary { margin: 12px 0; line-height: 1.7; overflow-wrap: anywhere; }
 .library-page {
+  container: library / inline-size;
   height: 100vh;
   display: flex;
   flex-direction: column;
@@ -704,6 +1028,22 @@ textarea:focus-visible {
   min-width: 0;
   flex: 1;
 }
+.item-list .item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 76px;
+}
+.item-load-more {
+  width: 100%;
+  margin: 8px 0;
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--app-text-secondary);
+}
+.library-page .privacy-blur,
+.library-page :deep(.privacy-blur) {
+  transition: none;
+}
+
 .folder,
 .item {
   display: flex;
@@ -782,7 +1122,7 @@ pre {
   font-size: 13px;
   line-height: 1.6;
 }
-@media (max-width: 1050px) {
+@container library (max-width: 982px) {
   .library-layout {
     grid-template-columns: 170px minmax(0, 1fr);
   }
@@ -807,7 +1147,7 @@ pre {
     border-right: 0;
   }
 }
-@media (max-width: 600px) {
+@container library (max-width: 532px) {
   .library-layout {
     grid-template-columns: 1fr;
     overflow: auto;

@@ -3,6 +3,7 @@ import asyncio
 import json
 import hashlib
 import time
+import uuid
 from urllib.parse import urlparse, quote
 
 import httpx
@@ -70,17 +71,21 @@ def documented_metadata(profile, model):
 class ModelCatalog:
     def __init__(self, root, store=None):
         self.store = store
+        self.previews = {}
+        self.notice = ''
         self.path = root / 'models-dev.json'
         self.data, self.checked_at, self.updated_at = {}, 0, 0
         self.lock = asyncio.Lock()
         self.refresh_task = None
         try:
-            cached = json.loads(self.path.read_text(encoding='utf-8'))
-            if isinstance(cached['data'], dict):
-                self.data = cached['data']
-                self.updated_at = self.checked_at = float(cached['updated_at'])
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
+            raw = self.path.read_text(encoding='utf-8')
+        except FileNotFoundError:
+            return
+        cached = json.loads(raw)
+        if not isinstance(cached['data'], dict) or type(cached['updated_at']) not in (int, float):
+            raise ValueError('公共模型目录缓存格式无效。')
+        self.data = cached['data']
+        self.updated_at = self.checked_at = cached['updated_at']
 
     def refresh_in_background(self):
         """界面优先读取本地配置，目录更新不占用提交消息的关键路径。"""
@@ -98,16 +103,21 @@ class ModelCatalog:
                     response.raise_for_status()
                     data = response.json()
                 if not isinstance(data, dict) or not any(isinstance(p, dict) and isinstance(p.get('models'), dict) for p in data.values()):
-                    return
-                self.data, self.updated_at = data, time.time()
+                    raise ValueError('公共目录未提供模型数据。')
+                updated = time.time()
                 temporary = self.path.with_suffix('.tmp')
-                temporary.write_text(json.dumps({'data': data, 'updated_at': self.updated_at}, ensure_ascii=False), encoding='utf-8')
+                temporary.write_text(json.dumps({'data': data, 'updated_at': updated}, ensure_ascii=False), encoding='utf-8')
                 temporary.replace(self.path)
-            except (httpx.HTTPError, OSError, ValueError):
-                # 离线保留上次成功目录，不阻断已有服务和手动配置。
-                pass
+                self.data, self.updated_at, self.notice = data, updated, ''
+            except (httpx.HTTPError, OSError, ValueError) as exc:
+                # An optional public catalog is not the user's chosen inference service.
+                detail = '保留上次目录。' if self.data else '没有可用缓存。'
+                self.notice = f'公共模型目录更新失败（{type(exc).__name__}）。{detail}可手动配置模型能力。'
 
     def lookup(self, profile, model=None):
+        if profile.get('provider') == 'chatgpt':
+            # API key prices and capabilities do not describe the subscribed workspace.
+            return None
         model = model or profile.get('model', '')
         provider = PROVIDER_IDS.get(profile.get('provider'), profile.get('provider'))
         host = urlparse(profile.get('base_url', '')).hostname
@@ -163,11 +173,43 @@ class ModelCatalog:
             for item in items:
                 self.store.put('model_capabilities', {'metadata': item}, id=self.upstream_key(profile, item['id']))
 
-    def automatic(self, profile, model=None):
+    @staticmethod
+    def _target(profile):
+        # This fingerprint stays in memory; never put a verifier for the API key on disk.
+        fields = [profile['provider'], profile['base_url'].rstrip('/'), profile['protocol'], profile.get('api_key') or '']
+        return hashlib.sha256(json.dumps(fields).encode()).digest()
+
+    def preview(self, profile, items):
+        ticket = uuid.uuid4().hex
+        if len(self.previews) >= 16:
+            del self.previews[next(iter(self.previews))]
+        self.previews[ticket] = (self._target(profile), {item['id']: item for item in items})
+        details = [item | (self.automatic(profile, item['id'], upstream=item) or {}) for item in items]
+        return dict(catalog_id=ticket, models=[item['id'] for item in items], model_details=details, notice=self.notice)
+
+    def save_capabilities(self, profile, old, ticket, *, manual=False):
+        selected = {profile['model'], *profile.get('saved_models', [])} if profile else set()
+        if ticket:
+            target, items = self.previews.get(ticket, (None, None))
+            if target != self._target(profile):
+                raise ValueError('模型列表已过期或服务发生变化，请重新获取。')
+            if manual and profile['model'] not in items:
+                selected.remove(profile['model'])
+            if not selected.issubset(items):
+                raise ValueError('所选模型不在本次服务列表中，请重新选择或明确手动输入。')
+        if old:
+            keep = selected if profile and self._target(profile) == self._target(old) else set()
+            for model in {old['model'], *old.get('saved_models', [])} - keep:
+                self.store.delete('model_capabilities', self.upstream_key(old, model))
+        if ticket:
+            self.remember(profile, [items[m] for m in selected])
+
+    def automatic(self, profile, model=None, *, upstream=None):
         model = model or profile.get('model', '')
         catalog = self.lookup(profile, model) or {}
-        saved = self.store.get('model_capabilities', self.upstream_key(profile, model)) if self.store else None
-        upstream = saved.get('metadata', {}) if saved else {}
+        if upstream is None:
+            saved = self.store.get('model_capabilities', self.upstream_key(profile, model)) if self.store and profile.get('id') else None
+            upstream = saved['metadata'] if saved else {}
         metadata = documented_metadata(profile, model)
         sources = {key: 'provider-docs' for key in metadata}
         metadata.update({key: value for key, value in catalog.items() if value is not None})

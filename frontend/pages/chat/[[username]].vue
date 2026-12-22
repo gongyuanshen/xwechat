@@ -1,26 +1,108 @@
 <template>
-  <div ref="chatPageRef" class="chat-page-shell relative h-screen w-full min-w-0 flex overflow-hidden">
-    <SessionListPanel :state="chatState" />
+  <div ref="chatPageRef" class="chat-page-shell relative h-screen w-full min-w-0 flex overflow-hidden" :class="{ 'is-popout': isPopoutMode }">
+    <SessionListPanel v-if="!isPopoutMode" :state="chatState" @lookup="startLookup" @review="startReview" @close-lookup="lookup = null">
+      <template #inbox>
+        <AutoReplyInbox v-if="selectedAccount && !privacyMode && !mediaSuspended" :account="selectedAccount"
+          @select="openSettingsDialog('auto-reply', $event)" />
+      </template>
+    </SessionListPanel>
+    <MessageReview v-if="lookup?.view === 'review'" :account="selectedAccount" :revision="profiles.revisions[selectedAccount] || 0"
+      :generation="snapshotRefresh.status.value ? snapshotRefresh.status.value.generation ?? 'legacy' : undefined" @close="lookup = null" />
+    <SearchWorkspace v-else-if="lookup" ref="lookupPanel" embedded :term="searchQuery" :chat-account="selectedAccount" @close="lookup = null" />
 
+    <div v-show="!lookup" class="chat-workspace relative flex min-w-0 flex-1">
     <div class="chat-page-main flex-1 flex flex-col min-h-0 min-w-0">
       <div class="flex-1 flex min-h-0 min-w-0">
-        <ConversationPane v-show="!insightsPanelOpen || !selectedContact" :state="chatState" />
-        <ChatInsightsPanel v-if="insightsPanelOpen && selectedContact" :key="`${selectedAccount}:${selectedContact.username}`" :state="insightsState" :recognition="recognitionState" :contact="selectedContact" :locate-source="locateInsightSource" :privacy-mode="privacyMode" :show-settings="insightsSettingsOpen" @close="insightsPanelOpen = false" />
+        <ConversationPane
+          v-show="!insightsPanelOpen || !selectedContact"
+          :state="chatState"
+        />
+        <ChatInsightsPanel v-if="insightsPanelOpen && selectedContact" :key="`${selectedAccount}:${selectedContact.username}`" :state="insightsState" :recognition="recognitionState" :contact="selectedContact" :locate-source="locateInsightSource" :privacy-mode="privacyMode" :show-settings="insightsSettingsOpen" @configure="openSettingsDialog('ai')" @close="insightsPanelOpen = false" />
       </div>
     </div>
 
-    <ResourceSidebar :state="chatState" />
-    <VoiceTranscriptionSidebar :state="chatState" />
+    <ResourceSidebar v-if="messageState.resourceSidebarOpen.value" :state="chatState" />
+    <VoiceTranscriptionSidebar v-if="voiceSidebarOpen" :state="chatState" />
+    <SessionDetailDrawer
+      v-if="sessionDetailDrawerOpen"
+      open
+      :api="api"
+      :account="selectedAccount"
+      :username="selectedContact?.username"
+      :snapshot-generation="snapshotRefresh.status.value ? snapshotRefresh.status.value.generation ?? 'legacy' : undefined"
+      :contact="selectedContact"
+      :privacy-mode="privacyMode"
+      :active-sender-filter="searchState.senderFilterUsername.value"
+      :active-kind-filter="messageTypeFilter"
+      :can-popout="canOpenSessionPopout"
+      :minutes-enabled="canOpenMinutes"
+      :jump-disabled="isLoadingMessages || searchState.isJumpingToFirst.value"
+      :export-disabled="exportState.isExportCreating.value"
+      :can-open-related-chat="!isPopoutMode"
+      :show-mode-switch="!isPopoutMode"
+      :class="{ 'session-detail-drawer--overlay': isPopoutMode }"
+      @close="closeSessionDetailDrawer"
+      @switch-ai="switchDrawerToAi"
+      @filter-kind="filterSessionDetailKind"
+      @filter-sender="onFilterSender"
+      @open-chat="openSessionDetailRelatedChat"
+      @open-insights="closeSessionDetailDrawer(); toggleInsightsPanel()"
+      @open-chat-minutes="closeSessionDetailDrawer(); openChatMinutes()"
+      @open-export="closeSessionDetailDrawer(); exportState.openExportModal()"
+      @open-messages="openAllSessionDetailMessages"
+      @jump-first="jumpToSessionDetailFirst"
+      @jump-shard="jumpToSessionDetailShard"
+      @open-popout="openSessionPopout(selectedContact)"
+    />
     <GroupMembersSidebar
       v-if="groupMembersSidebarOpen && selectedContact?.isGroup"
       :key="`${selectedAccount}:${selectedContact.username}`"
       :account="selectedAccount"
       :username="selectedContact.username"
       :privacy-mode="privacyMode"
+      :active-sender-filter="searchState.senderFilterUsername.value"
       :state="chatState"
+      @mention-member="onMentionMember"
+      @filter-sender="onFilterSender"
     />
-    <ChatAgentPanel v-if="aiSidebarOpen" :account="selectedAccount" :contact="selectedContact" :contacts="contacts" :focus-task-id="aiFocusTaskId" :locate-source="locateAiSource" :prepare-source="prepareAiSource" :profile-state="chatState" @close="aiSidebarOpen = false" />
-    <ChatOverlays :state="chatState" />
+    <ChatAgentPanel v-if="aiSidebarOpen" :account="selectedAccount" :contact="selectedContact" :contacts="contacts" :focus-task-id="aiFocusTaskId" :locate-source="locateAiSource" :prepare-source="prepareAiSource" :profile-state="chatState" :show-mode-switch="!isPopoutMode && !!selectedContact" @close="aiSidebarOpen = false" @switch-detail="switchDrawerToDetail" />
+    <ChatOverlays
+      v-if="overlaysMounted"
+      :state="chatState"
+      :minutes-search-count="canOpenMinutes ? (minutesSearchSelection?.hits.length ?? 0) : 0"
+      @quote-message="onQuoteMessage"
+      @mention-member="onMentionMember"
+      @open-search-minutes="openSearchMinutes"
+    />
+    </div>
+    <ChatMinutesDialog
+      v-if="minutesRequest"
+      v-model:model-id="minutesModelId"
+      v-model:format="minutesFormat"
+      :scope="minutesRequest.search
+        ? `当前会话 · 已加载的前 ${minutesRequest.search.hits.length} 条${minutesRequest.search.keyword ? '关键词结果' : '类型筛选结果'}`
+        : '当前会话 · 最近 80 条消息以内'"
+      :profiles="minutesProfiles"
+      :busy="minutesBusy"
+      :result="minutesResult"
+      :error="minutesError"
+      :output-label="minutesOutputLabel"
+      @close="closeChatMinutes"
+      @generate="generateChatMinutes"
+      @open-output="openMinutesOutput"
+    />
+    <QuickSwitcher
+      v-if="quickSwitcherOpen"
+      :open="quickSwitcherOpen"
+      :contacts="contacts"
+      :selected-username="selectedContact?.username"
+      :account="selectedAccount || ''"
+      :privacy-mode="privacyMode"
+      :can-popout="canOpenSessionPopout"
+      @select="selectQuickSwitcherContact"
+      @popout="openSessionPopout"
+      @close="closeQuickSwitcher"
+    />
   </div>
 </template>
 
@@ -29,19 +111,36 @@ import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted,
 import { onBeforeRouteLeave } from 'vue-router'
 import { storeToRefs } from 'pinia'
 
-import ResourceSidebar from '~/components/chat/ResourceSidebar.vue'
-import VoiceTranscriptionSidebar from '~/components/chat/VoiceTranscriptionSidebar.vue'
-import GroupMembersSidebar from '~/components/chat/GroupMembersSidebar.vue'
-import ChatAgentPanel from '~/components/chat/ChatAgentPanel.vue'
-import ChatInsightsPanel from '~/components/chat/ChatInsightsPanel.vue'
+import AutoReplyInbox from '~/components/chat/AutoReplyInbox.vue'
+import { useSearchVisit } from '~/composables/useSearchVisit'
+import { useApplicationAccountsStore } from '~/stores/applicationAccounts'
+import { defineNamedAsyncComponent } from '~/utils/asyncComponent'
+import { CHAT_PANEL_LOADERS, useAppPreload } from '~/composables/useAppPreload'
+import { useChatWarmup } from '~/composables/chat/useChatWarmup'
+
+const ResourceSidebar = defineNamedAsyncComponent('ResourceSidebar', CHAT_PANEL_LOADERS.ResourceSidebar)
+const VoiceTranscriptionSidebar = defineNamedAsyncComponent('VoiceTranscriptionSidebar', CHAT_PANEL_LOADERS.VoiceTranscriptionSidebar)
+const QuickSwitcher = defineNamedAsyncComponent('QuickSwitcher', CHAT_PANEL_LOADERS.QuickSwitcher)
+const ChatOverlays = defineNamedAsyncComponent('ChatOverlays', CHAT_PANEL_LOADERS.ChatOverlays)
+const MessageReview = defineNamedAsyncComponent('MessageReview', CHAT_PANEL_LOADERS.MessageReview)
+const SearchWorkspace = defineNamedAsyncComponent('SearchWorkspace', CHAT_PANEL_LOADERS.SearchWorkspace)
+const GroupMembersSidebar = defineNamedAsyncComponent('GroupMembersSidebar', CHAT_PANEL_LOADERS.GroupMembersSidebar)
+const SessionDetailDrawer = defineNamedAsyncComponent('SessionDetailDrawer', CHAT_PANEL_LOADERS.SessionDetailDrawer)
+const ChatAgentPanel = defineNamedAsyncComponent('ChatAgentPanel', CHAT_PANEL_LOADERS.ChatAgentPanel)
+const ChatInsightsPanel = defineNamedAsyncComponent('ChatInsightsPanel', CHAT_PANEL_LOADERS.ChatInsightsPanel)
+const ChatMinutesDialog = defineNamedAsyncComponent('ChatMinutesDialog', CHAT_PANEL_LOADERS.ChatMinutesDialog)
 import { useChatInsights } from '~/composables/chat/useChatInsights'
 import { useMessageRecognition } from '~/composables/chat/useMessageRecognition'
 import { useApi } from '~/composables/useApi'
 import { createEmptySearchContext, useChatSearch } from '~/composables/chat/useChatSearch'
 import { useChatSessions } from '~/composables/chat/useChatSessions'
+import { useDesktopSuspended } from '~/composables/useDesktopSuspended'
 import { useChatMessages } from '~/composables/chat/useChatMessages'
+import { useChatReceiptSync } from '~/composables/chat/useChatReceiptSync'
 import { useSnapshotRefresh } from '~/composables/chat/useSnapshotRefresh'
+import { useGroupPins } from '~/composables/chat/useGroupPins'
 import { useChatExport } from '~/composables/chat/useChatExport'
+import { useChatMinutes } from '~/composables/chat/useChatMinutes'
 import { useChatEditing } from '~/composables/chat/useChatEditing'
 import { useChatHistoryWindows } from '~/composables/chat/useChatHistoryWindows'
 import {
@@ -59,9 +158,13 @@ import { heatColor } from '~/lib/wrapped/heatmap'
 import { parseTextWithEmoji } from '~/lib/wechat-emojis'
 import { PROJECT_VOICE_TRANSCRIPTS_INVALIDATED_EVENT } from '~/lib/voice-transcript-invalidation'
 import { useChatAccountsStore } from '~/stores/chatAccounts'
+import { useFluidStatusStore } from '~/stores/fluidStatus'
 import { showErrorAlert } from '~/composables/useErrorNotice'
 import { createAiNavigationConsumer } from '~/utils/createAiNavigationConsumer'
+import { makeSessionDraftKey } from '~/utils/nativeSendHelpers'
 import { usePrivacyStore } from '~/stores/privacy'
+import { isImeComposing } from '~/utils/ime'
+import { hasBlockingModal } from '~/utils/modal'
 
 defineOptions({ name: 'ChatPage' })
 definePageMeta({
@@ -76,6 +179,9 @@ const route = useRoute()
 const chatPageRef = ref(null)
 const chatPageActive = ref(true)
 const snapshotRefreshReady = ref(false)
+const quickSwitcherOpen = ref(false)
+const quickSwitcherRequested = useState('quick-switcher-requested', () => false)
+let quickSwitcherOpener = null
 let chatInitialized = false
 let savedScrollPositions = []
 const api = useApi()
@@ -83,6 +189,7 @@ const apiBase = useApiBase()
 const { openDialog: openSettingsDialog } = useSettingsDialog()
 
 const routeUsername = computed(() => {
+  if (chatAccounts.isSessionWindow) return chatAccounts.sessionTarget?.username || ''
   const raw = route.params.username
   return (Array.isArray(raw) ? raw[0] : raw) || ''
 })
@@ -95,6 +202,7 @@ const isDesktopShell = () => {
 const desktopDebugEnabled = ref(false)
 const chatBootstrapStartedAt = process.client && typeof performance !== 'undefined' ? performance.now() : 0
 let messageLoadSequence = 0
+let selectionLoad = null
 let firstSelectContactLogged = false
 let firstLoadMessagesLogged = false
 
@@ -174,9 +282,13 @@ privacyStore.init()
 const { privacyMode } = storeToRefs(privacyStore)
 
 const chatAccounts = useChatAccountsStore()
+const isPopoutMode = computed(() => chatAccounts.isSessionWindow === true)
+const canOpenSessionPopout = computed(() => process.client && !isPopoutMode.value &&
+  typeof window.wechatDesktop?.openSessionChatWindow === 'function')
 const { selectedAccount } = storeToRefs(chatAccounts)
 
 const searchContext = ref(createEmptySearchContext())
+const senderFilter = ref(null)
 
 const sessionState = useChatSessions({
   chatAccounts,
@@ -203,15 +315,62 @@ const {
   resetSessionListWidth
 } = sessionState
 
+const { visit: searchVisit, lookup, epoch: searchEpoch, suspended: searchSuspended, clear: clearSearchVisit } = useSearchVisit()
+const profiles = useApplicationAccountsStore()
+const lookupPanel = ref(null)
+function startReview() {
+  if (isPopoutMode.value || searchSuspended.value || !selectedAccount.value) return
+  searchState.closeMessageSearch('message-review')
+  searchState.closeTimeSidebar()
+  clearSearchVisit()
+  lookup.value = { account: selectedAccount.value, q: '', view: 'review' }
+}
+function startLookup() {
+  if (isPopoutMode.value || searchSuspended.value) return
+  if (lookup.value && lookup.value.view !== 'review') {
+    lookup.value.q = searchQuery.value
+    return lookupPanel.value?.search?.()
+  }
+  searchState.closeMessageSearch('unified-search')
+  searchState.closeTimeSidebar()
+  clearSearchVisit()
+  lookup.value = { account: selectedAccount.value, q: searchQuery.value }
+}
+watch(lookup, request => { searchQuery.value = request ? request.q : '' }, { flush: 'sync' })
+watch([selectedAccount, searchEpoch, () => profiles.revisions[selectedAccount.value]], () => {
+  lookup.value = null
+  searchQuery.value = ''
+}, { flush: 'sync' })
+
+const mediaSuspended = useDesktopSuspended()
 const messageState = useChatMessages({
+  suspended: computed(() => !chatPageActive.value || mediaSuspended.value),
   api,
   apiBase,
   selectedAccount,
   selectedContact,
   privacyMode,
   searchContext,
-  onSnapshotChanged: () => snapshotRefresh.refreshView()
+  senderFilter,
+  onSnapshotChanged: () => snapshotRefresh.refreshView(),
+  onSendReceiptChanged: notifySendReceiptChanged
 })
+
+const publishSendReceipt = useChatReceiptSync({
+  account: selectedAccount,
+  username: computed(() => selectedContact.value?.username),
+  active: computed(() => isDesktopShell() && chatPageActive.value && snapshotRefreshReady.value),
+  onReceiptChanged: messageState.refreshLedgerReceipt
+})
+
+function notifySendReceiptChanged(account, username, intentId) {
+  if (!isDesktopShell()) return
+  try {
+    publishSendReceipt(account, username, intentId)
+  } catch (error) {
+    messageState.sendOperationsError.value = `回执同步通知失败：${error.message}`
+  }
+}
 
 const {
   allMessages,
@@ -222,12 +381,13 @@ const {
   isLoadingMessages,
   messagesError,
   messageContainerRef,
+  messageWindow,
+  positioningMessage,
   showJumpToBottom,
   messagePageSize,
   messageTypeFilter,
   messageTypeFilterOptions,
   reverseMessageSides,
-  previewImageUrl,
   previewVideoUrl,
   previewVideoPosterUrl,
   previewVideoError,
@@ -292,7 +452,11 @@ const loadGroupAnnouncement = async (username) => {
       || target !== String(selectedContact.value?.username || '').trim()
     ) return
     groupAnnouncement.value = String(response?.contact?.announcement || '').trim()
-  } catch {}
+  } catch (error) {
+    if (seq === groupAnnouncementRequestSeq && account === String(selectedAccount.value || '').trim()) {
+      console.warn('[chat] 加载群公告失败:', error)
+    }
+  }
 }
 
 const openGroupAnnouncement = () => {
@@ -350,14 +514,24 @@ const runMessageLoad = async ({ username, reset = true, deferUntilPaint = false,
   return true
 }
 
+let snapshotWindowLoadState = { seq: 0, username: '', status: '' }
+
 const selectContact = async (contact, options = {}) => {
   if (!contact) return
+  if (isPopoutMode.value && (contact.username !== chatAccounts.sessionTarget?.username ||
+      selectedAccount.value !== chatAccounts.sessionTarget?.account)) {
+    throw new Error('独立窗口不能切换会话')
+  }
   const selectionReason = String(options.reason || 'manual-select').trim() || 'manual-select'
   const loadToken = nextMessageLoadToken()
+  const prevUsername = selectedContact.value?.username || ''
   const nextUsername = contact?.username || ''
   if (searchContext.value?.active && searchContext.value.username && searchContext.value.username !== nextUsername) {
-    await exitSearchContext()
+    await exitSearchContext({ applyPending: false })
   }
+  if (options.expectedAccount &&
+      (selectedAccount.value !== options.expectedAccount || !chatPageActive.value || loadToken !== messageLoadSequence)) return
+  if (['manual-select', 'quick-switcher', 'desktop-notification'].includes(selectionReason)) lookup.value = null
 
   const isFirstSelect = !firstSelectContactLogged
   if (isFirstSelect) {
@@ -371,21 +545,65 @@ const selectContact = async (contact, options = {}) => {
     syncRoute: options.syncRoute !== false
   })
 
-  if (selectedContact.value?.username !== nextUsername) savedScrollPositions = []
+  const accountAtSelect = selectedAccount.value
+  if (prevUsername !== nextUsername) savedScrollPositions = []
   selectedContact.value = contact
   if (!nextUsername) return
 
   if (!options.skipLoadMessages) {
-    void runMessageLoad({
-      username: nextUsername,
-      reset: true,
-      deferUntilPaint: !!options.deferLoadMessages,
-      reason: selectionReason,
-      token: loadToken
-    })
+    const canApplyPending = Boolean(
+      prevUsername
+      && nextUsername !== prevUsername
+      && typeof snapshotRefresh !== 'undefined'
+      && snapshotRefresh?.hasPendingUpdate?.value
+      && !snapshotRefresh?.paused?.value
+      && snapshotRefreshReady?.value
+      && !(typeof mediaSuspended !== 'undefined' && mediaSuspended?.value)
+      && !searchState?.isViewingSearchResults?.()
+    )
+    if (canApplyPending) {
+      const beforeSnapshotLoadSeq = snapshotWindowLoadState.seq
+      selectionLoad = (async () => {
+        try {
+          await snapshotRefresh.applyPendingUpdate()
+        } catch (error) {
+          console.warn('[chat] 切换会话应用待更新快照失败，回退常规加载:', error)
+        }
+        if (
+          loadToken !== messageLoadSequence
+          || !chatPageActive.value
+          || selectedAccount.value !== accountAtSelect
+          || selectedContact.value?.username !== nextUsername
+          || (typeof mediaSuspended !== 'undefined' && mediaSuspended?.value)
+        ) {
+          return false
+        }
+        if (
+          snapshotWindowLoadState.seq > beforeSnapshotLoadSeq
+          && snapshotWindowLoadState.username === nextUsername
+        ) {
+          return snapshotWindowLoadState.status === 'loaded'
+        }
+        return runMessageLoad({
+          username: nextUsername,
+          reset: true,
+          deferUntilPaint: !!options.deferLoadMessages,
+          reason: selectionReason,
+          token: loadToken
+        })
+      })()
+    } else {
+      selectionLoad = runMessageLoad({
+        username: nextUsername,
+        reset: true,
+        deferUntilPaint: !!options.deferLoadMessages,
+        reason: selectionReason,
+        token: loadToken
+      })
+    }
   }
 
-  if (chatPageActive.value && options.syncRoute !== false && nextUsername) {
+  if (!isPopoutMode.value && chatPageActive.value && options.syncRoute !== false && nextUsername) {
     const current = routeUsername.value || ''
     if (current !== nextUsername) {
       await navigateTo(buildChatPath(nextUsername), { replace: options.replaceRoute !== false })
@@ -395,9 +613,10 @@ const selectContact = async (contact, options = {}) => {
 
 const applyRouteSelection = async (options = {}) => {
   if (!chatPageActive.value) return
+  if (isPopoutMode.value && !chatAccounts.sessionTarget) return
   const selectionReason = String(options.reason || 'route-selection').trim() || 'route-selection'
   const requested = routeUsername.value || ''
-  const fallbackToFirstWhenMissing = !!options.fallbackToFirstWhenMissing
+  const fallbackToFirstWhenMissing = !isPopoutMode.value && !!options.fallbackToFirstWhenMissing
   // Returning via the chat icon should resume the conversation, not select row one.
   if (!requested && selectedContact.value?.username) {
     await navigateTo(buildChatPath(selectedContact.value.username), { replace: true })
@@ -470,6 +689,8 @@ const searchState = useChatSearch({
   messagesMeta,
   messages,
   messageContainerRef,
+  messageWindow,
+  positioningMessage,
   messagePageSize,
   hasMoreMessages,
   isLoadingMessages,
@@ -479,30 +700,84 @@ const searchState = useChatSearch({
   flashMessage,
   highlightMessageId,
   searchContext,
+  senderFilter,
   selectContact,
   loadMoreMessages,
   refreshSelectedMessages,
+  blockStaleSnapshotPaging: messageState.blockStaleSnapshotPaging,
   invalidateSnapshotMessages: messageState.invalidateSnapshotMessages,
+  showJumpToBottom: messageState.showJumpToBottom,
+  hasPendingSnapshotUpdate: () => Boolean(snapshotRefresh?.hasPendingUpdate?.value),
+  onApplyPendingSnapshotUpdate: () => snapshotRefresh?.applyPendingUpdate?.(),
   onSnapshotChanged: () => snapshotRefresh.refreshView()
 })
 
 exitSearchContext = searchState.exitSearchContext
 
+const { minutesSearchSelection } = searchState
+const {
+  canOpenMinutes, request: minutesRequest, profiles: minutesProfiles, modelId: minutesModelId,
+  format: minutesFormat, result: minutesResult, busy: minutesBusy, error: minutesError,
+  outputLabel: minutesOutputLabel, open: openChatMinutes, close: closeChatMinutes,
+  generate: generateChatMinutes, openOutput: openMinutesOutput
+} = useChatMinutes({ selectedAccount, selectedContact, privacyMode, active: chatPageActive, isPopoutMode })
+const openSearchMinutes = () => {
+  if (minutesSearchSelection.value) void openChatMinutes(minutesSearchSelection.value)
+}
+
 const snapshotRefresh = useSnapshotRefresh({
   api,
   selectedAccount,
+  manageWatcher: !chatAccounts.isSessionWindow,
   active: computed(() => chatPageActive.value && snapshotRefreshReady.value),
   getDisplayedGeneration: () => {
     const meta = messagesMeta.value[selectedContact.value?.username]
     return meta ? meta.snapshotGeneration : null
   },
+  shouldDeferViewUpdate: () => searchState.isBrowsingHistoryOrSearch(),
+  onDeferred: () => {
+    searchState.deferSnapshotWindow()
+  },
   onPublished: async ({ account, signal }) => {
-    await searchState.refreshSnapshotWindow({ signal })
+    // A manual refresh may replace a legacy import without changing its generation.
+    void groupPins.refresh()
+    const targetUsername = selectedContact.value?.username || ''
+    try {
+      await searchState.refreshSnapshotWindow({ signal })
+      if (!signal.aborted && account === selectedAccount.value && targetUsername && selectedContact.value?.username === targetUsername) {
+        snapshotWindowLoadState = {
+          seq: snapshotWindowLoadState.seq + 1,
+          username: targetUsername,
+          status: 'loaded'
+        }
+      }
+    } catch (error) {
+      if (!signal.aborted && account === selectedAccount.value && targetUsername && selectedContact.value?.username === targetUsername) {
+        snapshotWindowLoadState = {
+          seq: snapshotWindowLoadState.seq + 1,
+          username: targetUsername,
+          status: 'failed'
+        }
+      }
+      throw error
+    }
     if (signal.aborted || account !== selectedAccount.value) return
     await refreshSessionsForSelectedAccount({ sourceOverride: 'decrypted', force: true, throwOnError: true, signal })
+    if (signal.aborted || account !== selectedAccount.value) return
+    const rawNewCount = Number(
+      snapshotRefresh.status.value?.new_messages_count
+      ?? snapshotRefresh.status.value?.new_count
+      ?? snapshotRefresh.status.value?.newCount
+      ?? 0
+    )
+    lastSyncNewCount.value = Number.isFinite(rawNewCount) && rawNewCount > 0 ? Math.trunc(rawNewCount) : 0
+    lastSyncSuccessAt.value = Date.now()
   }
 })
+const lastSyncSuccessAt = ref(0)
+const lastSyncNewCount = ref(0)
 
+const applyPendingSnapshotUpdate = () => snapshotRefresh.applyPendingUpdate()
 const refreshChatFromWechat = () => snapshotRefresh.refreshOnce()
 
 let locateServerIdTimer = null
@@ -511,17 +786,16 @@ const locateMessageByServerId = async (serverIdStr) => {
   const target = String(serverIdStr || '').trim()
   if (!target) return false
   if (!selectedContact.value) return false
+  const account = selectedAccount.value
+  const username = selectedContact.value.username
+  const sameConversation = () => selectedAccount.value === account && selectedContact.value?.username === username
 
   for (let i = 0; i < 30; i++) {
+    if (!sameConversation()) return false
     const list = messages.value || []
     const found = list.find((message) => String(message?.serverIdStr || message?.serverId || '').trim() === target)
     if (found) {
-      await nextTick()
-      const container = messageContainerRef.value
-      const element = container?.querySelector?.(`[data-server-id="${target}"]`)
-      if (element && typeof element.scrollIntoView === 'function') {
-        element.scrollIntoView({ block: 'center', behavior: 'smooth' })
-      }
+      if (!await scrollToMessageId(found.id) || !sameConversation()) return false
       highlightServerIdStr.value = target
       if (locateServerIdTimer) clearTimeout(locateServerIdTimer)
       locateServerIdTimer = setTimeout(() => {
@@ -567,6 +841,11 @@ const editingState = useChatEditing({
   locateMessageByServerId
 })
 
+// A failed refresh also empties the account list; only a loaded list confirms removal.
+watch(availableAccounts, (accounts) => {
+  if (chatAccounts.loaded) editingState.draftStore.retainAccounts(accounts)
+})
+
 const {
   contextMenu,
   closeContextMenu
@@ -582,6 +861,17 @@ const {
 } = historyState
 
 const { stopExportPolling } = exportState
+
+watch(() => searchVisit.value?.returning, returning => {
+  const trip = searchVisit.value
+  if (!returning || trip?.view !== 'export-missing' || trip.data?.source !== 'dialog') return
+  if (isPopoutMode.value || searchSuspended.value || trip.account !== selectedAccount.value
+    || exportState.exportJob.value?.exportId !== trip.data.exportId) {
+    clearSearchVisit()
+    return
+  }
+  exportState.exportModalOpen.value = true
+})
 
 const voiceSidebarOpen = ref(false)
 const voicePanelBusy = ref(false)
@@ -817,12 +1107,14 @@ const toggleChatResourceSidebar = async () => {
 const toggleChatMessageSearch = async () => {
   aiSidebarOpen.value = false
   closeVoiceSidebar()
+  if (!searchState.messageSearchOpen.value) searchState.messageSearchScope.value = 'conversation'
   await searchState.toggleMessageSearch()
 }
 
 const openChatMessageSearch = async () => {
   aiSidebarOpen.value = false
   closeVoiceSidebar()
+  if (selectedContact.value) searchState.messageSearchScope.value = 'conversation'
   await searchState.openMessageSearch()
 }
 
@@ -939,34 +1231,119 @@ const onGlobalClick = (event) => {
   }
 }
 
+const hasBlockingTopModal = () => {
+  if (exportState.exportModalOpen?.value || quickSwitcherOpen.value) return true
+  return hasBlockingModal()
+}
+
 const onGlobalKeyDown = (event) => {
-  if (!process.client) return
+  if (!process.client || !chatPageActive.value) return
+  if (event.defaultPrevented || isImeComposing(event)) return
 
   const key = String(event?.key || '')
   const lower = key.toLowerCase()
 
-  if ((event.ctrlKey || event.metaKey) && lower === 'f') {
+  if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && lower === 'f') {
+    if (hasBlockingTopModal()) return
     event.preventDefault()
+    lookup.value = null
     void openChatMessageSearch()
     return
   }
 
   if (key === 'Escape') {
-    if (contextMenu.value.visible) closeContextMenu()
-    if (previewImageUrl.value) closeImagePreview()
-    if (previewVideoUrl.value) closeVideoPreview()
-    if (Array.isArray(floatingWindows.value) && floatingWindows.value.length) closeTopFloatingWindow()
-    if (chatHistoryModalVisible.value) closeChatHistoryModal()
+    if (hasBlockingTopModal()) return
+    if (typeof document !== 'undefined' && document.querySelector('.group-member-context-menu, .today-overview-popover')) return
+    if (lookup.value) {
+      event.preventDefault()
+      lookup.value = null
+      return
+    }
+    if (contextMenu.value.visible) {
+      event.preventDefault()
+      closeContextMenu()
+      return
+    }
+    if (messageState.previewImageCount.value) {
+      event.preventDefault()
+      closeImagePreview()
+      return
+    }
+    if (previewVideoUrl.value) {
+      event.preventDefault()
+      closeVideoPreview()
+      return
+    }
+    if (Array.isArray(floatingWindows.value) && floatingWindows.value.length) {
+      event.preventDefault()
+      closeTopFloatingWindow()
+      return
+    }
+    if (chatHistoryModalVisible.value) {
+      event.preventDefault()
+      closeChatHistoryModal()
+      return
+    }
+    if (groupAnnouncementOpen.value) {
+      event.preventDefault()
+      closeGroupAnnouncement()
+      return
+    }
     if (contactProfileCardOpen.value) {
+      event.preventDefault()
       clearContactProfileHoverHideTimer()
       closeContactProfileCard()
+      return
     }
-    if (searchState.messageSearchSenderDropdownOpen.value) searchState.closeMessageSearchSenderDropdown()
-    if (searchState.messageSearchOpen.value) searchState.closeMessageSearch()
-    if (searchState.timeSidebarOpen.value) searchState.closeTimeSidebar()
-    if (voiceSidebarOpen.value) closeVoiceSidebar()
-    groupMembersSidebarOpen.value = false
-    if (searchContext.value?.active) exitSearchContext()
+    if (searchState.messageSearchSenderDropdownOpen.value) {
+      event.preventDefault()
+      searchState.closeMessageSearchSenderDropdown()
+      return
+    }
+    if (searchState.messageSearchOpen.value) {
+      event.preventDefault()
+      searchState.closeMessageSearch()
+      return
+    }
+    if (searchState.timeSidebarOpen.value) {
+      event.preventDefault()
+      searchState.closeTimeSidebar()
+      return
+    }
+    if (voiceSidebarOpen.value) {
+      event.preventDefault()
+      closeVoiceSidebar()
+      return
+    }
+    if (messageState.resourceSidebarOpen?.value) {
+      event.preventDefault()
+      messageState.closeResourceSidebar()
+      return
+    }
+    if (groupMembersSidebarOpen.value) {
+      event.preventDefault()
+      groupMembersSidebarOpen.value = false
+      return
+    }
+    if (sessionDetailDrawerOpen.value) {
+      event.preventDefault()
+      closeSessionDetailDrawer()
+      return
+    }
+    if (aiSidebarOpen.value) {
+      event.preventDefault()
+      aiSidebarOpen.value = false
+      return
+    }
+    if (insightsPanelOpen.value) {
+      event.preventDefault()
+      insightsPanelOpen.value = false
+      return
+    }
+    if (searchContext.value?.active) {
+      event.preventDefault()
+      void exitSearchContext()
+    }
   }
 }
 
@@ -1019,9 +1396,9 @@ const onVisibilityChange = () => {
 const attachChatViewListeners = () => {
   document.addEventListener('click', onGlobalClick)
   document.addEventListener('keydown', onGlobalKeyDown)
-  document.addEventListener('mousemove', onFloatingWindowMouseMove)
+  document.addEventListener('mousemove', onFloatingWindowMouseMove, { passive: true })
   document.addEventListener('mouseup', onFloatingWindowMouseUp)
-  document.addEventListener('touchmove', onFloatingWindowMouseMove)
+  document.addEventListener('touchmove', onFloatingWindowMouseMove, { passive: true })
   document.addEventListener('touchend', onFloatingWindowMouseUp)
   document.addEventListener('touchcancel', onFloatingWindowMouseUp)
   window.addEventListener('focus', onWindowFocus)
@@ -1041,6 +1418,7 @@ const detachChatViewListeners = () => {
 }
 
 onBeforeRouteLeave(() => {
+  closeChatMinutes()
   closeVideoPreview()
   savedScrollPositions = [...chatPageRef.value.querySelectorAll('.overflow-y-auto')]
     .map(element => [element, element.scrollTop])
@@ -1051,6 +1429,7 @@ onActivated(async () => {
   chatPageActive.value = true
   attachChatViewListeners()
   if (!chatInitialized) return
+  const previousUsername = selectedContact.value?.username
   if (accountChangeQueued) {
     accountChangeQueued = false
     await onAccountChange()
@@ -1063,11 +1442,17 @@ onActivated(async () => {
   savedScrollPositions = []
   updateJumpToBottomState()
   if (voiceSidebarOpen.value) void pollVoiceBatch()
+  if (previousUsername && selectedContact.value?.username === previousUsername) {
+    void messageState.loadSessionSendOperations()
+  }
   void consumeAiNavigation()
 })
 
 onDeactivated(() => {
   chatPageActive.value = false
+  lookup.value = null
+  closeSessionDetailDrawer()
+  closeQuickSwitcher()
   detachChatViewListeners()
   stopVoiceBatchPolling()
   stopSessionListResize()
@@ -1097,10 +1482,12 @@ onMounted(async () => {
   accountBootstrapInProgress = true
   try {
     await chatAccounts.ensureLoaded()
+    if (accountChangeDisposed) return
     await loadContacts()
   } finally {
     accountBootstrapInProgress = false
   }
+  if (accountChangeDisposed) return
   logChatBootstrap('loadContacts:end', {
     selectedAccount: selectedAccount.value,
     contactCount: contacts.value.length
@@ -1141,6 +1528,10 @@ onUnmounted(() => {
 
   if (locateServerIdTimer) clearTimeout(locateServerIdTimer)
   locateServerIdTimer = null
+  if (reportedInsightsAnalyzing) {
+    reportedInsightsAnalyzing = false
+    fluidStatusStore?.setAiAnalyzing?.(false, '')
+  }
   stopVoiceBatchPolling()
   stopSessionListResize()
   stopExportPolling()
@@ -1189,10 +1580,9 @@ watch(
 const aiSidebarOpen = ref(false)
 const insightsPanelOpen = ref(false)
 const insightsSettingsOpen = ref(false)
-const insightSharedState = useState('chat-agent-ui', () => ({ selected: {}, drafts: {}, pinned: {} }))
-const insightsState = useChatInsights({ account: selectedAccount, contact: selectedContact, open: insightsPanelOpen, api: useAiApi(), shared: insightSharedState.value })
+const insightsState = useChatInsights({ account: selectedAccount, contact: selectedContact, open: insightsPanelOpen, api: useAiApi() })
 const recognitionState = useMessageRecognition({ account: selectedAccount, contact: selectedContact, messages,
-  engine: insightsState.engine, modelChoice: insightsState.modelChoice, api: useAiApi() })
+  modelChoice: insightsState.recognitionChoice, api: useAiApi() })
 const toggleInsightsPanel = (showSettings = false) => {
   insightsSettingsOpen.value = showSettings === true
   insightsPanelOpen.value = !insightsPanelOpen.value
@@ -1209,6 +1599,123 @@ watch([aiSidebarOpen, voiceSidebarOpen, messageState.resourceSidebarOpen, search
   if (opened.some(Boolean)) insightsPanelOpen.value = false
 })
 const groupMembersSidebarOpen = ref(false)
+const sessionDetailDrawerOpen = ref(false)
+let sessionDetailRequest = 0
+let sessionDetailTarget = ''
+
+function closeSessionDetailDrawer() {
+  sessionDetailRequest += 1
+  sessionDetailTarget = ''
+  sessionDetailDrawerOpen.value = false
+}
+
+function canOpenSessionDetailForContact(contact) {
+  return !!selectedAccount.value && !!contact?.username &&
+    (!isPopoutMode.value || (contact.username === chatAccounts.sessionTarget?.username &&
+      selectedAccount.value === chatAccounts.sessionTarget?.account))
+}
+
+async function openSessionDetailForContact(contact) {
+  if (!chatPageActive.value || !snapshotRefreshReady.value || !canOpenSessionDetailForContact(contact)) return
+  lookup.value = null
+  const account = selectedAccount.value
+  const username = contact.username
+  const request = ++sessionDetailRequest
+  sessionDetailTarget = username
+  sessionDetailDrawerOpen.value = false
+  try {
+    if (selectedContact.value?.username !== username) {
+      await selectContact(contacts.value.find(item => item.username === username) || contact, {
+        reason: 'session-detail', expectedAccount: account
+      })
+    }
+    if (request !== sessionDetailRequest || !chatPageActive.value || !snapshotRefreshReady.value ||
+        selectedAccount.value !== account || selectedContact.value?.username !== username) return
+    insightsPanelOpen.value = false
+    aiSidebarOpen.value = false
+    closeVoiceSidebar()
+    messageState.closeResourceSidebar()
+    searchState.closeMessageSearch('session-detail')
+    searchState.closeTimeSidebar()
+    groupMembersSidebarOpen.value = false
+    sessionDetailDrawerOpen.value = true
+  } catch (error) {
+    if (request === sessionDetailRequest) {
+      closeSessionDetailDrawer()
+      showErrorAlert(error.message)
+    }
+  }
+}
+
+function toggleSessionDetailDrawer() {
+  if (sessionDetailDrawerOpen.value) closeSessionDetailDrawer()
+  else void openSessionDetailForContact(selectedContact.value)
+}
+
+function filterSessionDetailKind(kind) {
+  if (!sessionDetailDrawerOpen.value || !messageTypeFilterOptions.some(item => item.value === kind)) return
+  const nextKind = messageTypeFilter.value === kind ? 'all' : kind
+  const request = sessionDetailRequest
+  if (searchContext.value?.active) {
+    void exitSearchContext().then(() => {
+      if (request === sessionDetailRequest && sessionDetailDrawerOpen.value) messageTypeFilter.value = nextKind
+    }).catch(error => {
+      if (request === sessionDetailRequest) showErrorAlert(error.message)
+    })
+  } else {
+    messageTypeFilter.value = nextKind
+  }
+}
+
+async function openAllSessionDetailMessages() {
+  if (!sessionDetailDrawerOpen.value) return
+  const account = selectedAccount.value
+  const username = sessionDetailTarget
+  closeSessionDetailDrawer()
+  const request = sessionDetailRequest
+  if (searchContext.value?.active) await exitSearchContext()
+  if (request !== sessionDetailRequest || !chatPageActive.value || selectedAccount.value !== account ||
+    selectedContact.value?.username !== username) return
+
+  if (messageTypeFilter.value !== 'all') {
+    searchState.clearSenderFilter()
+    messageTypeFilter.value = 'all' // The type watcher reloads once with both filters cleared.
+  } else {
+    clearActiveSenderFilter()
+  }
+}
+
+function jumpToSessionDetailFirst() {
+  if (!sessionDetailDrawerOpen.value) return
+  closeSessionDetailDrawer()
+  void searchState.jumpToConversationFirst()
+}
+
+function jumpToSessionDetailShard(anchorId, dbName) {
+  if (!sessionDetailDrawerOpen.value) return
+  const targetUsername = sessionDetailTarget
+  closeSessionDetailDrawer()
+  void searchState.locateByAnchorId({ targetUsername, anchorId, kind: 'shard', label: dbName })
+}
+
+async function openSessionDetailRelatedChat(group) {
+  if (!sessionDetailDrawerOpen.value || isPopoutMode.value) return
+  const account = selectedAccount.value
+  const contact = contacts.value.find(item => item.username === group.username)
+    || buildTransientContact({ ...group, name: group.displayName })
+  closeSessionDetailDrawer()
+  try {
+    await selectContact(contact, { reason: 'session-detail-common-group', expectedAccount: account })
+  } catch (error) {
+    if (account === selectedAccount.value && chatPageActive.value) showErrorAlert(error.message)
+  }
+}
+
+watch(selectedAccount, closeSessionDetailDrawer, { flush: 'sync' })
+watch(() => selectedContact.value?.username, (username) => {
+  if (sessionDetailTarget && username !== sessionDetailTarget) closeSessionDetailDrawer()
+}, { flush: 'sync' })
+
 const toggleGroupMembersSidebar = () => {
   if (groupMembersSidebarOpen.value) {
     groupMembersSidebarOpen.value = false
@@ -1233,7 +1740,13 @@ watch([
   searchState.messageSearchOpen,
   searchState.timeSidebarOpen
 ], (opened) => {
-  if (opened.some(Boolean)) groupMembersSidebarOpen.value = false
+  if (opened.some(Boolean)) {
+    groupMembersSidebarOpen.value = false
+    closeSessionDetailDrawer()
+  }
+})
+watch([groupMembersSidebarOpen, insightsPanelOpen], opened => {
+  if (opened.some(Boolean)) closeSessionDetailDrawer()
 })
 const aiFocusTaskId = ref('')
 watch(selectedAccount, () => { aiFocusTaskId.value = '' })
@@ -1247,6 +1760,20 @@ const toggleAiSidebar = () => {
     searchState.closeMessageSearch('ai-panel')
     searchState.closeTimeSidebar()
   }
+}
+const switchDrawerToAi = () => {
+  closeSessionDetailDrawer()
+  closeVoiceSidebar()
+  messageState.closeResourceSidebar()
+  searchState.closeMessageSearch('ai-panel')
+  searchState.closeTimeSidebar()
+  groupMembersSidebarOpen.value = false
+  insightsPanelOpen.value = false
+  aiSidebarOpen.value = true
+}
+const switchDrawerToDetail = () => {
+  aiSidebarOpen.value = false
+  if (selectedContact.value) void openSessionDetailForContact(selectedContact.value)
 }
 const diagnoseAiSource = async (source, operation) => {
   const started = Date.now()
@@ -1289,40 +1816,453 @@ const consumeAiNavigation = createAiNavigationConsumer({
     // 等待现有账号切换流程结束，防止定位结果被初始会话加载覆盖。
     for (let i = 0; i < 100 && (!snapshotRefreshReady.value || accountBootstrapInProgress || accountChangeInProgress); i++) await new Promise(resolve => setTimeout(resolve, 100))
     if (!snapshotRefreshReady.value || accountBootstrapInProgress || accountChangeInProgress) throw new Error('聊天初始化或账号切换尚未完成，请稍后重试定位')
+    // 桌面端首屏绘制后才重置会话并滚到底部，同会话定位必须排在这次重置之后。
+    const target = aiNavigation.value
+    if (target?.anchor && target.username === selectedContact.value?.username) await selectionLoad
   },
   showSourceChat: async () => {
+    lookup.value = null
+    searchState.closeMessageSearch('source-navigation')
+    searchState.closeTimeSidebar()
+    groupMembersSidebarOpen.value = false
+    messageState.closeResourceSidebar()
+    closeSessionDetailDrawer()
+    closeVoiceSidebar()
     aiSidebarOpen.value = false
     insightsPanelOpen.value = false
     await nextTick()
   },
   openTask: taskId => {
+    lookup.value = null
     aiSidebarOpen.value = true
     aiFocusTaskId.value = taskId
+  },
+  openScheduled: async target => {
+    aiSidebarOpen.value = false
+    insightsPanelOpen.value = false
+    const contact = contacts.value.find(item => item.username === target.username)
+      || buildTransientContact({ username: target.username })
+    await selectContact(contact, { reason: 'desktop-notification', expectedAccount: target.account })
+    await nextTick()
+    if (aiNavigation.value !== target || !chatPageActive.value || selectedAccount.value !== target.account) return
+    if (selectedContact.value?.username !== target.username) throw new Error('未能打开排程所属会话')
+    pendingScheduleCommand.value = target
   },
   locateSource: source => source.origin === 'wrapped'
     ? searchState.locateByAnchorId({ targetUsername: source.username, anchorId: source.anchor, kind: 'wrapped', label: '年度总结来源', throwOnError: true })
     : source.origin === 'search'
-      ? searchState.locateByAnchorId({ targetUsername: source.username, anchorId: source.anchor, kind: 'search', label: '搜索来源', throwOnError: true })
-    : locateAiSource(source),
+      ? searchState.locateByAnchorId({ targetUsername: source.username, anchorId: source.anchor, kind: 'search', label: '搜索来源', throwOnError: true, signal: source.signal, snapshotGeneration: source.snapshotGeneration })
+      : source.origin === 'export-missing'
+        ? searchState.locateByAnchorId({ targetUsername: source.username, anchorId: source.anchor, kind: 'export', label: '导出缺件来源', throwOnError: true, signal: source.signal, snapshotGeneration: source.snapshotGeneration })
+        : locateAiSource(source),
   diagnostic: (event, context) => aiDiagnosticApi.diagnostic(event, context),
   showError: showErrorAlert,
 })
 watch(aiNavigation, () => { void consumeAiNavigation() })
 onMounted(() => { void consumeAiNavigation() })
 
+const chatNotificationTarget = useState('chat-navigation-target', () => null)
+const mediaPreviewLocateTarget = useState('media-preview-locate-target', () => null)
+watch([quickSwitcherRequested, chatPageActive, snapshotRefreshReady], () => {
+  if (!quickSwitcherRequested.value || !chatPageActive.value || !snapshotRefreshReady.value) return
+  quickSwitcherRequested.value = false
+  if (quickSwitcherOpen.value) return
+  quickSwitcherOpener = document.activeElement
+  quickSwitcherOpen.value = true
+})
+watch(selectedAccount, closeQuickSwitcher, { flush: 'sync' })
+
+function closeQuickSwitcher() {
+  quickSwitcherOpen.value = false
+  const opener = quickSwitcherOpener
+  quickSwitcherOpener = null
+  if (opener?.isConnected) opener.focus()
+}
+
+async function selectQuickSwitcherContact(contact) {
+  if (!snapshotRefreshReady.value || !contacts.value.includes(contact)) return
+  await selectContact(contact, { reason: 'quick-switcher', expectedAccount: selectedAccount.value })
+}
+
+async function openSessionPopout(contact) {
+  if (!canOpenSessionPopout.value || !contact?.username) return
+  try {
+    await window.wechatDesktop.openSessionChatWindow({
+      account: selectedAccount.value, username: contact.username
+    })
+  } catch (error) {
+    showErrorAlert(error.message)
+  }
+}
+
+watch([chatPageActive, snapshotRefreshReady, selectedAccount, () => selectedContact.value?.username], () => {
+  const bridge = process.client ? window.wechatDesktop : null
+  if (!bridge?.setActiveChat || !chatAccounts.loaded) return
+  const username = chatPageActive.value && snapshotRefreshReady.value ? selectedContact.value?.username : ''
+  void bridge.setActiveChat({ account: selectedAccount.value || '', username: username || '' })
+    .catch(error => console.error('同步桌面会话状态失败:', error))
+})
+watch([chatNotificationTarget, chatPageActive, snapshotRefreshReady, mediaSuspended, selectedAccount], async (_, __, cleanup) => {
+  const target = chatNotificationTarget.value
+  if (!target || !chatPageActive.value || !snapshotRefreshReady.value || mediaSuspended.value) return
+  const controller = new AbortController()
+  cleanup(() => controller.abort())
+  try {
+    if (target.account !== selectedAccount.value || !target.origin?.anchor) {
+      throw new Error('账号已切换或通知缺少原消息位置。')
+    }
+    if (selectedContact.value?.username === target.username) await selectionLoad
+    if (controller.signal.aborted) return
+    lookup.value = null
+    const found = await searchState.locateByAnchorId({
+      targetUsername: target.username, anchorId: target.origin.anchor, kind: 'notification',
+      label: '来信提醒', throwOnError: true, notification: target.origin, signal: controller.signal,
+    })
+    if (!found && !controller.signal.aborted) throw new Error('会话或快照已切换，请重新定位。')
+  } catch (cause) {
+    if (!controller.signal.aborted) showErrorAlert('无法打开来信提醒：' + cause.message)
+  } finally {
+    if (chatNotificationTarget.value === target) chatNotificationTarget.value = null
+  }
+}, { immediate: true })
+watch([mediaPreviewLocateTarget, chatPageActive, snapshotRefreshReady, mediaSuspended, selectedAccount], async (_, __, cleanup) => {
+  const target = mediaPreviewLocateTarget.value
+  if (!target || isPopoutMode.value || !chatPageActive.value || !snapshotRefreshReady.value || mediaSuspended.value) return
+  const controller = new AbortController()
+  cleanup(() => controller.abort())
+  try {
+    const account = String(target.account || '').trim()
+    const username = String(target.username || '').trim()
+    const messageId = String(target.messageId || '').trim()
+    if (!account || !username || !messageId || account !== selectedAccount.value) {
+      throw new Error('账号已切换或缺少原消息定位标识。')
+    }
+    lookup.value = null
+    if (selectedContact.value?.username === username) {
+      await selectionLoad
+      if (controller.signal.aborted) return
+      const alreadyLoaded = Array.isArray(allMessages.value[username])
+        && allMessages.value[username].some(msg => String(msg?.id || '') === messageId)
+      if (alreadyLoaded) {
+        const scrolled = await scrollToMessageId(messageId)
+        if (controller.signal.aborted) return
+        if (scrolled) {
+          flashMessage(messageId)
+          return
+        }
+      }
+    }
+    const found = await searchState.locateByAnchorId({
+      targetUsername: username,
+      anchorId: messageId,
+      kind: 'media-preview',
+      label: '媒体预览原消息',
+      throwOnError: true,
+      signal: controller.signal,
+    })
+    if (!found && !controller.signal.aborted) {
+      throw new Error('会话或快照已切换，请重新定位原消息。')
+    }
+  } catch (cause) {
+    if (!controller.signal.aborted) showErrorAlert('无法在主窗口定位原消息：' + (cause?.message || cause))
+  } finally {
+    if (mediaPreviewLocateTarget.value === target) mediaPreviewLocateTarget.value = null
+  }
+}, { immediate: true })
+
+const pendingQuoteCommand = ref(null)
+const pendingMentionCommand = ref(null)
+const pendingScheduleCommand = ref(null)
+let composerCommandSeq = 0
+let manualResendHandler = null
+
+const registerManualResendHandler = (fn) => {
+  manualResendHandler = typeof fn === 'function' ? fn : null
+}
+
+const manualResendOutgoing = (receipt) => {
+  if (typeof manualResendHandler === 'function') {
+    return manualResendHandler(receipt)
+  }
+  return Promise.resolve(false)
+}
+
+const onQuoteMessage = (message) => {
+  if (!message) return
+  insightsPanelOpen.value = false
+  pendingQuoteCommand.value = { seq: ++composerCommandSeq, message }
+}
+
+const onMentionMember = (member) => {
+  if (!member) return
+  insightsPanelOpen.value = false
+  pendingMentionCommand.value = { seq: ++composerCommandSeq, member }
+}
+
+const onFilterSender = (payload) => {
+  const prevUsername = String(searchState.senderFilterUsername?.value || '').trim()
+  if (typeof searchState.setSenderFilter === 'function') {
+    searchState.setSenderFilter(payload)
+  } else {
+    senderFilter.value = payload || null
+  }
+  const nextUsername = String(searchState.senderFilterUsername?.value || '').trim()
+  if (nextUsername !== prevUsername && selectedContact.value?.username) {
+    void refreshSelectedMessages()
+  }
+}
+
+const clearActiveSenderFilter = () => {
+  const prevUsername = String(searchState.senderFilterUsername?.value || '').trim()
+  if (typeof searchState.clearSenderFilter === 'function') {
+    searchState.clearSenderFilter()
+  } else {
+    senderFilter.value = null
+  }
+  if (prevUsername && selectedContact.value?.username) {
+    void refreshSelectedMessages()
+  }
+}
+
+const groupPins = useGroupPins({
+  api,
+  account: selectedAccount,
+  contact: selectedContact,
+  active: computed(() => chatPageActive.value && snapshotRefreshReady.value && !mediaSuspended.value && !lookup.value && !insightsPanelOpen.value),
+  revision: computed(() => profiles.revisions[selectedAccount.value]),
+  snapshot: snapshotRefresh.status,
+  locateByAnchorId: async options => {
+    // The initial deferred load scrolls to the bottom; finish it before positioning a pin.
+    await selectionLoad
+    if (options.signal.aborted) return false
+    return searchState.locateByAnchorId(options)
+  }
+})
+
+let fluidStatusStore = null
+try {
+  fluidStatusStore = useFluidStatusStore()
+} catch {
+  fluidStatusStore = null
+}
+
+const accountNeedsReviewSummary = computed(() => {
+  const account = String(selectedAccount.value || '').trim()
+  if (!account) return { count: 0, username: '' }
+  const activeUsername = String(selectedContact.value?.username || '').trim()
+  const activeKey = activeUsername ? makeSessionDraftKey(account, activeUsername) : ''
+  const activeCount = Array.isArray(messageState.activeSessionNeedsReviewOperations?.value)
+    ? messageState.activeSessionNeedsReviewOperations.value.length
+    : 0
+  let total = activeCount
+  let targetUsername = activeCount > 0 ? activeUsername : ''
+  const prefix = `${account}::`
+  const operationsMap = messageState.outgoingOperationsBySession?.value || {}
+  for (const [key, list] of Object.entries(operationsMap)) {
+    if (!key.startsWith(prefix) || key === activeKey || !Array.isArray(list)) continue
+    const pending = list.filter((item) => item?.receiptState === 'needs_review').length
+    if (pending > 0) {
+      total += pending
+      if (!targetUsername) targetUsername = key.slice(prefix.length)
+    }
+  }
+  return { count: total, username: targetUsername }
+})
+
+const fluidSyncSnapshot = computed(() => {
+  const err = String(snapshotRefresh.error.value || '').trim()
+  const code = String(snapshotRefresh.errorCode.value || '').trim()
+  const st = snapshotRefresh.status.value
+  if (err) {
+    return {
+      phase: 'error',
+      message: code ? `同步异常（${code}）` : '同步异常，请重试',
+      newCount: 0,
+      at: Date.now()
+    }
+  }
+  if (st?.phase === 'source_busy') {
+    return {
+      phase: 'source_busy',
+      message: '微信数据库被占用，等待同步',
+      newCount: 0,
+      at: Date.now()
+    }
+  }
+  if (snapshotRefresh.syncing.value) {
+    return {
+      phase: 'syncing',
+      message: '正在同步聊天数据…',
+      newCount: 0,
+      at: lastSyncSuccessAt.value
+    }
+  }
+  const backendAt = typeof st?.last_success_at === 'number' && Number.isFinite(st.last_success_at) && st.last_success_at > 0
+    ? (st.last_success_at < 1e12 ? st.last_success_at * 1000 : st.last_success_at)
+    : 0
+  const syncedAt = Math.max(lastSyncSuccessAt.value, backendAt)
+  if (syncedAt > 0) {
+    return {
+      phase: 'success',
+      message: '',
+      newCount: lastSyncNewCount.value,
+      at: syncedAt
+    }
+  }
+  return { phase: 'idle', message: '', newCount: 0, at: 0 }
+})
+
+const insightsAnalyzing = computed(() => Boolean(insightsState.running.value || insightsState.busy.value))
+let reportedInsightsAnalyzing = false
+let lastHandledFluidActionSeq = 0
+
+watch(selectedAccount, (account) => {
+  lastSyncSuccessAt.value = 0
+  lastSyncNewCount.value = 0
+  if (!fluidStatusStore || isPopoutMode.value) return
+  fluidStatusStore.setAccount?.(String(account || '').trim())
+}, { immediate: true })
+
+watch(accountNeedsReviewSummary, ({ count, username }) => {
+  if (!fluidStatusStore || isPopoutMode.value) return
+  fluidStatusStore.updateNeedsReview?.({ count, username })
+}, { immediate: true })
+
+watch(fluidSyncSnapshot, (snapshot) => {
+  if (!fluidStatusStore || isPopoutMode.value) return
+  fluidStatusStore.updateSyncStatus?.(snapshot)
+}, { immediate: true })
+
+watch(insightsAnalyzing, (active) => {
+  if (!fluidStatusStore || isPopoutMode.value) return
+  if (active) {
+    reportedInsightsAnalyzing = true
+    fluidStatusStore.setAiAnalyzing?.(true, '正在分析当前会话画像…')
+  } else if (reportedInsightsAnalyzing) {
+    reportedInsightsAnalyzing = false
+    fluidStatusStore.setAiAnalyzing?.(false, '')
+  }
+}, { immediate: true })
+
+const handleFluidPendingAction = async () => {
+  if (!fluidStatusStore || isPopoutMode.value || !chatPageActive.value) return
+  const action = fluidStatusStore.pendingAction
+  if (!action || !action.seq || action.seq === lastHandledFluidActionSeq) return
+  if (action.type === 'focus-needs-review' && !snapshotRefreshReady.value) return
+  lastHandledFluidActionSeq = action.seq
+  fluidStatusStore.consumeAction?.(action.seq)
+
+  if (action.type === 'focus-needs-review') {
+    lookup.value = null
+    insightsPanelOpen.value = false
+    const targetUsername = String(action.username || accountNeedsReviewSummary.value.username || '').trim()
+    if (targetUsername && selectedContact.value?.username !== targetUsername) {
+      const targetContact = contacts.value.find((item) => item.username === targetUsername)
+        || buildTransientContact({ username: targetUsername })
+      try {
+        await selectContact(targetContact, {
+          reason: 'fluid-status-review',
+          expectedAccount: selectedAccount.value
+        })
+      } catch (error) {
+        showErrorAlert(error?.message || '无法切换到待核实会话')
+        return
+      }
+    }
+    await nextTick()
+    const rootEl = chatPageRef.value || (typeof document !== 'undefined' ? document : null)
+    const banner = rootEl?.querySelector?.('[data-testid="session-needs-review-banner"]')
+    if (banner) {
+      banner.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+      const focusable = banner.querySelector?.('button:not(:disabled), [tabindex]') || banner
+      if (typeof focusable.focus === 'function') focusable.focus()
+    }
+    return
+  }
+
+  if (action.type === 'retry-sync') {
+    void snapshotRefresh.retry()
+    return
+  }
+
+  if (action.type === 'open-ai-drawer') {
+    lookup.value = null
+    switchDrawerToAi()
+    return
+  }
+
+  if (action.type === 'trigger-refresh') {
+    void refreshChatFromWechat()
+  }
+}
+
+if (fluidStatusStore) {
+  watch(
+    [() => fluidStatusStore.pendingAction, chatPageActive, snapshotRefreshReady],
+    () => { void handleFluidPendingAction() },
+    { immediate: true }
+  )
+}
+
+const overlaysMounted = ref(false)
+watch(
+  () => Boolean(
+    searchState.timeSidebarOpen.value
+    || searchState.messageSearchOpen.value
+    || messageState.previewImageUrl.value
+    || messageState.previewImageLoading.value
+    || messageState.previewImageError.value
+    || previewVideoUrl.value
+    || historyState.chatHistoryModalVisible.value
+    || (Array.isArray(historyState.floatingWindows.value) && historyState.floatingWindows.value.length > 0)
+    || editingState.contextMenu.value?.visible
+    || exportState.exportModalOpen.value
+  ),
+  (needed) => {
+    if (needed) overlaysMounted.value = true
+  },
+  { immediate: true, flush: 'sync' }
+)
+
+useChatWarmup({
+  rootRef: chatPageRef,
+  active: chatPageActive,
+  ready: snapshotRefreshReady,
+  suspended: mediaSuspended,
+  syncing: snapshotRefresh.syncing,
+  loadingContacts: isLoadingContacts,
+  loadingMessages: isLoadingMessages,
+  detailDrawerOpen: sessionDetailDrawerOpen,
+  selectedAccount,
+  selectedContact,
+  snapshotGeneration: computed(() => snapshotRefresh.status.value?.generation ?? 'legacy'),
+  api,
+  refreshVoiceTranscriptionStatus: messageState.refreshVoiceTranscriptionStatus,
+  preload: useAppPreload(),
+})
+
 const chatState = {
+  api,
+  groupPins,
   insightsPanelOpen,
-  toggleInsightsPanel,
   insightLabels: computed(() => ({ ...insightsState.labels.value, ...recognitionState.labels.value })),
   recognitionState,
-  recognitionEngine: insightsState.engine,
+  draftUsesPlan: insightsState.draftUsesPlan,
+  configureRecognition: () => openSettingsDialog('ai'),
   recognitionHeader: recognitionState.header,
   groupMembersSidebarOpen,
   toggleGroupMembersSidebar,
+  sessionDetailDrawerOpen,
+  toggleSessionDetailDrawer,
+  openSessionDetailForContact,
+  canOpenSessionDetailForContact,
   aiSidebarOpen,
   toggleAiSidebar,
   chatAccounts,
   snapshotRefresh,
+  hasPendingSnapshotUpdate: snapshotRefresh.hasPendingUpdate,
+  applyingPendingSnapshotUpdate: snapshotRefresh.applyingPendingUpdate,
+  applyPendingSnapshotUpdate,
   refreshChatFromWechat,
   isRefreshingMessages: snapshotRefresh.manualRefreshing,
   selectedAccount,
@@ -1330,7 +2270,15 @@ const chatState = {
   contacts,
   selectedContact,
   searchContext,
-  filteredContacts,
+  senderFilter,
+  pendingQuoteCommand,
+  pendingMentionCommand,
+  pendingScheduleCommand,
+  requestQuoteMessage: onQuoteMessage,
+  requestMentionMember: onMentionMember,
+  registerManualResendHandler,
+  manualResendOutgoing,
+  filteredContacts: computed(() => lookup.value?.q === searchQuery.value ? contacts.value : filteredContacts.value),
   searchQuery,
   showSearchAccountSwitcher,
   isLoadingContacts,
@@ -1340,6 +2288,10 @@ const chatState = {
   onSessionListResizerPointerDown,
   resetSessionListWidth,
   selectContact,
+  isPopoutMode,
+  canOpenSessionPopout,
+  openSessionPopout,
+  notifySendReceiptChanged,
   onAccountChange,
   privacyMode,
   parseTextWithEmoji,
@@ -1354,6 +2306,8 @@ const chatState = {
   isTransferReturned,
   ...messageState,
   ...searchState,
+  setSenderFilter: onFilterSender,
+  clearSenderFilter: clearActiveSenderFilter,
   ...exportState,
   ...editingState,
   ...historyState,
@@ -1382,3 +2336,24 @@ const chatState = {
   toggleTimeSidebar: toggleChatTimeSidebar
 }
 </script>
+
+<style scoped>
+.chat-page-shell {
+  padding: 10px;
+  gap: 10px;
+  background: transparent;
+}
+
+.chat-page-shell.is-popout {
+  padding: 0;
+  gap: 0;
+}
+
+.chat-workspace {
+  gap: 10px;
+}
+
+.chat-page-shell.is-popout .chat-workspace {
+  gap: 0;
+}
+</style>

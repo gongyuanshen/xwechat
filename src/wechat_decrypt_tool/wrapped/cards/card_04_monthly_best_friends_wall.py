@@ -1,4 +1,5 @@
 from __future__ import annotations
+from ..exclusions import open_report_index
 from ._shared import _mask_name, _year_range_epoch_seconds
 from ...snapshot_registry import resolve_account_database_dir
 
@@ -36,7 +37,7 @@ class _MonthConvAgg:
     replies: int = 0
     sum_gap: int = 0
     sum_gap_capped: int = 0
-    active_days: set[int] = field(default_factory=set)
+    active_days: set[tuple[int, int, int]] = field(default_factory=set)
     time_bucket_mask: int = 0
 
     @property
@@ -66,9 +67,9 @@ class _MonthConvAgg:
             return 0.0
         return float(self.sum_gap_capped) / float(self.replies)
 
-    def observe(self, *, day: int, hour: int) -> None:
+    def observe(self, *, year: int = 0, month: int = 0, day: int, hour: int) -> None:
         if 1 <= day <= 31:
-            self.active_days.add(int(day))
+            self.active_days.add((int(year), int(month), int(day)))
         bucket = max(0, min(3, int(hour) // 6))
         self.time_bucket_mask |= 1 << bucket
 
@@ -131,7 +132,7 @@ def compute_monthly_best_friends_wall_stats(*, account_dir: Path, year: int) -> 
     except Exception:
         index_status = None
     if index_path.exists() and bool(((index_status or {}).get("index") or {}).get("ready")):
-        conn = sqlite3.connect(str(index_path))
+        conn = open_report_index(index_path)
         try:
             has_fts = (
                 conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_fts' LIMIT 1").fetchone()
@@ -209,7 +210,7 @@ def compute_monthly_best_friends_wall_stats(*, account_dir: Path, year: int) -> 
                     if agg is None:
                         agg = _MonthConvAgg(username=username, month=month)
                         conv_month_aggs[month] = agg
-                    agg.observe(day=int(dt.day), hour=int(dt.hour))
+                    agg.observe(year=int(dt.year), month=month, day=int(dt.day), hour=int(dt.hour))
 
                     is_me = sender == my_username
                     if is_me:

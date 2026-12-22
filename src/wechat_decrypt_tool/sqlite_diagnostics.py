@@ -8,6 +8,11 @@ from typing import Any, Mapping, Optional
 SQLITE_HEADER = b"SQLite format 3\x00"
 
 
+def open_sqlite_readonly(path: str | Path) -> sqlite3.Connection:
+    """Do not create a missing database or treat a live WAL database as immutable."""
+    return sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro", uri=True)
+
+
 def _clean_text(value: Any, *, limit: int = 240) -> str:
     text = " ".join(str(value or "").split()).strip()
     if len(text) > limit:
@@ -22,8 +27,7 @@ def _clean_error(exc: BaseException, *, limit: int = 240) -> str:
     return type(exc).__name__
 
 
-def _quote_ident(name: str) -> str:
-    return '"' + str(name or "").replace('"', '""') + '"'
+from .shared_utils import quote_sql_ident as _quote_ident
 
 
 def collect_sqlite_diagnostics(
@@ -60,7 +64,7 @@ def collect_sqlite_diagnostics(
 
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(str(db_path))
+        conn = open_sqlite_readonly(db_path)
 
         try:
             row = conn.execute("PRAGMA page_size").fetchone()
@@ -143,7 +147,7 @@ def is_usable_sqlite_db(path: str | Path) -> bool:
 
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(str(db_path))
+        conn = open_sqlite_readonly(db_path)
         conn.execute("PRAGMA schema_version").fetchone()
         row = conn.execute("SELECT name FROM sqlite_master WHERE type='table' LIMIT 1").fetchone()
         return row is not None

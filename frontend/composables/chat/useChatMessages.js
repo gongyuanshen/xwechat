@@ -1,7 +1,13 @@
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { canSaveLibraryMessage } from './savedSearchCriteria'
+import { imageQuality, readMediaBlob } from '~/utils/chatMediaActions'
 import { showErrorAlert } from '~/composables/useErrorNotice'
+import { appAlert } from '~/composables/useAppDialog'
+import { isAbortError } from '~/utils/abort'
 import {
   formatFileSize,
+  formatMessageFullTime,
+  formatMessageTime,
   formatTimeDivider,
   getVoiceDurationInSeconds,
   getVoiceWidth
@@ -14,6 +20,13 @@ import {
 } from '~/lib/chat/image-groups'
 import { createMessageNormalizer, dedupeMessagesById } from '~/lib/chat/message-normalizer'
 import { PROJECT_VOICE_TRANSCRIPTS_INVALIDATED_EVENT } from '~/lib/voice-transcript-invalidation'
+import {
+  confirmedReviewOperation,
+  extractSendErrorMeta,
+  mapBackendStatusToReceiptState,
+  reconcileOptimisticWithSynced
+} from '~/utils/sendReceipt'
+import { makeSessionDraftKey } from '~/utils/nativeSendHelpers'
 
 const DEFAULT_CHAT_SOURCE = 'auto'
 const IMAGE_GROUP_LAYOUT_DURATION_MS = 250
@@ -21,6 +34,107 @@ const IMAGE_GROUP_LAYOUT_EASING = 'cubic-bezier(0.2, 0, 0, 1)'
 const VOICE_DISPATCH_TOKEN = Symbol('voiceDispatchToken')
 
 const voiceErrorDetail = (error) => error?.data?.detail || error?.detail || {}
+
+const LOCAL_MEDIA_PREVIEW_PATHS = new Set([
+  '/chat/media/image',
+  '/chat/media/emoji',
+  '/chat/media/video',
+  '/chat/media/video_thumb'
+])
+const LOCAL_VIDEO_PREVIEW_PATH_RE = /^\/chat\/media\/video\/preview\/[a-f0-9]{64}$/
+
+export const formatPreviewImageSaveLabel = (label) => {
+  const text = String(label || '').trim()
+  if (!text) return '另存为'
+  return text === '画质未知' ? '保存图片（画质未知）' : `保存${text}`
+}
+
+export const resolveScopedLocalMediaApiUrl = (
+  rawUrl,
+  { account = '', username = '', apiBase = '/api', allowVideoPreview = false } = {}
+) => {
+  const trimmed = String(rawUrl || '').trim()
+  if (!trimmed || trimmed.startsWith('//') || typeof window === 'undefined') return ''
+  let base
+  let source
+  try {
+    base = new URL(apiBase || '/api', window.location.href)
+    source = new URL(trimmed, window.location.href)
+  } catch {
+    return ''
+  }
+  if (source.origin !== base.origin) return ''
+  const basePath = base.pathname.replace(/\/$/, '')
+  if (!source.pathname.startsWith(`${basePath}/`)) return ''
+  const subPath = source.pathname.slice(basePath.length)
+  const isVideoPreview = allowVideoPreview && LOCAL_VIDEO_PREVIEW_PATH_RE.test(subPath)
+  if (!LOCAL_MEDIA_PREVIEW_PATHS.has(subPath) && !isVideoPreview) return ''
+  const acc = String(account || '').trim()
+  const user = String(username || '').trim()
+  const accounts = source.searchParams.getAll('account')
+  if (!acc || accounts.length !== 1 || accounts[0] !== acc) return ''
+  const usernames = source.searchParams.getAll('username')
+  if (isVideoPreview) {
+    if (usernames.length > 1 || (usernames.length === 1 && usernames[0] !== user)) return ''
+  } else if (!user || usernames.length !== 1 || usernames[0] !== user) {
+    return ''
+  }
+  const normalizedPath = source.pathname.startsWith('/api/') ? source.pathname : `/api${subPath}`
+  return `${normalizedPath}${source.search}`
+}
+
+export const loadVerifiedChatImageAsset = async ({
+  item,
+  account = '',
+  username = '',
+  apiBase = '/api',
+  signal
+} = {}) => {
+  const base = new URL(apiBase || '/api', window.location.href)
+  const source = new URL(String(item?.url || '').trim(), window.location.href)
+  if (source.origin !== base.origin || source.pathname !== `${base.pathname.replace(/\/$/, '')}/chat/media/image`) {
+    return { isLocalImage: false, url: String(item?.url || '').trim() }
+  }
+  const acc = String(account || '').trim()
+  const user = String(username || '').trim()
+  const accounts = source.searchParams.getAll('account')
+  const usernames = source.searchParams.getAll('username')
+  if (!acc || !user || accounts.length !== 1 || usernames.length !== 1 || accounts[0] !== acc || usernames[0] !== user) {
+    throw new Error('图片不属于当前账号或会话')
+  }
+  const anchorCandidate = String(item?.messageId || item?.id || '').trim()
+  if (canSaveLibraryMessage({ id: anchorCandidate })) {
+    source.searchParams.set('anchor', anchorCandidate)
+  }
+  const response = await fetch(source, { signal, cache: 'no-store' })
+  const blob = await readMediaBlob(response)
+  if (signal?.aborted) return { isLocalImage: true, aborted: true, asset: null }
+  const variant = response.headers.get('X-Image-Variant')
+  const label = imageQuality(variant)
+  if (!blob.type.startsWith('image/')) throw new Error('图片版本或格式无效')
+  const url = URL.createObjectURL(blob)
+  if (signal?.aborted) {
+    URL.revokeObjectURL(url)
+    return { isLocalImage: true, aborted: true, asset: null }
+  }
+  const apiUrl = source.pathname.startsWith('/api/') ? `${source.pathname}${source.search}` : ''
+  return {
+    isLocalImage: true,
+    aborted: false,
+    asset: {
+      account: acc,
+      username: user,
+      id: String(item?.id || ''),
+      messageId: canSaveLibraryMessage({ id: anchorCandidate }) ? anchorCandidate : '',
+      signal,
+      url,
+      blob,
+      label,
+      apiUrl,
+      variant
+    }
+  }
+}
 
 export const clearProjectVoiceTranscripts = (loadedConversations) => {
   if (!loadedConversations || typeof loadedConversations !== 'object') return
@@ -47,8 +161,17 @@ export const useChatMessages = ({
   selectedContact,
   privacyMode,
   searchContext,
-  onSnapshotChanged
+  senderFilter = null,
+  suspended = null,
+  onSnapshotChanged,
+  onSendReceiptChanged
 }) => {
+  const activeSenderFilter = senderFilter || ref(null)
+  const senderFilterUsername = computed(() => String(activeSenderFilter.value?.username || '').trim())
+  const outgoingOperationsBySession = ref({})
+  const reconciledReceiptsByMsgId = ref({})
+  const sendOperationsError = ref('')
+  let pendingLedgerLoad
   const messagePageSize = 50
   const messageTypeFilterScanPageSize = 640
 
@@ -57,6 +180,8 @@ export const useChatMessages = ({
   const isLoadingMessages = ref(false)
   const messagesError = ref('')
   const messageContainerRef = ref(null)
+  const messageWindow = shallowRef(null)
+  const positioningMessage = shallowRef(null)
   const activeMessagesFor = ref('')
   const showJumpToBottom = ref(false)
   let lastRenderMessagesFingerprint = ''
@@ -64,15 +189,6 @@ export const useChatMessages = ({
   let messageLoadController = null
   let messageLoadTargetUsername = ''
   let projectTranscriptRevision = 0
-
-  const isAbortError = (error, controller = null) => {
-    return !!(
-      controller?.signal?.aborted
-      || error?.name === 'AbortError'
-      || error?.cause?.name === 'AbortError'
-      || error?.message === 'This operation was aborted'
-    )
-  }
 
   const abortMessageLoad = () => {
     messageLoadSeq += 1
@@ -89,31 +205,19 @@ export const useChatMessages = ({
     return !!window.wechatDesktop?.__brand
   }
 
-  const logMessagePhase = (phase, details = {}) => {
-    const payload = {
-      account: String(selectedAccount.value || '').trim(),
-      selectedUsername: String(selectedContact.value?.username || '').trim(),
-      activeMessagesFor: String(activeMessagesFor.value || '').trim(),
-      ...details
-    }
-    logPerfChannel('chat-messages', phase, payload)
-  }
-
-  const summarizeRenderTypes = (list) => {
-    const counts = {}
-    for (const item of Array.isArray(list) ? list : []) {
-      const key = String(item?.renderType || 'unknown').trim() || 'unknown'
-      counts[key] = Number(counts[key] || 0) + 1
-    }
-    return counts
-  }
-
   const previewImageUrl = ref(null)
+  const previewImageLoading = ref(false)
+  const previewImageError = ref('')
+  const previewImageAsset = shallowRef(null)
+  let previewRequest
+  let largeRequest
+  let resourceRequest
   const previewImageItems = ref([])
   const previewImageIndex = ref(-1)
   const previewVideoUrl = ref(null)
   const previewVideoSourceUrl = ref(null)
   const previewVideoPosterUrl = ref('')
+  const previewVideoId = ref('')
   const previewVideoError = ref('')
   const previewVideoGenerating = ref(false)
   const previewVideoNotice = ref('')
@@ -150,6 +254,7 @@ export const useChatMessages = ({
   const voiceRefs = new Map()
   const currentPlayingVoice = ref(null)
   const playingVoiceId = ref(null)
+  const pendingVoiceStarts = shallowRef(new Map())
   const voiceTranscriptionStatus = ref(null)
   const voiceTranscriptionStatusLoading = ref(false)
   let voiceTranscriptionStatusPromise = null
@@ -245,21 +350,94 @@ export const useChatMessages = ({
     return keys
   }
 
-  const loadLargeImagePreferences = () => {
+  const MAX_CACHED_CONVERSATIONS = 16
+  const cachedConversationOrder = []
+  let loadedLargeImagePrefKey = ''
+  let loadedLargeImagePrefRaw = null
+
+  const touchAndTrimConversationCache = (username) => {
+    const key = String(username || '').trim()
+    const currentKeys = new Set([
+      ...Object.keys(allMessages.value || {}),
+      ...Object.keys(messagesMeta.value || {}),
+    ])
+    for (let i = cachedConversationOrder.length - 1; i >= 0; i -= 1) {
+      if (!currentKeys.has(cachedConversationOrder[i])) {
+        cachedConversationOrder.splice(i, 1)
+      }
+    }
+    const tracked = new Set(cachedConversationOrder)
+    for (const existingKey of currentKeys) {
+      if (existingKey && existingKey !== key && !tracked.has(existingKey)) {
+        cachedConversationOrder.unshift(existingKey)
+        tracked.add(existingKey)
+      }
+    }
+    if (key && currentKeys.has(key)) {
+      const existingIdx = cachedConversationOrder.indexOf(key)
+      if (existingIdx >= 0) cachedConversationOrder.splice(existingIdx, 1)
+      cachedConversationOrder.push(key)
+    }
+
+    const pinned = new Set([
+      key,
+      String(selectedContact.value?.username || '').trim(),
+      String(searchContext.value?.username || '').trim(),
+    ].filter(Boolean))
+
+    let nextMessages = null
+    let nextMeta = null
+    while (cachedConversationOrder.length > MAX_CACHED_CONVERSATIONS) {
+      const evictIdx = cachedConversationOrder.findIndex((item) => !pinned.has(item))
+      if (evictIdx < 0) break
+      const [evicted] = cachedConversationOrder.splice(evictIdx, 1)
+      if (!evicted) continue
+      if (Object.prototype.hasOwnProperty.call(allMessages.value, evicted)) {
+        if (!nextMessages) nextMessages = { ...allMessages.value }
+        delete nextMessages[evicted]
+      }
+      if (Object.prototype.hasOwnProperty.call(messagesMeta.value, evicted)) {
+        if (!nextMeta) nextMeta = { ...messagesMeta.value }
+        delete nextMeta[evicted]
+      }
+    }
+    if (nextMessages) allMessages.value = nextMessages
+    if (nextMeta) messagesMeta.value = nextMeta
+  }
+
+  const loadLargeImagePreferences = ({ force = false } = {}) => {
     if (!process.client || typeof window === 'undefined') {
       largeImagePreferences.value = {}
+      loadedLargeImagePrefKey = ''
+      loadedLargeImagePrefRaw = null
       return {}
     }
     const key = getLargeImagePreferenceStorageKey()
     if (!key) {
       largeImagePreferences.value = {}
+      loadedLargeImagePrefKey = ''
+      loadedLargeImagePrefRaw = null
       return {}
     }
     try {
-      const parsed = JSON.parse(window.localStorage.getItem(key) || '{}')
+      const raw = window.localStorage.getItem(key)
+      if (!force && key === loadedLargeImagePrefKey && raw === loadedLargeImagePrefRaw) {
+        return largeImagePreferences.value
+      }
+      if (!raw || raw === '{}') {
+        largeImagePreferences.value = {}
+        loadedLargeImagePrefKey = key
+        loadedLargeImagePrefRaw = raw
+        return largeImagePreferences.value
+      }
+      const parsed = JSON.parse(raw)
       largeImagePreferences.value = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+      loadedLargeImagePrefKey = key
+      loadedLargeImagePrefRaw = raw
     } catch {
       largeImagePreferences.value = {}
+      loadedLargeImagePrefKey = key
+      loadedLargeImagePrefRaw = null
     }
     return largeImagePreferences.value
   }
@@ -269,7 +447,10 @@ export const useChatMessages = ({
     const key = getLargeImagePreferenceStorageKey()
     if (!key) return
     try {
-      window.localStorage.setItem(key, JSON.stringify(largeImagePreferences.value || {}))
+      const serialized = JSON.stringify(largeImagePreferences.value || {})
+      window.localStorage.setItem(key, serialized)
+      loadedLargeImagePrefKey = key
+      loadedLargeImagePrefRaw = serialized
     } catch {}
   }
 
@@ -368,16 +549,382 @@ export const useChatMessages = ({
     clearReverseMessageSides()
   }
 
+  const getCurrentSessionKey = () => makeSessionDraftKey(
+    selectedAccount.value,
+    selectedContact.value?.username
+  )
+
+  const getSessionOutgoingList = (account, username) => {
+    const key = makeSessionDraftKey(account, username)
+    if (!key) return []
+    const list = outgoingOperationsBySession.value[key]
+    return Array.isArray(list) ? list : []
+  }
+
+  const setSessionOutgoingList = (account, username, nextList) => {
+    const key = makeSessionDraftKey(account, username)
+    if (!key) return
+    outgoingOperationsBySession.value = {
+      ...outgoingOperationsBySession.value,
+      [key]: nextList
+    }
+  }
+
+  const registerOptimisticOutgoing = ({
+    account,
+    username,
+    intentId,
+    content,
+    quote = null,
+    mentions = []
+  }) => {
+    const acc = String(account || selectedAccount.value || '').trim()
+    const user = String(username || selectedContact.value?.username || '').trim()
+    const id = String(intentId || '').trim()
+    if (!acc || !user || !id) return null
+    const nowSec = Math.floor(Date.now() / 1000)
+    const entry = {
+      key: `optimistic:${id}`,
+      intentId: id,
+      operationId: '',
+      account: acc,
+      username: user,
+      content: String(content ?? ''),
+      quote: quote ? { ...quote } : null,
+      mentions: Array.isArray(mentions) ? mentions.map((m) => ({ ...m })) : [],
+      createTime: nowSec,
+      localId: 0,
+      serverMessageId: '',
+      receiptState: 'waiting_send',
+      stage: 'client.queued',
+      errorCode: '',
+      errorMessage: '',
+      reviewResolution: '',
+      reviewBusy: '',
+      reviewError: '',
+      resending: false
+    }
+    const existing = getSessionOutgoingList(acc, user).filter((item) => item.intentId !== id)
+    setSessionOutgoingList(acc, user, [...existing, entry])
+    void nextTick(() => {
+      if (String(selectedContact.value?.username || '').trim() === user) {
+        scrollToBottom()
+      }
+    })
+    return entry
+  }
+
+  const updateOptimisticOutgoing = (account, username, intentOrOpId, patch = {}) => {
+    const acc = String(account || selectedAccount.value || '').trim()
+    const user = String(username || selectedContact.value?.username || '').trim()
+    const target = String(intentOrOpId || '').trim()
+    if (!acc || !user || !target) return null
+    const current = getSessionOutgoingList(acc, user)
+    let updatedItem = null
+    const next = current.map((item) => {
+      if (item.intentId !== target && item.operationId !== target && item.key !== target) return item
+      updatedItem = { ...item, ...patch }
+      return updatedItem
+    })
+    if (updatedItem) setSessionOutgoingList(acc, user, next)
+    return updatedItem
+  }
+
+  const dismissOptimisticOutgoing = (account, username, keyOrId) => {
+    const acc = String(account || selectedAccount.value || '').trim()
+    const user = String(username || selectedContact.value?.username || '').trim()
+    const target = String(keyOrId || '').trim()
+    if (!acc || !user || !target) return
+    const current = getSessionOutgoingList(acc, user)
+    const next = current.filter((item) => {
+      const matches = item.key === target || item.intentId === target || item.operationId === target
+      if (!matches) return true
+      // Never silently dismiss an unresolved needs_review operation.
+      return item.receiptState === 'needs_review'
+    })
+    if (next.length !== current.length) {
+      setSessionOutgoingList(acc, user, next)
+    }
+  }
+
+  const normalizeBackendOperationToOutgoing = (op) => {
+    if (!op || typeof op !== 'object') return null
+    const operationId = String(op.operation_id || '').trim()
+    const intentId = String(op.intent_id || '').trim()
+    if (!operationId && !intentId) return null
+    const receiptState = mapBackendStatusToReceiptState({
+      status: op.status,
+      confirmation: op.confirmation,
+      needsReview: !!op.needs_review,
+      errorCode: op.error_code || '',
+      resolution: op.review_resolution || ''
+    })
+    return {
+      key: intentId ? `optimistic:${intentId}` : `op:${operationId}`,
+      intentId,
+      operationId,
+      account: String(op.account || '').trim(),
+      username: String(op.username || '').trim(),
+      content: '',
+      quote: null,
+      mentions: [],
+      createTime: Math.floor(Number(op.created_at || Date.now() / 1000)),
+      localId: Number(op.local_id || 0),
+      serverMessageId: String(op.server_message_id || '').trim(),
+      receiptState,
+      stage: String(op.status || '').trim(),
+      errorCode: receiptState === 'local_outgoing_observed' && op.review_resolution === 'observed_sent'
+        ? '' : String(op.error_code || '').trim(),
+      errorMessage: receiptState === 'needs_review'
+        ? '该次原生发送已进入提交阶段但结果未明，请先在微信客户端核对'
+        : (op.review_resolution === 'confirmed_not_sent' ? '已人工确认未发出（未自动重发，可按需手动重发）' : ''),
+      reviewResolution: String(op.review_resolution || '').trim(),
+      reviewBusy: '',
+      reviewError: '',
+      resending: false
+    }
+  }
+
+  const mergeBackendReceipts = (account, username, ops) => {
+    const merged = [...getSessionOutgoingList(account, username)]
+    for (const rawOp of ops) {
+      const normalized = normalizeBackendOperationToOutgoing(rawOp)
+      if (!normalized || normalized.account !== account || normalized.username !== username) {
+        throw new Error('发送账本回执不属于当前会话')
+      }
+      const idx = merged.findIndex(item =>
+        (normalized.operationId && item.operationId === normalized.operationId)
+        || (normalized.intentId && item.intentId === normalized.intentId))
+      if (idx < 0) {
+        merged.push(normalized)
+        continue
+      }
+      const prev = merged[idx]
+      // A read started before a manual review may contain the old unknown state.
+      if (prev.reviewResolution && !normalized.reviewResolution) continue
+      merged[idx] = {
+        ...prev,
+        operationId: normalized.operationId || prev.operationId,
+        intentId: normalized.intentId || prev.intentId,
+        localId: normalized.localId || prev.localId,
+        serverMessageId: normalized.serverMessageId || prev.serverMessageId,
+        receiptState: normalized.receiptState,
+        stage: normalized.stage,
+        errorCode: normalized.errorCode,
+        errorMessage: normalized.errorMessage,
+        reviewResolution: normalized.reviewResolution,
+      }
+    }
+    setSessionOutgoingList(account, username, merged)
+    reconcileSessionOutgoingWithSynced(account, username, allMessages.value[username] || [])
+  }
+
+  const refreshLedgerReceipt = async (account, username, intentId, signal) => {
+    const current = () => !signal?.aborted && selectedAccount.value === account && selectedContact.value?.username === username
+    if (!current()) return
+    try {
+      const resp = await api.listChatSendOperations({ account, username, intent_id: intentId, limit: 1, signal })
+      if (!current()) return
+      const op = resp?.operations?.[0]
+      if (!op || op.account !== account || op.username !== username || op.intent_id !== intentId) {
+        throw new Error('发送账本没有返回当前会话的同步回执')
+      }
+      mergeBackendReceipts(account, username, [op])
+      sendOperationsError.value = ''
+    } catch (error) {
+      if (current()) sendOperationsError.value = extractSendErrorMeta(error, '同步发送回执失败').message
+    }
+  }
+
+  const loadSessionSendOperations = async (accountArg = null, usernameArg = null) => {
+    if (typeof api?.listChatSendOperations !== 'function') return []
+    const acc = String(accountArg ?? selectedAccount.value ?? '').trim()
+    const user = String(usernameArg ?? selectedContact.value?.username ?? '').trim()
+    if (!acc || !user) return []
+    pendingLedgerLoad?.abort()
+    pendingLedgerLoad = new AbortController()
+    const { signal } = pendingLedgerLoad
+    const current = () => !signal.aborted && selectedAccount.value === acc && selectedContact.value?.username === user
+    sendOperationsError.value = ''
+    try {
+      const resp = await api.listChatSendOperations({
+        account: acc,
+        username: user,
+        needs_review: true,
+        limit: 50,
+        signal
+      })
+      if (!current()) return []
+      if (!Array.isArray(resp?.operations)) throw new Error('待核实发送账本格式无效')
+      const ops = resp.operations
+      mergeBackendReceipts(acc, user, ops)
+      // A window that was away may have missed an invalidation; absence is not a verdict.
+      const stillPending = new Set(ops.map(op => op.intent_id))
+      for (const item of getSessionOutgoingList(acc, user)) {
+        if (!current()) return []
+        if (item.receiptState === 'needs_review' && item.intentId && !stillPending.has(item.intentId)) {
+          await refreshLedgerReceipt(acc, user, item.intentId, signal)
+        }
+      }
+      return ops
+    } catch (error) {
+      if (current()) sendOperationsError.value = extractSendErrorMeta(error, '读取待核实发送记录失败').message
+      return []
+    }
+  }
+
+  const reviewSendOperation = async ({ account = null, username = null, operationId, intentId = '', resolution, note = '' }) => {
+    const acc = String(account || selectedAccount.value || '').trim()
+    const user = String(username || selectedContact.value?.username || '').trim()
+    const opId = String(operationId || '').trim()
+    if (!acc || !user || !opId) {
+      throw new Error('缺少待核销的操作 ID')
+    }
+    if (resolution !== 'observed_sent' && resolution !== 'confirmed_not_sent') {
+      throw new Error('无效的人工核销结论')
+    }
+    if (typeof api?.reviewChatSendOperation !== 'function') {
+      throw new Error('当前客户端未接入人工核销接口')
+    }
+
+    const matchTarget = opId || intentId
+    updateOptimisticOutgoing(acc, user, matchTarget, {
+      reviewBusy: resolution,
+      reviewError: ''
+    })
+
+    try {
+      const resp = await api.reviewChatSendOperation(opId, { resolution, ...(note ? { note } : {}) })
+      const op = confirmedReviewOperation(resp, {
+        account: acc, username: user, operationId: opId, intentId, resolution
+      })
+      updateOptimisticOutgoing(acc, user, matchTarget, {
+        operationId: op.operation_id,
+        intentId: op.intent_id,
+        receiptState: mapBackendStatusToReceiptState({ status: op.status, resolution }),
+        stage: op.status,
+        reviewResolution: op.review_resolution,
+        errorCode: resolution === 'observed_sent' ? '' : String(op.error_code || ''),
+        errorMessage: resolution === 'observed_sent' ? '' : '已人工确认未发出（未自动重发，可按需手动重发）',
+        reviewBusy: '',
+        reviewError: ''
+      })
+      onSendReceiptChanged?.(acc, user, op.intent_id)
+      return resp
+    } catch (error) {
+      const meta = extractSendErrorMeta(error, '提交人工核销失败')
+      updateOptimisticOutgoing(acc, user, matchTarget, {
+        reviewBusy: '',
+        reviewError: meta.code ? `${meta.code}：${meta.message}` : meta.message
+      })
+      throw error
+    }
+  }
+
+  const reconcileSessionOutgoingWithSynced = (account, username, syncedList) => {
+    const key = makeSessionDraftKey(account, username)
+    if (!key) return
+    const current = outgoingOperationsBySession.value[key]
+    if (!Array.isArray(current) || !current.length) return
+    const { remainingOptimistic, matchedReceiptsByMsgId } = reconcileOptimisticWithSynced(current, syncedList)
+    if (matchedReceiptsByMsgId.size > 0) {
+      const nextMap = { ...reconciledReceiptsByMsgId.value }
+      for (const [msgId, meta] of matchedReceiptsByMsgId.entries()) {
+        nextMap[`${key}::${msgId}`] = meta
+      }
+      reconciledReceiptsByMsgId.value = nextMap
+    }
+    if (remainingOptimistic.length !== current.length) {
+      setSessionOutgoingList(account, username, remainingOptimistic)
+    }
+  }
+
+  const activeSessionOutgoingOperations = computed(() => {
+    const key = getCurrentSessionKey()
+    if (!key) return []
+    const list = outgoingOperationsBySession.value[key]
+    if (!Array.isArray(list) || !list.length) return []
+    const { remainingOptimistic } = reconcileOptimisticWithSynced(list, messages.value || [])
+    return remainingOptimistic
+  })
+
+  const activeSessionNeedsReviewOperations = computed(() => (
+    activeSessionOutgoingOperations.value.filter((item) => item.receiptState === 'needs_review')
+  ))
+
+  const getMessageSendReceipt = (message) => {
+    if (!message || typeof message !== 'object') return null
+    if (message._optimistic && message._sendReceipt) return message._sendReceipt
+    const key = getCurrentSessionKey()
+    const id = String(message.id || '').trim()
+    if (!key || !id) return null
+    return reconciledReceiptsByMsgId.value[`${key}::${id}`] || null
+  }
+
+  const buildOptimisticDisplayMessage = (item) => {
+    const isGroup = !!selectedContact.value?.isGroup || String(selectedContact.value?.username || '').endsWith('@chatroom')
+    const hasQuote = !!item.quote
+    const redactedPlaceholder = item.receiptState === 'needs_review'
+      ? '（待核实发送操作，正文已脱敏未落盘）'
+      : item.reviewResolution === 'confirmed_not_sent'
+        ? '（已核实未发出的发送操作，正文已脱敏未落盘）'
+        : item.reviewResolution === 'observed_sent'
+          ? '（已核实发出的发送操作，正文已脱敏未落盘）'
+          : '（历史发送操作，正文已脱敏未落盘）'
+    const displayContent = item.content || redactedPlaceholder
+    return {
+      id: item.key,
+      localId: Number(item.localId || 0),
+      serverId: item.serverMessageId || 0,
+      serverIdStr: String(item.serverMessageId || ''),
+      type: hasQuote ? 49 : 1,
+      sender: '我',
+      senderUsername: String(selectedAccount.value || ''),
+      senderDisplayName: '',
+      senderEnterpriseName: '',
+      content: displayContent,
+      time: formatMessageTime(item.createTime),
+      fullTime: formatMessageFullTime(item.createTime),
+      createTime: Number(item.createTime || 0),
+      isSent: true,
+      isRevoked: false,
+      renderType: hasQuote ? 'quote' : 'text',
+      quoteTitle: hasQuote ? String(item.quote.display_name || '') : '',
+      quoteContent: hasQuote ? String(item.quote.text || '') : '',
+      quoteServerId: hasQuote ? String(item.quote.server_id || '') : '',
+      quoteType: hasQuote ? '1' : '',
+      atUsers: [],
+      atUsernames: Array.isArray(item.mentions) ? item.mentions.map((m) => m.member_id) : [],
+      isGroup,
+      avatar: null,
+      avatarColor: '#4B5563',
+      _optimistic: true,
+      _sendReceipt: item,
+      sendReceipt: {
+        state: item.receiptState,
+        status: item.stage || item.receiptState,
+        operationId: item.operationId,
+        intentId: item.intentId,
+        serverMessageId: item.serverMessageId,
+        errorCode: item.errorCode,
+        errorMessage: item.errorMessage
+      }
+    }
+  }
+
   const renderMessages = computed(() => {
     const list = messages.value || []
     const reverseSides = !!reverseMessageSides.value
     const expansionFingerprint = Array.from(expandedImageGroupKeys.value).sort().join('|')
-    const fingerprint = `${String(selectedContact.value?.username || '').trim()}:${list.length}:${reverseSides ? '1' : '0'}:${expansionFingerprint}`
+    const pendingItems = (!searchContext.value?.active && !senderFilterUsername.value)
+      ? activeSessionOutgoingOperations.value
+      : []
+    const fingerprint = `${String(selectedContact.value?.username || '').trim()}:${list.length}:${pendingItems.length}:${reverseSides ? '1' : '0'}:${expansionFingerprint}`
     const shouldLogRender = isDesktopRenderer()
       && isChatPerfLoggingEnabled()
       && fingerprint !== lastRenderMessagesFingerprint
     if (shouldLogRender) {
-      logMessagePhase('renderMessages:start', {
+      logPerfChannel('chat-messages', 'renderMessages:start', {
         count: list.length,
         reverseSides
       })
@@ -402,9 +949,20 @@ export const useChatMessages = ({
         timeDivider: show ? formatTimeDivider(ts) : ''
       }
     })
+    for (const item of pendingItems) {
+      const optimisticMsg = buildOptimisticDisplayMessage(item)
+      const ts = Number(optimisticMsg.createTime || 0)
+      const show = !previousTs || (ts && Math.abs(ts - previousTs) >= 300)
+      if (ts) previousTs = ts
+      rendered.push({
+        message: optimisticMsg,
+        showTimeDivider: !!show,
+        timeDivider: show ? formatTimeDivider(ts) : ''
+      })
+    }
     if (shouldLogRender) {
       lastRenderMessagesFingerprint = fingerprint
-      logMessagePhase('renderMessages:end', {
+      logPerfChannel('chat-messages', 'renderMessages:end', {
         count: rendered.length,
         reverseSides
       })
@@ -777,37 +1335,50 @@ export const useChatMessages = ({
   const scrollToMessageId = async (id) => {
     const target = String(id || '').trim()
     if (!target) return false
-    const groupKey = findImageGroupKeyByMessageId(messages.value, target)
-    if (groupKey && !expandedImageGroupKeys.value.has(groupKey)) {
-      toggleImageGroupExpanded(groupKey, true)
+    const account = selectedAccount.value
+    const username = selectedContact.value?.username
+    const navigation = Symbol()
+    positioningMessage.value = navigation
+    const sameConversation = () => positioningMessage.value === navigation &&
+      selectedAccount.value === account && selectedContact.value?.username === username
+    let release
+    try {
+      const groupKey = findImageGroupKeyByMessageId(messages.value, target)
+      if (groupKey && !expandedImageGroupKeys.value.has(groupKey)) toggleImageGroupExpanded(groupKey, true)
+      await nextTick()
+      // 跨会话替换列表后先等待布局提交；平滑滚动可能被路由布局更新中断。
+      await new Promise(resolve => requestAnimationFrame(resolve))
+      if (!sameConversation()) return false
+      const container = messageContainerRef.value
+      release = await messageWindow.value?.mountForScroll(target)
+      if (!sameConversation() || messageContainerRef.value !== container) return false
+      const element = container?.querySelector?.(`[data-msg-id="${CSS.escape(target)}"]`)
+      if (!element || typeof element.scrollIntoView !== 'function') return false
+      element.scrollIntoView({ block: 'center', behavior: 'instant' })
+      await new Promise(resolve => requestAnimationFrame(resolve))
+      // “定位成功”必须代表原消息已进入可见区，而非仅发出了滚动请求。
+      if (!sameConversation() || messageContainerRef.value !== container || !container.contains(element)) return false
+      const viewport = container.getBoundingClientRect(), bounds = element.getBoundingClientRect()
+      return bounds.height > 0 && bounds.bottom > viewport.top && bounds.top < viewport.bottom
+    } finally {
+      release?.()
+      if (positioningMessage.value === navigation) positioningMessage.value = null
     }
-    await nextTick()
-    // 跨会话替换列表后先等待布局提交；平滑滚动可能被路由布局更新中断。
-    await new Promise(resolve => requestAnimationFrame(resolve))
-    const container = messageContainerRef.value
-    let element = container?.querySelector?.(`[data-msg-id="${CSS.escape(target)}"]`)
-    if (!element) {
-      if (groupKey) {
-        toggleImageGroupExpanded(groupKey, true)
-        await nextTick()
-        element = container?.querySelector?.(`[data-msg-id="${CSS.escape(target)}"]`)
-      }
-    }
-    if (!element || typeof element.scrollIntoView !== 'function') return false
-    element.scrollIntoView({ block: 'center', behavior: 'instant' })
-    await new Promise(resolve => requestAnimationFrame(resolve))
-    // “定位成功”必须代表原消息已进入可见区，而非仅发出了滚动请求。
-    if (messageContainerRef.value !== container || !container.contains(element)) return false
-    const viewport = container.getBoundingClientRect(), bounds = element.getBoundingClientRect()
-    return bounds.height > 0 && bounds.bottom > viewport.top && bounds.top < viewport.bottom
   }
 
   const toImagePreviewItem = (url, source = {}) => {
     const u = String(url || '').trim()
     if (!u) return null
+    const rawId = String(source?.id || source?.messageId || u)
+    const explicitMsgId = String(source?.messageId || '').trim()
+    const messageId = canSaveLibraryMessage({ id: explicitMsgId })
+      ? explicitMsgId
+      : (canSaveLibraryMessage({ id: rawId }) ? rawId : '')
     return {
       url: u,
-      id: String(source?.id || source?.messageId || u),
+      kind: source.kind === 'emoji' || source.renderType === 'emoji' ? 'emoji' : 'image',
+      id: rawId,
+      messageId,
       createTime: Number(source?.createTime || 0),
       label: String(source?.label || source?.content || '').trim()
     }
@@ -816,55 +1387,83 @@ export const useChatMessages = ({
   const buildPreviewGalleryFromLoadedMessages = () => {
     const list = Array.isArray(messages.value) ? messages.value : []
     const out = []
-    const seen = new Set()
-    const push = (url, source = {}) => {
-      const item = toImagePreviewItem(url, source)
-      if (!item || seen.has(item.url)) return
-      seen.add(item.url)
-      out.push(item)
-    }
+    const push = (url, source) => out.push(toImagePreviewItem(url, source))
     for (const message of list) {
+      const msgAnchor = canSaveLibraryMessage(message) ? message.id : ''
       if (message?.renderType === 'image') {
-        push(message.imageUrl, message)
+        push(message.imageUrl, { ...message, messageId: msgAnchor })
       }
       if (message?.renderType === 'emoji') {
-        push(message.emojiUrl, { ...message, id: `${message.id || ''}:emoji`, label: message.content || '表情' })
+        push(message.emojiUrl, { ...message, id: `${message.id || ''}:emoji`, messageId: msgAnchor, label: message.content || '表情' })
       }
       if (message?.quoteImageUrl) {
-        push(message.quoteImageUrl, { ...message, id: `${message.id || ''}:quote-image` })
+        push(message.quoteImageUrl, { ...message, id: `${message.id || ''}:quote-image`, messageId: msgAnchor })
       }
       if (message?.quoteThumbUrl) {
-        push(message.quoteThumbUrl, { ...message, id: `${message.id || ''}:quote-thumb` })
+        push(message.quoteThumbUrl, { ...message, id: `${message.id || ''}:quote-thumb`, messageId: msgAnchor })
       }
     }
     return out
   }
 
-  const openImagePreview = (url, gallery = null) => {
+  const clearPreviewImage = () => {
+    largeRequest?.abort()
+    previewRequest?.abort()
+    if (previewImageAsset.value) URL.revokeObjectURL(previewImageAsset.value.url)
+    previewImageAsset.value = null
+    previewImageUrl.value = null
+    previewImageLoading.value = false
+    previewImageError.value = ''
+  }
+
+  const selectPreviewImage = async (index) => {
+    clearPreviewImage()
+    previewImageIndex.value = index
+    const item = previewImageItems.value[index]
+    const base = new URL(apiBase, window.location.href)
+    const source = new URL(item.url, window.location.href)
+    if (source.origin !== base.origin || source.pathname !== `${base.pathname.replace(/\/$/, '')}/chat/media/image`) {
+      previewImageUrl.value = item.url
+      return
+    }
+    const account = selectedAccount.value
+    const username = selectedContact.value?.username
+    const { signal } = previewRequest = new AbortController()
+    previewImageLoading.value = true
+    try {
+      const loaded = await loadVerifiedChatImageAsset({ item, account, username, apiBase, signal })
+      if (signal.aborted || loaded.aborted || !loaded.asset) return
+      previewImageAsset.value = loaded.asset
+      previewImageUrl.value = loaded.asset.url
+      const resource = resourceItems.value.find(row => row.id === item.id && row.url === item.url)
+      if (resource) resource.variant = loaded.asset.label
+    } catch (error) {
+      if (!signal.aborted) previewImageError.value = error.message
+    } finally {
+      if (!signal.aborted) previewImageLoading.value = false
+    }
+  }
+
+  const openImagePreview = (url, gallery = null, kind = 'image', id = '') => {
     const target = String(url || '').trim()
-    previewImageUrl.value = target || null
+    if (!target || suspended?.value) return
     const source = Array.isArray(gallery) && gallery.length ? gallery : buildPreviewGalleryFromLoadedMessages()
     const normalized = []
     const seen = new Set()
     for (const item of source) {
       const next = typeof item === 'string' ? toImagePreviewItem(item) : toImagePreviewItem(item?.url || item?.imageUrl || item?.thumbUrl, item)
-      if (!next || seen.has(next.url)) continue
-      seen.add(next.url)
+      if (!next || seen.has(next.id)) continue
+      seen.add(next.id)
       normalized.push(next)
     }
-    if (target && !seen.has(target)) {
-      normalized.push(toImagePreviewItem(target))
-    }
-    previewImageItems.value = normalized.filter(Boolean)
-    previewImageIndex.value = previewImageItems.value.findIndex((item) => String(item?.url || '') === target)
-    if (previewImageIndex.value < 0 && previewImageItems.value.length) {
-      previewImageIndex.value = 0
-      previewImageUrl.value = previewImageItems.value[0].url
-    }
+    let index = normalized.findIndex(item => item.url === target && (!id || item.id === id))
+    if (index < 0) index = normalized.push(toImagePreviewItem(target, { kind, id })) - 1
+    previewImageItems.value = normalized
+    return selectPreviewImage(index)
   }
 
   const closeImagePreview = () => {
-    previewImageUrl.value = null
+    clearPreviewImage()
     previewImageItems.value = []
     previewImageIndex.value = -1
   }
@@ -878,8 +1477,7 @@ export const useChatMessages = ({
     const current = Number(previewImageIndex.value || 0)
     const step = Number(direction || 0) < 0 ? -1 : 1
     const next = (current + step + list.length) % list.length
-    previewImageIndex.value = next
-    previewImageUrl.value = String(list[next]?.url || '') || null
+    return selectPreviewImage(next)
   }
 
   const showPrevPreviewImage = () => switchPreviewImage(-1)
@@ -892,23 +1490,9 @@ export const useChatMessages = ({
     return `${current} / ${total}`
   })
 
-  const getResourceImageVariant = (message) => {
-    const text = [
-      message?.imageUrl,
-      message?.imageFileId,
-      message?.imageMd5
-    ].map((v) => String(v || '').toLowerCase()).join(' ')
-    if (text.includes('thumb') || text.includes('cdnthumb') || /(^|[_/-])t(\.|_|-|$)/.test(text)) {
-      return '缩略图'
-    }
-    if (String(message?.imageMd5 || '').trim()) return '大图'
-    return '缩略图'
-  }
-
   const toResourceItem = (message) => {
     const renderType = String(message?.renderType || '').trim()
     if (renderType === 'image' && message?.imageUrl) {
-      const variant = getResourceImageVariant(message)
       return {
         id: String(message?.id || `image:${message?.localId || ''}:${message?.imageUrl || ''}`),
         kind: 'image',
@@ -916,8 +1500,7 @@ export const useChatMessages = ({
         thumbUrl: String(message.imageUrl || ''),
         createTime: Number(message?.createTime || 0),
         message,
-        variant,
-        variantShort: variant === '大图' ? '大' : '缩'
+        variant: imageQuality('unknown')
       }
     }
     if (renderType === 'video' && (message?.videoThumbUrl || message?.videoUrl)) {
@@ -936,6 +1519,8 @@ export const useChatMessages = ({
   }
 
   const resetResourceState = () => {
+    resourceRequest?.abort()
+    resourceLoading.value = false
     resourceItems.value = []
     resourceOffset.value = 0
     resourceHasMore.value = true
@@ -948,18 +1533,21 @@ export const useChatMessages = ({
     if (!reset && !resourceHasMore.value) return
     if (reset) resetResourceState()
 
+    const { signal } = resourceRequest = new AbortController()
     resourceLoading.value = true
     resourceError.value = ''
     try {
       const response = await api.listChatMessages({
         account: selectedAccount.value,
         username: selectedContact.value.username,
+        signal,
         limit: resourcePageSize,
         offset: reset ? 0 : resourceOffset.value,
         order: 'desc',
         render_types: 'image,video',
         source: DEFAULT_CHAT_SOURCE
       })
+      if (signal.aborted) return
       const raw = Array.isArray(response?.messages) ? response.messages : []
       loadLargeImagePreferences()
       const mapped = raw.map(normalizeMessage).map(toResourceItem).filter(Boolean)
@@ -974,9 +1562,9 @@ export const useChatMessages = ({
       resourceOffset.value = (reset ? 0 : resourceOffset.value) + raw.length
       resourceHasMore.value = !!response?.hasMore
     } catch (error) {
-      resourceError.value = error?.message || '加载资源失败'
+      if (!signal.aborted) resourceError.value = error?.message || '加载资源失败'
     } finally {
-      resourceLoading.value = false
+      if (!signal.aborted) resourceLoading.value = false
     }
   }
 
@@ -988,6 +1576,8 @@ export const useChatMessages = ({
   }
 
   const closeResourceSidebar = () => {
+    resourceRequest?.abort()
+    resourceLoading.value = false
     resourceSidebarOpen.value = false
   }
 
@@ -1084,20 +1674,34 @@ export const useChatMessages = ({
   const openResourcePreview = (resource) => {
     if (!resource) return
     if (resource.kind === 'video') {
-      openVideoPreview(resource.url, resource.thumbUrl)
+      openVideoPreview(resource.url, resource.thumbUrl, resource.id)
       return
     }
     const gallery = resourceItems.value
       .filter((item) => item.kind === 'image' && item.url)
-      .map((item) => ({ url: item.url, id: item.id, createTime: item.createTime, label: item.variant }))
-    openImagePreview(resource.url, gallery)
+      .map((item) => ({ url: item.url, id: item.id, messageId: canSaveLibraryMessage(item) ? item.id : '', createTime: item.createTime, label: item.variant }))
+    openImagePreview(resource.url, gallery, 'image', resource.id)
   }
 
-  const openVideoPreview = (url, poster) => {
+  const openVideoPreview = (url, poster, id = '') => {
     closeVideoPreview()
-    previewVideoUrl.value = String(url || '').trim() || null
-    previewVideoSourceUrl.value = previewVideoUrl.value
+    const normalizedUrl = String(url || '').trim() || null
+    previewVideoUrl.value = normalizedUrl
+    previewVideoSourceUrl.value = normalizedUrl
     previewVideoPosterUrl.value = String(poster || '').trim()
+    let resolvedId = String(id || '').trim()
+    if (!resolvedId && normalizedUrl) {
+      const fromMessages = (Array.isArray(messages.value) ? messages.value : []).find(
+        (msg) => msg?.renderType === 'video' && String(msg?.videoUrl || '').trim() === normalizedUrl
+      )
+      const fromResources = !fromMessages
+        ? (Array.isArray(resourceItems.value) ? resourceItems.value : []).find(
+            (res) => res?.kind === 'video' && String(res?.url || '').trim() === normalizedUrl
+          )
+        : null
+      resolvedId = String(fromMessages?.id || fromResources?.id || '').trim()
+    }
+    previewVideoId.value = resolvedId
   }
 
   const cancelVideoPreviewGeneration = () => {
@@ -1113,8 +1717,114 @@ export const useChatMessages = ({
     previewVideoUrl.value = null
     previewVideoSourceUrl.value = null
     previewVideoPosterUrl.value = ''
+    previewVideoId.value = ''
     previewVideoError.value = ''
     previewVideoNotice.value = ''
+  }
+
+  const buildMediaPreviewPayload = ({ mode = 'image' } = {}) => {
+    const account = String(selectedAccount.value || '').trim()
+    const username = String(selectedContact.value?.username || '').trim()
+    const conversationName = String(selectedContact.value?.name || username || '').trim()
+    if (!account || !username) {
+      throw new Error('缺少当前账号或会话信息，无法打开独立媒体预览窗口')
+    }
+    const scope = { account, username, apiBase }
+
+    if (mode === 'video') {
+      const currentRawUrl = String(previewVideoUrl.value || previewVideoSourceUrl.value || '').trim()
+      const currentScopedUrl = resolveScopedLocalMediaApiUrl(currentRawUrl, { ...scope, allowVideoPreview: true })
+      if (!currentScopedUrl) {
+        throw new Error('当前视频非本机当前会话媒体，无法在独立窗口中打开')
+      }
+      const currentPoster = resolveScopedLocalMediaApiUrl(previewVideoPosterUrl.value, scope)
+      const items = []
+      const seen = new Set()
+      const pushVideo = (rawUrl, rawPoster, rawId, createTime = 0, label = '') => {
+        const scopedUrl = resolveScopedLocalMediaApiUrl(rawUrl, { ...scope, allowVideoPreview: true })
+        if (!scopedUrl) return
+        const id = String(rawId || scopedUrl).trim()
+        const key = `${id}|${scopedUrl}`
+        if (seen.has(key)) return
+        seen.add(key)
+        items.push({
+          id,
+          kind: 'video',
+          url: scopedUrl,
+          posterUrl: resolveScopedLocalMediaApiUrl(rawPoster, scope),
+          messageId: canSaveLibraryMessage({ id }) ? id : '',
+          label: String(label || '视频').trim(),
+          createTime: Number(createTime || 0)
+        })
+      }
+      for (const message of (Array.isArray(messages.value) ? messages.value : [])) {
+        if (message?.renderType === 'video' && message?.videoUrl) {
+          pushVideo(message.videoUrl, message.videoThumbUrl, message.id, message.createTime, '视频')
+        }
+      }
+      const currentId = String(previewVideoId.value || '').trim()
+      let currentIndex = items.findIndex((entry) => (
+        entry.url === currentScopedUrl && (!currentId || entry.id === currentId)
+      ))
+      if (currentIndex < 0) {
+        items.push({
+          id: currentId || currentScopedUrl,
+          kind: 'video',
+          url: currentScopedUrl,
+          posterUrl: currentPoster,
+          messageId: canSaveLibraryMessage({ id: currentId }) ? currentId : '',
+          label: '视频',
+          createTime: 0
+        })
+        currentIndex = items.length - 1
+      }
+      return {
+        account,
+        username,
+        conversationName,
+        privacyMode: Boolean(privacyMode?.value),
+        currentIndex,
+        items
+      }
+    }
+
+    const rawItems = Array.isArray(previewImageItems.value) ? previewImageItems.value : []
+    const rawCurrentIndex = Number(previewImageIndex.value ?? -1)
+    const currentItem = rawItems[rawCurrentIndex]
+    if (!currentItem) {
+      throw new Error('当前没有可独立打开的预览图片')
+    }
+    const items = []
+    let mappedIndex = -1
+    for (let i = 0; i < rawItems.length; i += 1) {
+      const entry = rawItems[i]
+      const scopedUrl = resolveScopedLocalMediaApiUrl(entry?.url, scope)
+      if (!scopedUrl) continue
+      const messageId = canSaveLibraryMessage({ id: entry?.messageId })
+        ? entry.messageId
+        : (canSaveLibraryMessage({ id: entry?.id }) ? entry.id : '')
+      if (i === rawCurrentIndex) mappedIndex = items.length
+      items.push({
+        id: String(entry?.id || scopedUrl),
+        kind: entry?.kind === 'emoji' ? 'emoji' : 'image',
+        url: scopedUrl,
+        posterUrl: '',
+        messageId,
+        label: String(entry?.label || '').trim(),
+        createTime: Number(entry?.createTime || 0)
+      })
+    }
+    if (mappedIndex < 0 || !items.length) {
+      throw new Error('当前图片非本机当前会话媒体，无法在独立窗口中打开')
+    }
+    return {
+      account,
+      username,
+      conversationName,
+      privacyMode: Boolean(privacyMode?.value),
+      currentIndex: mappedIndex,
+      items
+    }
   }
 
   const isCurrentPreviewVideo = (video) => previewVideoUrl.value && video
@@ -1219,8 +1929,14 @@ export const useChatMessages = ({
       return
     }
 
+    const start = Symbol()
+    pendingVoiceStarts.value = new Map(pendingVoiceStarts.value).set(start, key)
     try {
       await audio.play()
+      if (!pendingVoiceStarts.value.has(start) || voiceRefs.get(key) !== audio) {
+        audio.pause()
+        return
+      }
       currentPlayingVoice.value = audio
       playingVoiceId.value = key
       audio.onended = () => {
@@ -1229,7 +1945,11 @@ export const useChatMessages = ({
           playingVoiceId.value = null
         }
       }
-    } catch {}
+    } catch {} finally {
+      const pending = new Map(pendingVoiceStarts.value)
+      pending.delete(start)
+      pendingVoiceStarts.value = pending
+    }
   }
 
   const playVoice = async (message) => {
@@ -1264,11 +1984,12 @@ export const useChatMessages = ({
     const accountAtStart = String(selectedAccount.value || '').trim()
     const key = String(username || '').trim()
     if (!key || privacyMode?.value) return
+    const list = allMessages.value[key]
+    if (!Array.isArray(list) || !list.length) return
+    if (!list.some((m) => String(m?.renderType || '') === 'voice')) return
     void refreshVoiceTranscriptionStatus().catch((error) => {
       console.error('读取本地语音转文字状态失败:', error)
     })
-    const list = allMessages.value[key]
-    if (!Array.isArray(list) || !list.length) return
 
     const pending = list.filter((m) => {
       if (String(m?.renderType || '') !== 'voice') return false
@@ -1435,7 +2156,7 @@ export const useChatMessages = ({
 
     const emojiUrl = String(message?.emojiRemoteUrl || '').trim()
     if (!emojiUrl) {
-      window.alert('该表情没有可用的下载地址')
+      void appAlert('该表情没有可用的下载地址')
       return
     }
     if (message._emojiDownloading) return
@@ -1580,7 +2301,7 @@ export const useChatMessages = ({
     return true
   }
 
-  const preloadImageUrl = (url) => {
+  const preloadImageUrl = (url, signal) => {
     const src = String(url || '').trim()
     if (!src) return Promise.reject(new Error('缺少图片地址'))
     if (!process.client || typeof window === 'undefined') return Promise.resolve()
@@ -1594,8 +2315,10 @@ export const useChatMessages = ({
           window.clearTimeout(timer)
           timer = null
         }
+        signal.removeEventListener('abort', cancel)
         img.onload = null
         img.onerror = null
+        img.removeAttribute?.('src')
       }
       const finish = (ok, value) => {
         if (settled) return
@@ -1605,6 +2328,8 @@ export const useChatMessages = ({
         else reject(value instanceof Error ? value : new Error(String(value || '图片加载失败')))
       }
 
+      const cancel = () => finish(false, signal.reason)
+      signal.addEventListener('abort', cancel)
       img.onload = () => {
         const width = Number(img.naturalWidth || 0)
         const height = Number(img.naturalHeight || 0)
@@ -1624,7 +2349,7 @@ export const useChatMessages = ({
 
   const onTryLoadLargeImageClick = async (message) => {
     if (!process.client) return
-    if (!message || message._imageLargeLoading) return
+    if (!message || message._imageLargeLoading || suspended?.value) return
 
     const triedAt = Date.now()
     const nextUrl = buildManualLargeImageUrl(message, triedAt)
@@ -1633,32 +2358,27 @@ export const useChatMessages = ({
       return
     }
 
-    const previousUrl = String(message?.imageUrl || '').trim()
+    largeRequest?.abort()
+    const { signal } = largeRequest = new AbortController()
     message._imageLargeLoading = true
     message._imageLargeError = ''
 
     try {
-      await preloadImageUrl(nextUrl)
+      await preloadImageUrl(nextUrl, signal)
+      if (signal.aborted) return
       rememberLargeImagePreference(message, triedAt)
       message.imageUrl = nextUrl
       message._imageLargeLastTriedAt = triedAt
       message._imageLargeError = ''
       persistLargeImageUrlForLoadedMessage(message, nextUrl, triedAt)
 
-      if (previewImageUrl.value && String(previewImageUrl.value || '').trim() === previousUrl) {
-        previewImageUrl.value = nextUrl
-      }
-      if (Array.isArray(previewImageItems.value) && previousUrl) {
-        previewImageItems.value = previewImageItems.value.map((item) => {
-          const itemUrl = String(item?.url || '').trim()
-          const itemId = String(item?.id || '').trim()
-          const messageId = String(message?.id || '').trim()
-          if (itemUrl !== previousUrl && (!itemId || !messageId || itemId !== messageId)) return item
-          return { ...item, url: nextUrl, thumbUrl: nextUrl }
-        })
+      const index = previewImageItems.value.findIndex(item => item.id === message.id)
+      if (index >= 0) {
+        previewImageItems.value[index].url = nextUrl
+        if (previewImageIndex.value === index) void selectPreviewImage(index)
       }
     } catch (error) {
-      message._imageLargeError = error?.message || '暂未找到可用大图'
+      if (!signal.aborted) message._imageLargeError = error?.message || '暂未找到可用大图'
     } finally {
       message._imageLargeLoading = false
     }
@@ -1694,17 +2414,16 @@ export const useChatMessages = ({
     const loadSeq = ++messageLoadSeq
     const accountAtStart = String(selectedAccount.value || '').trim()
     const filterAtStart = String(messageTypeFilter.value || 'all').trim() || 'all'
+    const senderFilterAtStart = senderFilterUsername.value
     const trace = createPerfTrace('chat-messages', {
-      account: accountAtStart,
-      selectedUsername: String(selectedContact.value?.username || '').trim(),
-      username: String(username || '').trim(),
       reset: !!reset,
       loadSeq,
-      filter: filterAtStart
+      typeFilter: filterAtStart !== 'all',
+      senderFilter: !!senderFilterAtStart
     })
 
     trace.log('loadMessages:enter', {
-      activeMessagesFor: String(activeMessagesFor.value || '').trim()
+      sameSession: activeMessagesFor.value === username
     })
     messagesError.value = ''
     isLoadingMessages.value = true
@@ -1715,6 +2434,7 @@ export const useChatMessages = ({
       const container = messageContainerRef.value
       const beforeScrollHeight = container ? container.scrollHeight : 0
       const beforeScrollTop = container ? container.scrollTop : 0
+      const beforeWindowed = messageWindow.value?.controlsScroll()
       const filterActive = !!(messageTypeFilter.value && messageTypeFilter.value !== 'all')
       const currentMeta = messagesMeta.value[username] || {}
       const scanOffset = reset
@@ -1753,6 +2473,9 @@ export const useChatMessages = ({
           params.scan_offset = requestScanOffset
           params.scan_limit = messageTypeFilterScanPageSize
         }
+        if (senderFilterAtStart) {
+          params.sender_username = senderFilterAtStart
+        }
         params.source = DEFAULT_CHAT_SOURCE
         if (requestController) params.signal = requestController.signal
         if (isChatPerfLoggingEnabled()) params.perfTraceId = trace.id
@@ -1762,9 +2485,7 @@ export const useChatMessages = ({
           scanOffset: filterActive ? requestScanOffset : null,
           filterOffset: filterActive ? requestFilterOffset : null,
           scanLimit: filterActive ? messageTypeFilterScanPageSize : null,
-          existingCount: existing.length,
-          renderTypeFilter: messageTypeFilter.value,
-          source: DEFAULT_CHAT_SOURCE
+          existingCount: existing.length
         })
 
         response = await api.listChatMessages(params)
@@ -1779,7 +2500,6 @@ export const useChatMessages = ({
         rawChunks.push(pageRaw)
         trace.log('loadMessages:request:end', {
           requestIndex,
-          source: response?.source || DEFAULT_CHAT_SOURCE,
           rawCount: pageRaw.length,
           accumulatedRawCount: rawChunks.reduce((sum, chunk) => sum + chunk.length, 0),
           total: Number(response?.total || 0),
@@ -1813,8 +2533,7 @@ export const useChatMessages = ({
       loadLargeImagePreferences()
       const mapped = dedupeMessagesById(raw.map(normalizeMessage))
       trace.log('loadMessages:normalize:end', {
-        mappedCount: mapped.length,
-        renderTypeCounts: summarizeRenderTypes(mapped)
+        mappedCount: mapped.length
       })
 
       if (
@@ -1824,11 +2543,12 @@ export const useChatMessages = ({
         || String(selectedAccount.value || '').trim() !== accountAtStart
         || String(selectedContact.value?.username || '').trim() !== String(username || '').trim()
         || (String(messageTypeFilter.value || 'all').trim() || 'all') !== filterAtStart
+        || senderFilterUsername.value !== senderFilterAtStart
       ) {
         trace.log('loadMessages:abort-stale', {
-          activeMessagesFor: activeMessagesFor.value,
+          sameSession: activeMessagesFor.value === username,
           currentLoadSeq: messageLoadSeq,
-          currentFilter: String(messageTypeFilter.value || 'all').trim() || 'all'
+          filterChanged: messageTypeFilter.value !== filterAtStart || senderFilterUsername.value !== senderFilterAtStart
         })
         return
       }
@@ -1837,7 +2557,11 @@ export const useChatMessages = ({
         mappedCount: mapped.length
       })
       if (reset) {
-        allMessages.value = { ...allMessages.value, [username]: hydrateQuoteImageUrls(mapped) }
+        const nextList = hydrateQuoteImageUrls(mapped)
+        allMessages.value = { ...allMessages.value, [username]: nextList }
+        if (!senderFilterAtStart) {
+          reconcileSessionOutgoingWithSynced(accountAtStart, username, nextList)
+        }
       } else {
         const existingIds = new Set(existing.map((message) => String(message?.id || '')))
         const older = mapped.filter((message) => {
@@ -1881,6 +2605,7 @@ export const useChatMessages = ({
             : null
         }
       }
+      touchAndTrimConversationCache(username)
       trace.log('loadMessages:meta-commit:end', {
         total: Number(response?.total || 0),
         hasMore: response?.hasMore,
@@ -1897,7 +2622,7 @@ export const useChatMessages = ({
       if (nextContainer) {
         if (reset) {
           nextContainer.scrollTop = nextContainer.scrollHeight
-        } else {
+        } else if (!beforeWindowed && !messageWindow.value?.controlsScroll()) {
           const afterScrollHeight = nextContainer.scrollHeight
           nextContainer.scrollTop = beforeScrollTop + (afterScrollHeight - beforeScrollHeight)
         }
@@ -1909,20 +2634,13 @@ export const useChatMessages = ({
         scrollHeight: nextContainer ? nextContainer.scrollHeight : null
       })
     } catch (error) {
-      trace.log('loadMessages:error', {
-        message: String(error?.message || ''),
-        errorName: String(error?.name || '')
-      })
+      const failure = { status: error?.status, errorName: error?.name, reset: !!reset, loadSeq }
+      trace.log('loadMessages:error', failure)
       if (isAbortError(error, requestController)) {
         trace.log('loadMessages:request:aborted')
         return
       }
-      console.error('[chat-messages] loadMessages:error', {
-        account: String(selectedAccount.value || '').trim(),
-        username: String(username || '').trim(),
-        reset: !!reset,
-        error
-      })
+      console.error('[chat-messages] loadMessages:error', failure)
       if (loadSeq === messageLoadSeq) {
         messagesError.value = error?.message || '加载聊天记录失败'
         if (throwOnError) throw error
@@ -1938,7 +2656,7 @@ export const useChatMessages = ({
       }
       trace.log('loadMessages:exit', {
         loading: isLoadingMessages.value,
-        error: messagesError.value
+        hasError: Boolean(messagesError.value)
       })
     }
   }
@@ -1957,6 +2675,21 @@ export const useChatMessages = ({
     await loadMessages({ username: selectedContact.value.username, reset: true, ...options })
   }
 
+  const blockStaleSnapshotPaging = () => {
+    abortMessageLoad()
+    const username = selectedContact.value?.username
+    const current = username ? allMessages.value[username] : null
+    const currentMeta = username ? messagesMeta.value[username] : null
+    // Keep the visible messages and reading position intact while blocking
+    // stale-generation paging and evicting other conversations' cached data.
+    allMessages.value = current ? { [username]: current } : {}
+    cachedConversationOrder.length = 0
+    if (username && current) cachedConversationOrder.push(username)
+    messagesMeta.value = username && currentMeta
+      ? { [username]: { ...currentMeta, hasMore: false } }
+      : {}
+  }
+
   const invalidateSnapshotMessages = () => {
     abortMessageLoad()
     const username = selectedContact.value?.username
@@ -1964,17 +2697,15 @@ export const useChatMessages = ({
     // Keep the visible rows until their replacement arrives; no old offset or
     // cached conversation may be used to page into the newly published files.
     allMessages.value = current ? { [username]: current } : {}
+    cachedConversationOrder.length = 0
+    if (username && current) cachedConversationOrder.push(username)
     messagesMeta.value = {}
     bumpLocalMediaVersion()
   }
 
   const refreshCurrentMessageMedia = async () => {
     if (!selectedContact.value?.username) return
-    const trace = createPerfTrace('chat-messages', {
-      account: String(selectedAccount.value || '').trim(),
-      username: String(selectedContact.value?.username || '').trim(),
-      action: 'refreshCurrentMessageMedia'
-    })
+    const trace = createPerfTrace('chat-messages', { action: 'refreshCurrentMessageMedia' })
     trace.log('refreshCurrentMessageMedia:start', {
       localMediaVersion: Number(localMediaVersion.value || 0)
     })
@@ -1997,15 +2728,18 @@ export const useChatMessages = ({
     } catch {}
     currentPlayingVoice.value = null
     playingVoiceId.value = null
+    pendingVoiceStarts.value = new Map()
     voiceRefs.clear()
   }
 
   const resetMessageState = () => {
     projectTranscriptRevision += 1
+    pendingLedgerLoad?.abort()
     abortMessageLoad()
     clearPendingVoiceTranscriptions()
     clearVoicePlaybackState()
     allMessages.value = {}
+    cachedConversationOrder.length = 0
     messagesMeta.value = {}
     messagesError.value = ''
     highlightMessageId.value = ''
@@ -2624,6 +3358,9 @@ export const useChatMessages = ({
       closeVideoPreview()
       clearPendingVoiceTranscriptions()
       const nextUsername = String(username || '').trim()
+      if (nextUsername && Object.prototype.hasOwnProperty.call(allMessages.value || {}, nextUsername)) {
+        touchAndTrimConversationCache(nextUsername)
+      }
       if (messageLoadTargetUsername && messageLoadTargetUsername !== nextUsername) {
         abortMessageLoad()
       }
@@ -2636,6 +3373,9 @@ export const useChatMessages = ({
       resetResourceState()
       if (resourceSidebarOpen.value) {
         void loadResourceItems({ reset: true })
+      }
+      if (nextUsername && selectedAccount.value) {
+        void loadSessionSendOperations(selectedAccount.value, nextUsername)
       }
     }
   )
@@ -2655,7 +3395,16 @@ export const useChatMessages = ({
     }
   )
 
+  watch([selectedAccount, () => selectedContact.value?.username, () => suspended?.value], () => {
+    closeImagePreview()
+    resetResourceState()
+    if (suspended?.value) closeResourceSidebar()
+  }, { flush: 'sync' })
+
   onUnmounted(() => {
+    closeImagePreview()
+    resourceRequest?.abort()
+    pendingLedgerLoad?.abort()
     closeVideoPreview()
     if (typeof window !== 'undefined') {
       window.removeEventListener(PROJECT_VOICE_TRANSCRIPTS_INVALIDATED_EVENT, onProjectVoiceTranscriptsInvalidated)
@@ -2681,12 +3430,17 @@ export const useChatMessages = ({
     isLoadingMessages,
     messagesError,
     messageContainerRef,
+    messageWindow,
+    positioningMessage,
     showJumpToBottom,
     messagePageSize,
     messageTypeFilter,
     messageTypeFilterOptions,
     reverseMessageSides,
     previewImageUrl,
+    previewImageLoading,
+    previewImageError,
+    previewImageAsset,
     previewImageItems,
     previewImageIndex,
     previewImageCount,
@@ -2695,6 +3449,7 @@ export const useChatMessages = ({
     previewVideoUrl,
     previewVideoSourceUrl,
     previewVideoPosterUrl,
+    previewVideoId,
     previewVideoError,
     previewVideoGenerating,
     previewVideoNotice,
@@ -2711,6 +3466,7 @@ export const useChatMessages = ({
     voiceRefs,
     currentPlayingVoice,
     playingVoiceId,
+    pendingVoiceStarts,
     voiceTranscriptionStatus,
     voiceTranscriptionStatusLoading,
     voiceTranscriptionStatusKnown,
@@ -2767,6 +3523,7 @@ export const useChatMessages = ({
     showNextPreviewImage,
     openVideoPreview,
     closeVideoPreview,
+    buildMediaPreviewPayload,
     onPreviewVideoError,
     onPreviewVideoReady,
     generateVideoPreview,
@@ -2802,9 +3559,21 @@ export const useChatMessages = ({
     loadMessages,
     loadMoreMessages,
     refreshSelectedMessages,
+    blockStaleSnapshotPaging,
     invalidateSnapshotMessages,
     refreshCurrentMessageMedia,
     resetMessageState,
+    outgoingOperationsBySession,
+    activeSessionOutgoingOperations,
+    activeSessionNeedsReviewOperations,
+    sendOperationsError,
+    registerOptimisticOutgoing,
+    updateOptimisticOutgoing,
+    dismissOptimisticOutgoing,
+    loadSessionSendOperations,
+    refreshLedgerReceipt,
+    reviewSendOperation,
+    getMessageSendReceipt,
     fetchContactProfile,
     loadContactFriendVerifications,
     clearContactProfileHoverHideTimer,

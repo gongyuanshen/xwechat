@@ -3,15 +3,14 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
+const { parseArgs } = require("node:util");
 const { aiPackagingArgs } = require("./ai-packaging.cjs");
 
 const repoRoot = path.resolve(__dirname, "..", "..");
 const entry = path.join(repoRoot, "src", "wechat_decrypt_tool", "backend_entry.py");
 
-const distDir = path.join(repoRoot, "desktop", "resources", "backend");
-const workDir = path.join(repoRoot, "desktop", "build", "pyinstaller");
-const specDir = path.join(repoRoot, "desktop", "build", "pyinstaller-spec");
 const nativeDir = path.join(repoRoot, "src", "wechat_decrypt_tool", "native");
+const nativeSendDir = path.join(repoRoot, "src", "wechat_decrypt_tool", "native_send");
 const skillDir = path.join(repoRoot, "skills", "wechat-mcp-copilot");
 
 function pyInstallerAddData(sourcePath, targetPath) {
@@ -63,6 +62,18 @@ VSVersionInfo(
 }
 
 function main() {
+  const { values } = parseArgs({ options: {
+    "qwen-gpu": { type: "boolean" },
+    "staging-root": { type: "string" },
+  } });
+  const stage = values["staging-root"];
+  if (stage !== undefined) {
+    if (!path.isAbsolute(stage)) throw new Error("--staging-root must be an absolute path");
+    fs.mkdirSync(stage); // Deliberately refuse to overwrite an earlier build or a symlink.
+  }
+  const distDir = stage ? path.join(stage, "backend") : path.join(repoRoot, "desktop", "resources", "backend");
+  const workDir = path.join(stage || path.join(repoRoot, "desktop", "build"), "pyinstaller");
+  const specDir = path.join(stage || path.join(repoRoot, "desktop", "build"), "pyinstaller-spec");
   const desktopPackageJsonPath = path.join(repoRoot, "desktop", "package.json");
   const pkg = JSON.parse(fs.readFileSync(desktopPackageJsonPath, { encoding: "utf8" }));
   const versionTuple = parseVersionTuple(pkg.version);
@@ -98,6 +109,10 @@ function main() {
     "--add-data",
     pyInstallerAddData(path.join(nativeDir, "weflow_wasm", "*.wasm"), "wechat_decrypt_tool/native/weflow_wasm"),
     "--add-data",
+    pyInstallerAddData(path.join(nativeSendDir, "agents"), "wechat_decrypt_tool/native_send/agents"),
+    "--add-data",
+    pyInstallerAddData(path.join(nativeSendDir, "profiles"), "wechat_decrypt_tool/native_send/profiles"),
+    "--add-data",
     pyInstallerAddData(skillDir, "skills/wechat-mcp-copilot"),
     "--add-data",
     pyInstallerAddData(path.join(repoRoot, "src/wechat_decrypt_tool/resources"), "wechat_decrypt_tool/resources"),
@@ -117,7 +132,7 @@ function main() {
     entry,
   ];
 
-  if (process.argv.includes("--qwen-gpu")) {
+  if (values["qwen-gpu"]) {
     args.splice(args.length - 1, 0, "--collect-all", "torch", "--collect-all", "transformers");
   } else {
     args.splice(args.length - 1, 0, "--exclude-module", "torch", "--exclude-module", "transformers");
@@ -135,13 +150,20 @@ function main() {
       "wechat_decrypt_tool.key_v4",
       "--hidden-import",
       "yara",
-      "--collect-all",
-      "uiautomation"
+      "--hidden-import",
+      "frida",
+      // pywin32 imports this from its native snapshot file APIs at runtime.
+      "--hidden-import",
+      "win32timezone",
+      "--collect-binaries",
+      "frida"
     );
   }
 
   console.log("Running PyInstaller to build wechat-backend...");
-  const result = spawnSync("uv", args, { cwd: repoRoot, stdio: "inherit", shell: true });
+  const env = stage ? { ...process.env, PYINSTALLER_CONFIG_DIR: path.join(stage, "pyinstaller-cache") } : process.env;
+  const result = spawnSync("uv", args, { cwd: repoRoot, stdio: "inherit", env });
+  if (result.error) throw result.error;
   if ((result.status ?? 1) !== 0) {
     throw new Error(`PyInstaller build failed with status ${result.status}`);
   }
@@ -158,28 +180,18 @@ function main() {
 
   // Copy native dependencies alongside backend for stable path resolution
   const packagedNativeDir = path.join(distDir, "native");
-  fs.rmSync(packagedNativeDir, { recursive: true, force: true });
+  if (!stage && fs.existsSync(packagedNativeDir)) {
+    const expectedDist = path.join(fs.realpathSync(repoRoot), "desktop", "resources", "backend");
+    if (path.relative(expectedDist, fs.realpathSync(packagedNativeDir)) !== "native") {
+      throw new Error("Refusing to replace native resources outside the build output");
+    }
+    fs.rmSync(packagedNativeDir, { recursive: true });
+  }
   fs.cpSync(nativeDir, packagedNativeDir, { recursive: true, force: true });
   console.log(`Copied native dependencies to: ${packagedNativeDir}`);
 
-  // Smoke test the packaged backend
-  console.log("Running packaged backend smoke test...");
-  const smokeDataDir = path.join(workDir, "smoke-data");
-  const smoke = spawnSync(packagedBackend, ["--smoke-backend"], {
-    cwd: workDir,
-    env: {
-      ...process.env,
-      WECHAT_TOOL_DATA_DIR: smokeDataDir,
-      WECHAT_TOOL_OUTPUT_DIR: path.join(smokeDataDir, "output"),
-    },
-    encoding: "utf8",
-    windowsHide: true,
-    timeout: 30000,
-  });
-  if ((smoke.status ?? 1) !== 0) {
-    throw new Error(`Packaged backend smoke test failed: ${smoke.stderr || smoke.stdout}`);
-  }
-  console.log(`Packaged backend smoke test passed: ${smoke.stdout.trim()}`);
+  const { runPackagedBackendSmoke } = require("./backend-smoke.cjs");
+  console.log(`Packaged backend smoke passed: ${runPackagedBackendSmoke(packagedBackend, workDir)}`);
 }
 
 if (require.main === module) {

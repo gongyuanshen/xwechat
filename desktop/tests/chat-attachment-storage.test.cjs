@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { importChatAttachments } = require('../src/chat-image-picker.cjs');
+const { assertUnsealedOutputDirectory } = require('../src/app-lock.cjs');
 
 const source = fs.readFileSync(path.join(__dirname, '../src/main.cjs'), 'utf8');
 const importStart = source.indexOf("ipcMain.handle('chat:importAttachments'");
@@ -28,7 +29,10 @@ function fixture(t, { missingOutput = false, migrating = false, pending = null }
       isPackaged: false,
       getPath(name) { throw new Error(`unexpected Electron path lookup: ${name}`); },
     },
+    appLock: { isLocked: () => false },
+    assertUnsealedOutputDirectory,
     mainWindow,
+    requireChatToolWindow: () => mainWindow,
     nativeImage: {
       createFromBuffer() { throw new Error('text attachment must not need image decoding'); },
     },
@@ -153,4 +157,20 @@ test('keeping the same output remains a no-op even with in-flight and owned atta
   assert.equal(unchanged.path, f.output);
   assert.equal(f.calls.some(([name]) => ['pending', 'worker'].includes(name)), false);
   assert.equal(fs.readFileSync(result.attachments[0].path, 'utf8'), 'clipboard attachment payload');
+});
+
+test('a failed output shutdown must not leave a pending move for the next launch', async (t) => {
+  const f = fixture(t);
+  const drain = source.slice(source.indexOf('async function stopBackendAndWait('), source.indexOf('async function confirmDesktopBackend('));
+  vm.runInContext(drain, f.context);
+  f.context.backendProc = { exitCode: null };
+  f.context.isQuitting = false;
+  f.context.windowManager = null;
+  f.context.chatNotifications = f.context.aiNotifications = null;
+  f.context.stopBackend = () => assert.fail('forced stop during output move');
+  f.context.startBackend = () => assert.fail('launched after an unconfirmed stop');
+  f.context.appLock.backendDisconnected = () => {};
+  f.context.appLock.requestBackendShutdown = async () => { throw new Error('invalid receipt'); };
+  await assert.rejects(f.change(path.join(f.dir, 'moved')), /invalid receipt/);
+  assert.equal(f.calls.some(([name]) => ['pending', 'worker', 'commit', 'env', 'link'].includes(name)), false);
 });

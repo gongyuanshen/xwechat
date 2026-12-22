@@ -1,0 +1,31 @@
+:root { color-scheme: light; font: 14px/1.5 system-ui, sans-serif; color: #18212f; background: #f4f5f7; }
+body { margin: 0; }
+main { max-width: 320px; margin: 0 auto; padding: 24px; }
+.brand { color: #16634a; margin: 0 0 8px; font-weight: 700; }
+h1 { font-size: 24px; margin: 0 0 4px; line-height: 1.25; }
+.description { color: #4b5563; margin: 0 0 18px; }
+label { display: block; margin-bottom: 5px; font-weight: 600; }
+input, button { box-sizing: border-box; width: 100%; height: 40px; border-radius: 7px; font: inherit; }
+input { background: white; color: inherit; border: 1px solid #8792a2; padding: 0 10px; }
+button { margin-top: 12px; color: white; background: #16634a; border: 0; font-weight: 650; }
+:is(input, button):focus-visible { outline: 2px solid #16634a; outline-offset: 2px; }
+button:disabled { opacity: .65; }
+#message { color: #912b28; margin: 10px 0 0; overflow-wrap: anywhere; }
+#message.saved { color: #16634a; }
+.settings { max-width: 360px; padding-block: 20px; }
+.settings .field { margin-bottom: 10px; }
+.settings fieldset { margin: 0 0 10px; padding: 0; border: 0; }
+.settings legend { margin-bottom: 5px; font-weight: 600; }
+.settings fieldset label { display: inline-flex; align-items: center; gap: 4px; margin-right: 12px; }
+.settings :is(input[type="radio"], input[type="checkbox"]) { width: 14px; height: 14px; }
+.settings #switch-policy { margin: 0 0 12px; }
+.settings .tray-option { display: flex; align-items: center; gap: 4px; margin: 10px 0; }
+.settings select { width: 100%; height: 40px; border: 1px solid #8792a2; border-radius: 7px; background: white; color: inherit; font: inherit; }
+.settings select:focus-visible { outline: 2px solid #16634a; outline-offset: 2px; }
+.settings .secondary { background: transparent; border: 1px solid #8792a2; color: #18212f; }
+.secondary { background: transparent; border: 1px solid #8792a2; color: #18212f; }
+.field { margin-bottom: 10px; }
+.question-box { margin: 0 0 12px; padding: 10px 12px; border-radius: 8px; background: #e8f3ee; border: 1px solid #b8d8ca; }
+.question-label { font-size: 12px; font-weight: 700; color: #16634a; margin-bottom: 2px; }
+.question-text { margin: 0; font-size: 14px; font-weight: 600; color: #18212f; overflow-wrap: anywhere; }
+.settings #toggle-change-mode { margin-top: 8px; }

@@ -5,7 +5,6 @@ import { createPinia, setActivePinia } from 'pinia'
 import MessageInputWorkspace from '../components/chat/MessageInputWorkspace.vue'
 import ConversationPane from '../components/chat/ConversationPane.vue'
 import { useApi } from '../composables/useApi'
-import { agentModelSelection } from '../lib/agent-model-selection'
 
 vi.mock('../components/chat/AutoReplyControl.vue', () => ({ default: { template: '<span />' } }))
 
@@ -28,6 +27,8 @@ describe('MessageInputWorkspace & useApi Chat Suite', () => {
     mockApi = {
       sendChatMessage: vi.fn().mockResolvedValue({
         success: true,
+        status: 'server_accepted',
+        confirmation: 'server_accepted',
         session: '测试联系人',
         content_length: 5,
         duration_ms: 120,
@@ -170,7 +171,8 @@ describe('MessageInputWorkspace & useApi Chat Suite', () => {
       account: 'wx_user_001',
       username: 'wxid_test',
       display_name: '张三',
-      content: '测试Enter发送'
+      content: '测试Enter发送',
+      intent_id: expect.stringMatching(/^[0-9a-f-]{36}$/i)
     })
 
     expect(wrapper.vm.draftText).toBe('')
@@ -268,7 +270,7 @@ describe('MessageInputWorkspace & useApi Chat Suite', () => {
     expect(mockApi.sendChatMessage).toHaveBeenCalledTimes(1)
 
     // 请求结束
-    deferred.resolve({ success: true, session: '张三', content_length: 6, duration_ms: 50, timestamp: Date.now() })
+    deferred.resolve({ success: true, status: 'server_accepted', confirmation: 'server_accepted', session: '张三', content_length: 6, duration_ms: 50, timestamp: Date.now() })
     await flushPromises()
 
     expect(wrapper.vm.isSending).toBe(false)
@@ -303,39 +305,30 @@ describe('MessageInputWorkspace & useApi Chat Suite', () => {
       username: 'wxid_test',
       display_name: '李四',
       count: 10
-    })
+    }, expect.any(Function))
 
     expect(wrapper.vm.draftText).toBe('好的，下午两点准时参加。')
     const textarea = wrapper.find('textarea')
     expect(textarea.element.value).toBe('好的，下午两点准时参加。')
   })
 
-  it.each(['pending', 'failed'])('AI 建议使用顶部当前模型，即使保存状态为 %s', async status => {
-    const save = createDeferred()
-    const request = vi.fn(() => save.promise)
-    const selection = agentModelSelection(aiView.value, request)
-    const oldChoice = { profile_id: 'old-service', model_id: 'old-model' }
-    selection.loaded({ profiles: [{ id: 'old-service' }], selected_model: oldChoice }, selection.beginLoad())
-    const choice = { profile_id: 'new-service', model_id: 'new-model', reasoning_effort: 'high', thinking_budget: null }
-    const saving = selection.choose(choice)
-    await flushPromises()
-    if (status === 'failed') {
-      save.reject(new Error('save failed'))
-      await saving
-      expect(selection.state.notice).toContain('未保存')
-    } else expect(selection.state.pending).toBe(1)
+  it('AI 建议不读取 Agent 顶部模型', async () => {
+    aiView.value.modelSelection = { choice: { profile_id: 'other', model_id: 'different' } }
     const state = reactive({ selectedAccount: 'test-account', selectedContact: { username: 'friend', name: '好友' } })
     const wrapper = mount(MessageInputWorkspace, { props: { state, api: mockApi } })
     await wrapper.find('.chat-input-btn-ai').trigger('click')
     await flushPromises()
-    expect(mockApi.getAiSuggestedReply).toHaveBeenCalledWith(expect.objectContaining({
-      selected_model: { profile_id: 'new-service', model_id: 'new-model', reasoning_effort: 'high' },
-    }))
-    if (status === 'pending') { save.resolve(choice); await saving }
+    expect(mockApi.getAiSuggestedReply.mock.calls[0][0]).not.toHaveProperty('selected_model')
     wrapper.unmount()
   })
 
-  it.each([undefined, {}, { success: false }])('发送返回未确认结果时保留草稿并显示真实状态：%j', async (receipt) => {
+  it.each([undefined, {}, { success: false },
+    { success: true, status: 'outcome_unknown', confirmation: 'server_accepted' },
+    { success: true, status: 'submitted', confirmation: 'local_queued' },
+    { success: true, status: 'server_accepted', confirmation: 'local_outgoing_observed' },
+    { success: true, status: 'server_accepted', needs_review: true, confirmation: 'server_accepted' },
+    { success: true, status: 'server_accepted', error_code: 'FAILED', confirmation: 'server_accepted' }
+  ])('发送返回未确认结果时保留草稿并显示真实状态：%j', async (receipt) => {
     mockApi.sendChatMessage.mockResolvedValueOnce(receipt)
     const state = reactive({ selectedAccount: 'wx_user_001',
       selectedContact: { username: 'wxid_test', name: '张三' }, messages: [], refreshSelectedMessages: vi.fn() })
@@ -409,6 +402,36 @@ describe('MessageInputWorkspace & useApi Chat Suite', () => {
     expect(wrapper.vm.draftText).toBe('')
   })
 
+  it.each(['lost response', 'nonterminal response'])('%s keeps the original intent and draft pending', async scenario => {
+    if (scenario === 'lost response') mockApi.sendChatMessage.mockRejectedValueOnce(new TypeError('connection lost'))
+    else mockApi.sendChatMessage.mockResolvedValueOnce({ success: true, status: 'submitted', operation_id: 'operation-1' })
+    const notify = vi.fn()
+    const refreshOnce = vi.fn()
+    const wrapper = mount(MessageInputWorkspace, {
+      props: { state: {
+        selectedAccount: 'account-a', selectedContact: { username: 'peer', name: 'Peer' },
+        snapshotRefresh: { refreshOnce }, notifySendReceiptChanged: notify,
+      }, api: mockApi },
+    })
+    try {
+      const textarea = wrapper.get('textarea')
+      await textarea.setValue('Keep this unresolved draft')
+      const send = wrapper.get('.chat-input-btn-send')
+      await send.trigger('click')
+      await flushPromises()
+      const intentId = mockApi.sendChatMessage.mock.calls[0][0].intent_id
+      expect(notify).toHaveBeenCalledWith('account-a', 'peer', intentId)
+      expect(wrapper.vm.draftText).toBe('Keep this unresolved draft')
+      expect(wrapper.vm.sessionNeedsReviewOperations[0].receiptState).toBe('needs_review')
+      expect(send.attributes('disabled')).toBeDefined()
+      await send.trigger('click')
+      expect(mockApi.sendChatMessage).toHaveBeenCalledTimes(1)
+      expect(refreshOnce).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('11. 顶部拖拽调整高度，范围约束在 100-400px 并持久化到 localStorage', async () => {
     const state = reactive({
       selectedAccount: 'wx_user_001',
@@ -463,6 +486,10 @@ describe('MessageInputWorkspace & useApi Chat Suite', () => {
     expect(typeof apiInstance.getAiSuggestedReply).toBe('function')
     expect(typeof apiInstance.getChatSendStatus).toBe('function')
 
+    mockFetch.mockResolvedValueOnce({
+      success: true, operation_id: 'op1', intent_id: 'i1', session: 'user1',
+      status: 'server_accepted', confirmation: 'server_accepted'
+    })
     await apiInstance.sendChatMessage({
       account: 'acc1',
       username: 'user1',
@@ -480,12 +507,14 @@ describe('MessageInputWorkspace & useApi Chat Suite', () => {
       }
     }))
 
+    const draft = { profile_id: 'service', model_id: 'model', revision: 2, thinking_mode: 'disabled' }
+    mockFetch.mockResolvedValueOnce({ routing: { effective: { draft } } })
+      .mockResolvedValueOnce({ account: 'acc1', feature: 'draft', targets: [{ profile_id: 'service', revision: 2, recipient: 'local', granted: true }] })
     await apiInstance.getAiSuggestedReply({
       account: 'acc1',
       username: 'user1',
       display_name: 'Name1',
       count: 10,
-      selected_model: { profile_id: 'service', model_id: 'model', thinking_mode: 'disabled' }
     })
     expect(mockFetch).toHaveBeenCalledWith('/chat/suggest_reply', expect.objectContaining({
       baseURL: 'http://127.0.0.1:10392/api',
@@ -495,7 +524,7 @@ describe('MessageInputWorkspace & useApi Chat Suite', () => {
         username: 'user1',
         display_name: 'Name1',
         count: 10,
-        selected_model: { profile_id: 'service', model_id: 'model', thinking_mode: 'disabled' }
+        selected_model: draft
       }
     }))
   })

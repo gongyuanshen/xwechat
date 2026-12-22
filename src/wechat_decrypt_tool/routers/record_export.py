@@ -123,11 +123,7 @@ def _filter_records(dataset: str, items: list[dict[str, Any]], selected_types: s
     return [item for item in items if _record_types(dataset, item) & selected_types]
 
 
-def _safe_int(value: Any, default: int = 0) -> int:
-    try:
-        return int(value) if value not in (None, "") else default
-    except Exception:
-        return default
+from ..shared_utils import safe_int as _safe_int
 
 
 def _favorite_contact(item: dict[str, Any]) -> dict[str, Any]:
@@ -900,7 +896,6 @@ def export_records(request: Request, req: RecordExportRequest):
             content = protect_html_document(content, stylesheet_tag="", runtime_tag="")
             _write_atomic(output_path, content)
         integrity_manifest_path = write_file_checksums(output_path, export_id)
-        integrity_signature_path = None
         if content_key is not None:
             encrypted_path = requested_output_path.with_name(requested_output_path.name + ".wec")
             if encrypted_path.exists():

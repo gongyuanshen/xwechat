@@ -127,11 +127,16 @@ class DeepChatModel(BaseChatModel):
 
     async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
         run = self.guard()
+        from .model_access import audit_scope, check, guarded_http
+        from .providers import check_output_refusal
         profile = self.service.profile(run)
+        check(self.service.store, profile, run['account'])
         key = hashlib.sha256(json.dumps([profile.get('protocol'), profile.get('base_url'), profile['model'], profile.get('revision')]).encode()).hexdigest()
         saved = self.service.store.get('deep_model_compatibility', key) or {}
         fallback = profile.get('model_metadata', {}).get('tool_call') is False or (
             saved.get('json') and saved.get('expires', 0) > time.time())
+        if profile.get('provider') == 'chatgpt' and fallback and self.bound_tools:
+            raise ProviderFailure('该套餐模型不支持所需工具调用。', reason='tools_required')
         if self.purpose == 'summary':
             # 摘要重放原前缀并仅返回文本，不进入工具执行或 JSON 行动协议。
             fallback = False
@@ -151,7 +156,7 @@ class DeepChatModel(BaseChatModel):
                 raise ContextOverflowError(str(exc)) from None
             if self.purpose == 'agent':
                 self.service.publish_context(run['id'], measured)
-            audit = {'id': uuid.uuid4().hex, 'account': run['account'], 'task_id': run.get('parent_run_id') or run['id'],
+            audit = {**audit_scope(profile), 'id': uuid.uuid4().hex, 'account': run['account'], 'task_id': run.get('parent_run_id') or run['id'],
                 'subtask_id': run.get('parent_run_id') and run['id'] or subtask_id.get(), 'profile_id': profile['id'],
                 'profile_name': profile.get('name'), 'model': profile['model'], 'provider': profile.get('provider'),
                 'purpose': 'deepagents_' + self.purpose, 'started_at': time.time(), 'status': 'running',
@@ -164,11 +169,11 @@ class DeepChatModel(BaseChatModel):
             buffered = []
             call_timeout = asyncio.timeout(max(.01, deadline - time.monotonic()))
             try:
-                async with call_timeout, self.service.ai.models.semaphore:
+                async with call_timeout, self.service.ai.models.semaphore, guarded_http(self.service.store, profile, self.guard) as http:
                     acquired = time.monotonic()
                     self.guard()
                     with model_policy(auxiliary=self.purpose != 'agent'):
-                        client = self.service.ai.models.client(profile)
+                        client = self.service.ai.models.client(profile, direct_http=http)
                     if extra:
                         client = client.bind_tools(extra, tool_choice='none' if self.purpose == 'summary' else 'auto')
                     opts = {'max_tokens': model_output_limit(profile)}
@@ -180,6 +185,7 @@ class DeepChatModel(BaseChatModel):
                     with tracing_context(enabled=False):
                         if fallback and self.bound_tools:
                             response = await client.ainvoke(request, config={'callbacks': []}, **opts)
+                            check_output_refusal(response, audit)
                             AgentModel.capture(audit, response)
                             try:
                                 message = self.decode(AgentModel.text(response.content), self.bound_tools)
@@ -199,6 +205,7 @@ class DeepChatModel(BaseChatModel):
                                     if time.monotonic() >= deadline:
                                         raise TimeoutError()
                                     response = chunk if response is None else response + chunk
+                                    check_output_refusal(chunk, audit)
                                     AgentModel.capture(audit, response, check_finish=False)
                                     if first is None:
                                         first = time.monotonic()
@@ -237,6 +244,7 @@ class DeepChatModel(BaseChatModel):
                                     raise ActionFormatError('invalid_tool_calls')
                             for pending in buffered:
                                 yield ChatGenerationChunk(message=pending)
+                check(self.service.store, profile, run['account'])
                 audit['status'] = 'success'
                 from .context_meter import active_meter
                 if active_meter.get():
@@ -252,6 +260,11 @@ class DeepChatModel(BaseChatModel):
                 if current and current.get('version') != self.input_version:
                     audit.update(status='cancelled', error_code='superseded')
                     raise
+                if isinstance(exc, ProviderFailure):
+                    exc.record(audit)
+                    raise
+                if profile.get('provider') == 'chatgpt':
+                    raise ProviderFailure('ChatGPT 请求未完成，已停止且未重试。', reason='request_failed') from exc
                 code = getattr(exc, 'status_code', None)
                 reason = str(exc).lower()
                 if sent_at is None and acquired is not None:

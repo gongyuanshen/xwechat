@@ -13,7 +13,7 @@ import { useAgentPanelResize } from '../composables/useAgentPanelResize'
 import ErrorNotice from '../components/ErrorNotice.vue'
 
 vi.mock('~/composables/useApi', () => ({
-  useApi: () => ({ listGeneralSearchRecords: async () => ({ items: [] }) }),
+  useApi: () => ({ listGeneralSearchRecords: async ({ account }) => ({ status: 'success', account, items: [] }) }),
 }))
 
 let wrapper
@@ -165,16 +165,14 @@ describe('cached chat transient UI', () => {
 
   it('stops composer resize on leave while retaining text and unsent attachments', async () => {
     const api = { sendChatMessage: vi.fn(), sendChatFile: vi.fn() }
-    vi.stubGlobal('wechatDesktop', undefined)
-    window.wechatDesktop = {
-      platform: 'win32',
-      chooseFile: async () => ({ canceled: false, attachments: [{ path: 'D:\\output\\note.txt', name: 'note.txt', kind: 'file', sizeBytes: 10 }] }),
-    }
     const view = cached(MessageInputWorkspace, {
       state: { selectedAccount: ref('account'), selectedContact: ref({ username: 'friend', name: '好友' }) }, api,
     })
     await view.child.find('textarea').setValue('还没发送的草稿')
-    await view.child.find('.chat-input-btn-file').trigger('click')
+    view.child.vm.selectedAttachments.push({
+      id: 1, account: 'account', username: 'friend', display_name: '好友',
+      path: 'D:\\output\\note.txt', name: 'note.txt', kind: 'file', sizeBytes: 10,
+    })
     await flushPromises()
     expect(view.child.find('.chat-input-attachments').text()).toContain('note.txt')
     await view.child.find('[role=separator]').trigger('pointerdown', { clientY: 400 })
@@ -187,45 +185,34 @@ describe('cached chat transient UI', () => {
     expect(view.child.find('.chat-input-attachments').text()).toContain('note.txt')
     expect(api.sendChatMessage).not.toHaveBeenCalled()
     expect(api.sendChatFile).not.toHaveBeenCalled()
-    delete window.wechatDesktop
   })
 
-  it('pauses the remaining attachment batch on leave while accepting the in-flight receipt', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    let confirmFirst
-    const firstReceipt = new Promise(resolve => { confirmFirst = resolve })
+  it('retains draft and unsupported attachment state cleanly across keep-alive deactivation', async () => {
     const api = {
       sendChatMessage: vi.fn(),
-      sendChatFile: vi.fn().mockResolvedValue({ success: true }).mockReturnValueOnce(firstReceipt),
+      sendChatFile: vi.fn().mockRejectedValue({
+        status: 422,
+        code: 'WECHAT_NATIVE_ATTACHMENT_UNSUPPORTED',
+        message: '当前原生注入版本暂不支持发送图片或文件',
+      }),
     }
-    vi.stubGlobal('wechatDesktop', {
-      platform: 'win32',
-      chooseFile: async () => ({ canceled: false, attachments: [
-        { path: 'D:\\output\\first.txt', name: 'first.txt', kind: 'file', sizeBytes: 10 },
-        { path: 'D:\\output\\second.txt', name: 'second.txt', kind: 'file', sizeBytes: 20 },
-      ] }),
-    })
     const view = cached(MessageInputWorkspace, {
       state: { selectedAccount: ref('account'), selectedContact: ref({ username: 'friend', name: '好友' }) }, api,
     })
     await view.child.find('textarea').setValue('保留未发送文字')
-    await view.child.find('.chat-input-btn-file').trigger('click')
+    view.child.vm.selectedAttachments.push({
+      id: 1, account: 'account', username: 'friend', display_name: '好友',
+      path: 'D:\\output\\first.txt', name: 'first.txt', kind: 'file', sizeBytes: 10,
+    })
     await flushPromises()
-    await view.child.find('.chat-input-btn-send-attachments').trigger('click')
-    expect(api.sendChatFile).toHaveBeenCalledTimes(1)
-    expect(api.sendChatFile).toHaveBeenLastCalledWith({ account: 'account', username: 'friend', display_name: '好友', file_path: 'D:\\output\\first.txt' })
+    expect(view.child.find('.chat-input-btn-send-attachments').attributes('disabled')).toBeDefined()
+    await view.child.vm.handleSendAttachment()
+    await flushPromises()
     await view.leave()
-    confirmFirst({ success: true })
-    await flushPromises()
-    await vi.advanceTimersByTimeAsync(1000)
-    expect(api.sendChatFile).toHaveBeenCalledTimes(1)
     await view.returnToChat()
-    expect(view.child.findAll('.chat-input-attachment-name').map(item => item.text())).toEqual(['second.txt'])
+    expect(view.child.findAll('.chat-input-attachment-name').map(item => item.text())).toEqual(['first.txt'])
     expect(view.child.find('textarea').element.value).toBe('保留未发送文字')
-    expect(view.child.vm.isSending).toBe(false)
-    expect(view.child.vm.errorInfo.code).toBe('ATTACHMENT_TARGET_CHANGED')
-    await vi.advanceTimersByTimeAsync(5000)
-    expect(api.sendChatFile).toHaveBeenCalledTimes(1)
+    expect(view.child.vm.errorInfo.code).toBe('WECHAT_NATIVE_ATTACHMENT_UNSUPPORTED')
     expect(api.sendChatMessage).not.toHaveBeenCalled()
   })
 })

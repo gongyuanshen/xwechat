@@ -4,6 +4,9 @@
     <div class="max-w-4xl mx-auto px-6 w-full">
       <!-- 步骤指示器 -->
       <div class="mb-8">
+        <button v-if="currentStep === 0" type="button" :disabled="loading || isGettingDbKey"
+          class="mb-3 text-sm text-[var(--app-text-secondary)] underline disabled:opacity-50"
+          @click="navigateTo('/connection')">检查连接与数据状态</button>
         <Stepper :steps="steps" :current-step="currentStep" />
       </div>
 
@@ -25,26 +28,11 @@
           <form @submit.prevent="handleDecrypt" class="space-y-6">
             <!-- 密钥输入 -->
             <div>
-              <label for="key" class="block text-sm font-medium text-[#000000e6] mb-2">
+              <div class="text-sm font-medium text-[#000000e6] mb-2">
                 解密密钥 <span class="text-red-500">*</span>
-              </label>
+              </div>
 
               <div class="flex flex-wrap gap-3">
-                <div class="relative flex-1 min-w-[260px]">
-                  <input
-                      id="key"
-                      v-model="formData.key"
-                      type="text"
-                      placeholder="请输入64位十六进制密钥"
-                      class="w-full pl-4 pr-16 py-3 bg-white border border-[#EDEDED] rounded-lg font-mono text-sm focus:outline-none focus:ring-2 focus:ring-[#07C160] focus:border-transparent transition-all duration-200"
-                      :class="{ 'border-red-500': formErrors.key }"
-                      required
-                  />
-                  <div v-if="formData.key" class="absolute right-3 top-1/2 transform -translate-y-1/2">
-                    <span class="text-xs text-[#7F7F7F]">{{ formData.key.length }}/64</span>
-                  </div>
-                </div>
-
                 <button
                     type="button"
                     @click="handleGetDbKey"
@@ -70,7 +58,19 @@
                   停止并恢复
                 </button>
               </div>
-              <p v-if="formErrors.key" class="mt-1 text-sm text-red-600 flex items-center">
+              <details ref="manualDbKey" class="mt-3 text-sm">
+                <summary class="cursor-pointer text-[var(--app-text-primary)]">
+                  手动填写解密密钥<span v-if="formData.key">（已填写 {{ formData.key.length }}/64 位）</span>
+                </summary>
+                <input
+                  id="key" v-model="formData.key" type="password" required autocomplete="off" spellcheck="false"
+                  aria-label="解密密钥" placeholder="请输入64位十六进制密钥"
+                  class="mt-2 w-full px-4 py-3 bg-white border border-[#EDEDED] rounded-lg font-mono text-sm focus:outline-none focus:ring-2 focus:ring-[#07C160]"
+                  :class="{ 'border-red-500': formErrors.key }"
+                  @invalid="manualDbKey.open = true"
+                />
+              </details>
+              <p v-if="formErrors.key" role="alert" class="mt-1 text-sm text-red-600 flex items-center">
                 <svg class="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
                 </svg>
@@ -98,7 +98,7 @@
                 type="text"
                 placeholder="例如: D:\wechatMSG\xwechat_files\wxid_xxx\db_storage"
                 class="w-full px-4 py-3 bg-white border border-[#EDEDED] rounded-lg font-mono text-sm focus:outline-none focus:ring-2 focus:ring-[#07C160] focus:border-transparent transition-all duration-200"
-                :class="{ 'border-red-500': formErrors.db_storage_path }"
+                :class="{ 'border-red-500': formErrors.db_storage_path, 'privacy-blur': privacy.privacyMode }"
                 required
               />
               <p v-if="formErrors.db_storage_path" class="mt-1 text-sm text-red-600 flex items-center" role="alert">
@@ -984,7 +984,7 @@
 
       <!-- 警告渲染 -->
       <transition name="fade">
-        <ErrorNotice v-if="warning && warningIsError" :message="warning" class="mt-6" />
+        <ErrorNotice v-if="warning && warningIsError" :message="warning" :mask-message="privacy.privacyMode" class="mt-6" />
         <div v-else-if="warning" class="bg-amber-50 border border-amber-200 rounded-lg p-4 mt-6 flex items-start">
           <svg class="h-5 w-5 mr-2 flex-shrink-0 text-amber-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/>
@@ -1008,7 +1008,7 @@
 
       <!-- 错误提示 -->
       <transition name="fade">
-        <ErrorNotice v-if="error" :message="error" class="mt-6 animate-shake" />
+        <ErrorNotice v-if="error" :message="error" :mask-message="privacy.privacyMode" class="mt-6 animate-shake" />
       </transition>
     </div>
 
@@ -1062,8 +1062,10 @@
 </style>
 
 <script setup>
+import { appConfirm } from '~/composables/useAppDialog'
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useApi } from '~/composables/useApi'
+import { usePrivacyStore } from '~/stores/privacy'
 import { normalizeWechatInstallPath, readStoredWechatInstallPath } from '~/lib/wechat-install-path'
 
 const {
@@ -1086,6 +1088,8 @@ const {
   cancelVoiceTranscriptionBatch,
 } = useApi()
 
+const privacy = usePrivacyStore()
+const manualDbKey = ref(null)
 const loading = ref(false)
 const error = ref('')
 const warning = ref('') // 警告，用于密钥提示
@@ -1556,41 +1560,12 @@ const imageKeyResponseMatchesContext = (responseAccount, context) => {
   const requestedDir = imageKeyAccountDirName(wxidDirFromDbStoragePath(context.dbStoragePath))
   return imageKeyAccountsMatch(canonical, context.account) || imageKeyAccountsMatch(canonical, requestedDir)
 }
-const summarizeKeyStateForLog = (xorKey, aesKey) => {
-  const normalizedXor = String(xorKey || '').trim()
-  const normalizedAes = String(aesKey || '').trim()
-  return {
-    has_xor: !!normalizedXor,
-    has_aes: !!normalizedAes,
-    xor_length: normalizedXor.length,
-    aes_length: normalizedAes.length
-  }
-}
-const formatLogError = (error) => {
-  if (!error) return ''
-  if (error instanceof Error) {
-    return {
-      name: String(error.name || 'Error'),
-      message: String(error.message || ''),
-      stack: String(error.stack || '')
-    }
-  }
-  if (typeof error === 'object') {
-    try {
-      return JSON.parse(JSON.stringify(error))
-    } catch {}
-  }
-  return String(error)
-}
-const logDecryptDebug = (phase, details = {}) => {
-  if (process.client && typeof window !== 'undefined') {
-    try {
-      window.wechatDesktop?.logDebug?.('decrypt-page', phase, details)
-    } catch {}
-  }
-  try {
-    console.info(`[decrypt-page] ${phase}`, details)
-  } catch {}
+const logDecryptDebug = (phase, metrics = {}) => {
+  // Backend text, paths and exception stacks may contain private profile data.
+  const counts = Object.fromEntries(Object.entries(metrics).filter(([, value]) =>
+    typeof value === 'boolean' || Number.isSafeInteger(value)))
+  if (process.client) window.wechatDesktop?.logDebug?.('decrypt-page', phase, counts)
+  console.info(`[decrypt-page] ${phase}`, counts)
 }
 
 const normalizeXorKey = (value) => {
@@ -1657,11 +1632,7 @@ const scanImageKeyMemory = async () => {
   imageMemoryScanPending.value = true
   imageMemoryScanState.value = 'loading'
   imageMemoryScanMessage.value = '正在扫描微信进程内存，请保持微信运行并打开几张聊天图片。'
-  logDecryptDebug('image-memory-scan:start', {
-    account,
-    db_storage_path: dbStoragePath,
-    wxid_dir: wxidDir
-  })
+  logDecryptDebug('image-memory-scan:start')
 
   try {
     const response = await getImageKeyMemory({
@@ -1670,11 +1641,7 @@ const scanImageKeyMemory = async () => {
       wxid_dir: wxidDir
     })
     if (!isCurrentImageKeyRequest(context)) {
-      logDecryptDebug('image-memory-scan:stale-response', {
-        request_account: account,
-        response_account: String(response?.data?.account || '').trim(),
-        request_id: context.id
-      })
+      logDecryptDebug('image-memory-scan:stale-response', { request_id: context.id })
       return
     }
     const scannedKeys = normalizeCompleteImageKeys(
@@ -1690,12 +1657,9 @@ const scanImageKeyMemory = async () => {
         ? '内存扫描结果不属于当前账号，已拒绝采用。'
         : String(response?.errmsg || '内存扫描未找到可验证的图片密钥，请打开图片后重试。')
       logDecryptDebug('image-memory-scan:invalid-response', {
-        account,
         status: response?.status,
         verified: response?.data?.verified === true,
-        account_matches: accountMatches,
-        source: String(response?.data?.source || ''),
-        errmsg: String(response?.errmsg || '')
+        account_matches: accountMatches
       })
       return
     }
@@ -1706,18 +1670,12 @@ const scanImageKeyMemory = async () => {
     imageKeyInputOrigin.value = 'memory'
     imageMemoryScanState.value = 'success'
     imageMemoryScanMessage.value = '内存扫描完成，图片密钥已通过本地图片校验。'
-    logDecryptDebug('image-memory-scan:success', {
-      account,
-      source: String(response?.data?.source || ''),
-      pid: response?.data?.pid,
-      encoding: String(response?.data?.encoding || ''),
-      keys: summarizeKeyStateForLog(scannedKeys.xor.value, scannedKeys.aes.value)
-    })
+    logDecryptDebug('image-memory-scan:success')
   } catch (e) {
     if (isCurrentImageKeyRequest(context)) {
       imageMemoryScanState.value = 'error'
       imageMemoryScanMessage.value = String(e?.message || '内存扫描失败，请确认微信正在运行后重试。')
-      logDecryptDebug('image-memory-scan:error', { account, error: formatLogError(e) })
+      logDecryptDebug('image-memory-scan:error', { status: e?.status })
     }
   } finally {
     imageMemoryScanPending.value = false
@@ -1730,7 +1688,7 @@ const prefillKeysForAccount = async (account) => {
   if (!acc) return
   const dbStoragePath = String(formData.db_storage_path || '').trim()
   const context = beginImageKeyRequest(acc, dbStoragePath)
-  logDecryptDebug('prefill:start', { account: acc })
+  logDecryptDebug('prefill:start')
   try {
     const resp = await getSavedKeys({
       account: acc,
@@ -1745,11 +1703,7 @@ const prefillKeysForAccount = async (account) => {
     }
 
     if (!isCurrentImageKeyRequest(context) || imageKeyInputOrigin.value === 'manual') {
-      logDecryptDebug('prefill:stale-image-response', {
-        account: acc,
-        request_id: context.id,
-        input_origin: imageKeyInputOrigin.value
-      })
+      logDecryptDebug('prefill:stale-image-response', { request_id: context.id })
       return
     }
 
@@ -1772,21 +1726,10 @@ const prefillKeysForAccount = async (account) => {
       imageKeysVerified.value = false
       imageKeyInputOrigin.value = 'empty'
     }
-    logDecryptDebug('prefill:done', {
-      request_account: acc,
-      response_account: String(resp.account || '').trim(),
-      db_key_present: !!dbKey,
-      db_key_store_account: String(keys.db_key_store_account || '').trim(),
-      db_key_source_wxid_dir: String(keys.db_key_source_wxid_dir || '').trim(),
-      db_key_blocked_reason: String(keys.db_key_blocked_reason || '').trim(),
-      ...summarizeKeyStateForLog(
-        String(keys.image_xor_key || '').trim(),
-        String(keys.image_aes_key || '').trim()
-      ),
-      applied: summarizeKeyStateForLog(manualKeys.xor_key, manualKeys.aes_key)
-    })
+    logDecryptDebug('prefill:done', { db_key_present: !!dbKey })
   } catch (e) {
-    logDecryptDebug('prefill:error', { account: acc, error: formatLogError(e) })
+    if (isCurrentImageKeyRequest(context)) error.value = '读取已保存密钥失败：' + e.message
+    logDecryptDebug('prefill:error', { status: e?.status })
   } finally {
     finishImageKeyRequest()
   }
@@ -1796,37 +1739,28 @@ const tryAutoFetchImageKeys = async (account) => {
   const acc = normalizeAccountId(account)
   if (!acc) return
   if (imageKeyInputOrigin.value === 'manual') {
-    logDecryptDebug('auto-fetch:skip-manual-input', { account: acc })
+    logDecryptDebug('auto-fetch:skip-manual-input')
     return
   }
   const existingKeys = normalizeCompleteImageKeys(manualKeys.xor_key, manualKeys.aes_key)
   if (existingKeys.ok && imageKeysVerified.value) {
-    logDecryptDebug('auto-fetch:skip-existing', {
-      account: acc,
-      keys: summarizeKeyStateForLog(manualKeys.xor_key, manualKeys.aes_key)
-    })
+    logDecryptDebug('auto-fetch:skip-existing')
     return
   }
 
   const dbStoragePath = String(formData.db_storage_path || '').trim()
   const context = beginImageKeyRequest(acc, dbStoragePath)
   warning.value = '正在自动解析并校验图片密钥，请稍候...'
-  logDecryptDebug('auto-fetch:start', { account: acc })
+  logDecryptDebug('auto-fetch:start')
   try {
     const imgRes = await getImageKey({
       account: acc,
       db_storage_path: dbStoragePath
     })
-    logDecryptDebug('auto-fetch:response', {
-      account: acc,
-      status: imgRes?.status,
-      errmsg: String(imgRes?.errmsg || ''),
-      data_account: String(imgRes?.data?.account || '').trim(),
-      keys: summarizeKeyStateForLog(imgRes?.data?.xor_key, imgRes?.data?.aes_key)
-    })
+    logDecryptDebug('auto-fetch:response', { status: imgRes?.status })
 
     if (!isCurrentImageKeyRequest(context)) {
-      logDecryptDebug('auto-fetch:stale-response', { account: acc, request_id: context.id })
+      logDecryptDebug('auto-fetch:stale-response', { request_id: context.id })
       return
     }
 
@@ -1846,19 +1780,14 @@ const tryAutoFetchImageKeys = async (account) => {
     } else {
       warning.value = '本地解析图片密钥失败，您可以尝试手动填写。'
       logDecryptDebug('auto-fetch:invalid-response', {
-        account: acc,
         status: imgRes?.status,
-        verified: imgRes?.data?.verified === true,
-        source: String(imgRes?.data?.source || ''),
-        errmsg: String(imgRes?.errmsg || ''),
-        xor_error: fetchedKeys.xor.message,
-        aes_error: fetchedKeys.aes.message || (fetchedKeys.aes.value ? '' : '缺少 AES 密钥')
+        verified: imgRes?.data?.verified === true
       })
     }
   } catch (e) {
     if (isCurrentImageKeyRequest(context)) {
       warning.value = '本地解析图片密钥失败，请手动填写图片密钥。'
-      logDecryptDebug('auto-fetch:error', { account: acc, error: formatLogError(e) })
+      logDecryptDebug('auto-fetch:error', { status: e?.status })
     }
   } finally {
     finishImageKeyRequest()
@@ -1870,18 +1799,9 @@ const ensureKeysForAccount = async (account) => {
   if (!acc) return
   const ensureRevision = ++ensureKeysRevision
 
-  logDecryptDebug('ensure-keys:start', {
-    account: acc,
-    ensure_revision: ensureRevision,
-    previous_account: activeKeyAccount.value,
-    current_manual: summarizeKeyStateForLog(manualKeys.xor_key, manualKeys.aes_key)
-  })
+  logDecryptDebug('ensure-keys:start', { ensure_revision: ensureRevision })
   if (activeKeyAccount.value && activeKeyAccount.value !== acc) {
-    logDecryptDebug('ensure-keys:switch-account', {
-      from: activeKeyAccount.value,
-      to: acc,
-      cleared_keys: summarizeKeyStateForLog(manualKeys.xor_key, manualKeys.aes_key)
-    })
+    logDecryptDebug('ensure-keys:switch-account')
     clearManualKeys()
   }
 
@@ -1890,21 +1810,15 @@ const ensureKeysForAccount = async (account) => {
   await prefillKeysForAccount(acc)
   if (ensureRevision !== ensureKeysRevision || activeKeyAccount.value !== acc || !imageKeyContextStillSelected(ensureContext)) {
     logDecryptDebug('ensure-keys:stale-after-prefill', {
-      account: acc,
       ensure_revision: ensureRevision,
-      current_ensure_revision: ensureKeysRevision,
-      active_account: activeKeyAccount.value,
-      db_storage_path: ensureContext.dbStoragePath
+      current_ensure_revision: ensureKeysRevision
     })
     return
   }
   if (imageKeyInputOrigin.value !== 'manual') {
     await tryAutoFetchImageKeys(acc)
   }
-  logDecryptDebug('ensure-keys:done', {
-    account: acc,
-    manual: summarizeKeyStateForLog(manualKeys.xor_key, manualKeys.aes_key)
-  })
+  logDecryptDebug('ensure-keys:done')
 }
 
 const isDbKeyRequestActive = (revision, controller) => (
@@ -2047,7 +1961,6 @@ const handleGetDbKey = async () => {
     }
   } catch (e) {
     if (!isDbKeyRequestActive(requestRevision, requestController) || e?.name === 'AbortError') return
-    console.error(e)
     error.value = '获取数据库密钥失败: ' + formatDbKeyError(e)
     warning.value = ''
   } finally {
@@ -2089,11 +2002,7 @@ const applyManualKeys = () => {
 
 const clearManualKeys = () => {
   invalidateImageKeyRequests()
-  logDecryptDebug('keys:clear', {
-    active_account: activeKeyAccount.value,
-    manual: summarizeKeyStateForLog(manualKeys.xor_key, manualKeys.aes_key),
-    applied: summarizeKeyStateForLog(mediaKeys.xor_key, mediaKeys.aes_key)
-  })
+  logDecryptDebug('keys:clear')
   manualKeys.xor_key = ''
   manualKeys.aes_key = ''
   imageKeysVerified.value = false
@@ -2207,6 +2116,7 @@ const validateForm = () => {
     formErrors.key = '密钥必须是有效的十六进制字符串'
     isValid = false
   }
+  if (formErrors.key) manualDbKey.value.open = true
   
   // 验证路径
   if (!formData.db_storage_path) {
@@ -2316,10 +2226,7 @@ const handleDecrypt = async () => {
     return
   }
 
-  logDecryptDebug('decrypt:start', {
-    db_storage_path: String(formData.db_storage_path || '').trim(),
-    db_key_length: String(formData.key || '').trim().length
-  })
+  logDecryptDebug('decrypt:start')
   loading.value = true
   decryptResult.value = null
   error.value = ''
@@ -2350,19 +2257,14 @@ const handleDecrypt = async () => {
         if (process.client && typeof window !== 'undefined') {
           sessionStorage.setItem('decryptResult', JSON.stringify(result))
         }
-        try {
-          const accounts = Object.keys(result.account_results || {})
-          if (accounts.length > 0) {
-            mediaAccount.value = accounts[0]
-          } else {
-            const match = formData.db_storage_path.match(/(wxid_[a-zA-Z0-9]+)/)
-            if (match) mediaAccount.value = match[1]
-          }
-        } catch (e) {}
-        logDecryptDebug('decrypt:completed-fallback', {
-          media_account: mediaAccount.value,
-          accounts: Object.keys(result.account_results || {})
-        })
+        const accounts = Object.keys(result.account_results || {})
+        if (accounts.length > 0) {
+          mediaAccount.value = accounts[0]
+        } else {
+          const match = String(formData.db_storage_path || '').match(/(wxid_[a-zA-Z0-9]+)/)
+          if (match) mediaAccount.value = match[1]
+        }
+        logDecryptDebug('decrypt:completed-fallback')
 
         currentStep.value = 1
         await ensureKeysForAccount(mediaAccount.value)
@@ -2435,19 +2337,14 @@ const handleDecrypt = async () => {
             sessionStorage.setItem('decryptResult', JSON.stringify(data))
           }
 
-          try {
-            const accounts = Object.keys(data.account_results || {})
-            if (accounts.length > 0) {
-              mediaAccount.value = accounts[0]
-            } else {
-              const match = formData.db_storage_path.match(/(wxid_[a-zA-Z0-9]+)/)
-              if (match) mediaAccount.value = match[1]
-            }
-          } catch (e) {}
-          logDecryptDebug('decrypt:completed-sse', {
-            media_account: mediaAccount.value,
-            accounts: Object.keys(data.account_results || {})
-          })
+          const accounts = Object.keys(data.account_results || {})
+          if (accounts.length > 0) {
+            mediaAccount.value = accounts[0]
+          } else {
+            const match = String(formData.db_storage_path || '').match(/(wxid_[a-zA-Z0-9]+)/)
+            if (match) mediaAccount.value = match[1]
+          }
+          logDecryptDebug('decrypt:completed-sse')
 
           try {
             eventSource.close()
@@ -2472,15 +2369,17 @@ const handleDecrypt = async () => {
           dbDecryptEventSource = null
           loading.value = false
         }
-      } catch (e) {
-        console.error('解析SSE消息失败:', e)
+      } catch {
+        // JSON exceptions can quote payloads; EventSource errors carry the request URL.
+        error.value = '数据库进度消息处理失败，当前进度未知'
+        logDecryptDebug('decrypt:stream-message-error')
       }
     }
 
-    eventSource.onerror = (e) => {
+    eventSource.onerror = () => {
       if (dbDecryptEventSource !== eventSource) return
 
-      console.error('SSE连接错误:', e)
+      logDecryptDebug('decrypt:stream-error')
       try {
         eventSource.close()
       } catch (err) {}
@@ -2505,11 +2404,7 @@ const decryptAllImages = async () => {
   warning.value = ''
   const configuredConcurrency = getMediaDecryptConcurrency()
   mediaDecryptConcurrency.value = configuredConcurrency
-  logDecryptDebug('media-decrypt:start', {
-    account: mediaAccount.value,
-    concurrency: configuredConcurrency,
-    keys: summarizeKeyStateForLog(mediaKeys.xor_key, mediaKeys.aes_key)
-  })
+  logDecryptDebug('media-decrypt:start', { concurrency: configuredConcurrency })
   
   // 重置进度
   resetMediaDecryptProgress()
@@ -2563,10 +2458,8 @@ const decryptAllImages = async () => {
           mediaDecryptResult.value = data
           mediaDecrypting.value = false
           logDecryptDebug('media-decrypt:complete', {
-            account: mediaAccount.value,
             total: data.total,
             concurrency: data.concurrency,
-            decrypt_stats: data.decrypt_stats,
             success_count: data.success_count,
             skip_count: data.skip_count,
             fail_count: data.fail_count
@@ -2574,22 +2467,20 @@ const decryptAllImages = async () => {
           closeMediaDecryptEventSource()
         } else if (data.type === 'error') {
           error.value = data.message
-          logDecryptDebug('media-decrypt:error-event', {
-            account: mediaAccount.value,
-            message: data.message
-          })
+          logDecryptDebug('media-decrypt:error-event')
           mediaDecrypting.value = false
           closeMediaDecryptEventSource()
         }
-      } catch (e) {
-        console.error('解析SSE消息失败:', e)
+      } catch {
+        error.value = '图片进度消息处理失败，当前进度未知'
+        logDecryptDebug('media-decrypt:stream-message-error')
       }
     }
     
-    eventSource.onerror = (e) => {
+    eventSource.onerror = () => {
       if (mediaDecryptEventSource !== eventSource) return
 
-      console.error('SSE连接错误:', e)
+      logDecryptDebug('media-decrypt:stream-error')
       closeMediaDecryptEventSource()
       if (mediaDecrypting.value) {
         error.value = 'SSE连接中断，请重试'
@@ -2611,7 +2502,6 @@ const cancelMediaDecrypt = () => {
   mediaDecrypting.value = false
   warning.value = '已停止图片解密，已完成的图片会保留。'
   logDecryptDebug('media-decrypt:cancelled', {
-    account: mediaAccount.value,
     current: decryptProgress.current,
     total: decryptProgress.total,
     concurrency: decryptProgress.concurrency || getMediaDecryptConcurrency()
@@ -2627,10 +2517,7 @@ const downloadAllEmojis = async () => {
   warning.value = ''
   const configuredConcurrency = getEmojiDownloadConcurrency()
   emojiDownloadConcurrency.value = configuredConcurrency
-  logDecryptDebug('emoji-download:start', {
-    account: mediaAccount.value,
-    concurrency: configuredConcurrency
-  })
+  logDecryptDebug('emoji-download:start', { concurrency: configuredConcurrency })
 
   resetEmojiDownloadProgress()
 
@@ -2679,10 +2566,8 @@ const downloadAllEmojis = async () => {
           emojiDownloadResult.value = data
           emojiDownloading.value = false
           logDecryptDebug('emoji-download:complete', {
-            account: mediaAccount.value,
             total: data.total,
             concurrency: data.concurrency,
-            download_stats: data.download_stats,
             success_count: data.success_count,
             skip_count: data.skip_count,
             fail_count: data.fail_count
@@ -2690,22 +2575,20 @@ const downloadAllEmojis = async () => {
           closeEmojiDownloadEventSource()
         } else if (data.type === 'error') {
           error.value = data.message || '表情下载失败'
-          logDecryptDebug('emoji-download:error-event', {
-            account: mediaAccount.value,
-            message: data.message
-          })
+          logDecryptDebug('emoji-download:error-event')
           emojiDownloading.value = false
           closeEmojiDownloadEventSource()
         }
-      } catch (e) {
-        console.error('解析表情下载SSE消息失败:', e)
+      } catch {
+        error.value = '表情下载进度消息处理失败，当前进度未知'
+        logDecryptDebug('emoji-download:stream-message-error')
       }
     }
 
-    eventSource.onerror = (e) => {
+    eventSource.onerror = () => {
       if (emojiDownloadEventSource !== eventSource) return
 
-      console.error('表情下载SSE连接错误:', e)
+      logDecryptDebug('emoji-download:stream-error')
       closeEmojiDownloadEventSource()
       if (emojiDownloading.value) {
         error.value = '表情下载连接中断，请重试'
@@ -2726,7 +2609,6 @@ const cancelEmojiDownload = () => {
   emojiDownloading.value = false
   warning.value = '已停止表情下载，已完成的表情会保留。'
   logDecryptDebug('emoji-download:cancelled', {
-    account: mediaAccount.value,
     current: emojiDownloadProgress.current,
     total: emojiDownloadProgress.total
   })
@@ -2931,10 +2813,13 @@ const prepareVoiceOnboardingModel = async (model) => {
   }
 }
 
+let confirmingVoiceModelDelete = false
+
 const removeVoiceOnboardingModel = async (model) => {
   const lifecycleEpoch = voiceOnboardingLifecycleEpoch
   if (
-    !isVoiceOnboardingLifecycleActive(lifecycleEpoch)
+    confirmingVoiceModelDelete
+    || !isVoiceOnboardingLifecycleActive(lifecycleEpoch)
     || !canDeleteVoiceOnboardingModel(model)
     || isVoiceModelDeleting(model)
   ) return
@@ -2942,7 +2827,19 @@ const removeVoiceOnboardingModel = async (model) => {
   const message = stoppingDownload
     ? `确定停止 ${model.name} 模型的下载并删除已下载的临时文件吗？`
     : `确定删除本机上的 ${model.name} 模型吗？需要时可重新下载。`
-  if (!window.confirm(message)) return
+  confirmingVoiceModelDelete = true
+  let confirmed = false
+  try {
+    confirmed = await appConfirm(message, { danger: true })
+  } finally {
+    confirmingVoiceModelDelete = false
+  }
+  if (!confirmed) return
+  if (
+    !isVoiceOnboardingLifecycleActive(lifecycleEpoch)
+    || !canDeleteVoiceOnboardingModel(model)
+    || isVoiceModelDeleting(model)
+  ) return
 
   voiceOnboardingRefreshRevision += 1
   invalidateVoiceModelDownload(model.id)
@@ -3114,13 +3011,7 @@ const goToMediaDecryptStep = async () => {
   warning.value = ''
   // 校验并应用（未填写则允许直接进入，后端会使用已保存密钥或报错提示）
   const ok = applyManualKeys()
-  logDecryptDebug('media-step:apply-manual', {
-    account: mediaAccount.value,
-    ok,
-    manual: summarizeKeyStateForLog(manualKeys.xor_key, manualKeys.aes_key),
-    applied: summarizeKeyStateForLog(mediaKeys.xor_key, mediaKeys.aes_key),
-    errors: { ...manualKeyErrors }
-  })
+  logDecryptDebug('media-step:apply-manual', { ok })
   if (!ok || manualKeyErrors.xor_key || manualKeyErrors.aes_key) return
 
   if (!mediaKeys.xor_key) {
@@ -3145,20 +3036,17 @@ const goToMediaDecryptStep = async () => {
   if (mediaKeys.xor_key && !imageKeysVerified.value) {
     try {
       const aesVal = String(mediaKeys.aes_key || '').trim()
-      logDecryptDebug('media-step:save-keys', {
-        account: mediaAccount.value,
-        keys: summarizeKeyStateForLog(mediaKeys.xor_key, aesVal)
-      })
+      logDecryptDebug('media-step:save-keys')
       await saveMediaKeys({
         account: mediaAccount.value || null,
         xor_key: mediaKeys.xor_key,
         aes_key: aesVal ? aesVal : null
       })
     } catch (e) {
-      logDecryptDebug('media-step:save-keys-error', { account: mediaAccount.value, error: formatLogError(e) })
+      logDecryptDebug('media-step:save-keys-error', { status: e?.status })
     }
   } else if (mediaKeys.xor_key) {
-    logDecryptDebug('media-step:skip-save-verified', { account: mediaAccount.value })
+    logDecryptDebug('media-step:skip-save-verified')
   }
   currentStep.value = 2
 }
@@ -3188,53 +3076,45 @@ const skipToChat = async () => {
     const ok = applyManualKeys()
     if (ok && mediaKeys.xor_key && !imageKeysVerified.value) {
       const aesVal = String(mediaKeys.aes_key || '').trim()
-      logDecryptDebug('skip-chat:save-keys', {
-        account: mediaAccount.value,
-        keys: summarizeKeyStateForLog(mediaKeys.xor_key, aesVal)
-      })
+      logDecryptDebug('skip-chat:save-keys')
       await saveMediaKeys({
         account: mediaAccount.value || null,
         xor_key: mediaKeys.xor_key,
         aes_key: aesVal ? aesVal : null
       })
     } else if (ok && mediaKeys.xor_key) {
-      logDecryptDebug('skip-chat:skip-save-verified', { account: mediaAccount.value })
+      logDecryptDebug('skip-chat:skip-save-verified')
     }
   } catch (e) {
-    logDecryptDebug('skip-chat:save-keys-error', { account: mediaAccount.value, error: formatLogError(e) })
+    logDecryptDebug('skip-chat:save-keys-error', { status: e?.status })
   }
   navigateTo('/chat')
 }
 
-// 页面加载时检查是否有选中的账户
 onMounted(async () => {
-  if (process.client && typeof window !== 'undefined') {
-    await loadPlatformCapabilities()
-    formData.wechat_install_path = readStoredWechatInstallPath()
-    const selectedAccount = sessionStorage.getItem('selectedAccount')
-    logDecryptDebug('mounted:selected-account-raw', { raw: selectedAccount || '' })
-    if (selectedAccount) {
-      try {
-        const account = JSON.parse(selectedAccount)
-        // 填充数据路径
-        if (account.data_dir) {
-          formData.db_storage_path = String(account.data_dir).replace(/[\\/]+$/, '') + '\\db_storage'
-        }
-        if (account.account_name) {
-          mediaAccount.value = account.account_name
-        }
-        // 清除sessionStorage
-        sessionStorage.removeItem('selectedAccount')
-        logDecryptDebug('mounted:selected-account-parsed', {
-          account_name: String(account.account_name || '').trim(),
-          data_dir: String(account.data_dir || '').trim()
-        })
-        await ensureKeysForAccount(mediaAccount.value)
-      } catch (e) {
-        console.error('解析账户信息失败:', e)
-        logDecryptDebug('mounted:selected-account-error', { error: formatLogError(e) })
-      }
+  if (!process.client || typeof window === 'undefined') return
+  formData.wechat_install_path = readStoredWechatInstallPath()
+  // Consume this navigation's selection before a slow platform check can see the next one.
+  const raw = sessionStorage.getItem('selectedAccount')
+  if (raw !== null) {
+    sessionStorage.removeItem('selectedAccount')
+    try {
+      const { data_dir, account_name } = JSON.parse(raw)
+      if ((data_dir != null && typeof data_dir !== 'string') ||
+          (account_name != null && typeof account_name !== 'string') ||
+          (!data_dir?.trim() && !account_name?.trim())) throw new TypeError('Invalid account selection')
+      if (data_dir) formData.db_storage_path = data_dir.replace(/[\\/]+$/, '') + '\\db_storage'
+      if (account_name) mediaAccount.value = account_name
+    } catch {
+      // JSON parse errors can contain the private directory.
+      error.value = '传入的资料目录或账号格式无效，请重新选择。'
     }
+  }
+  const revision = ensureKeysRevision
+  const selection = { account: currentImageKeyAccount(), dbStoragePath: formData.db_storage_path }
+  await loadPlatformCapabilities()
+  if (selection.account && revision === ensureKeysRevision && imageKeyContextStillSelected(selection)) {
+    await ensureKeysForAccount(selection.account)
   }
 })
 </script>

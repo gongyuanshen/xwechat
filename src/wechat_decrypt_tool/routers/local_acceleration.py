@@ -5,12 +5,17 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .ai import account_name, local_only
+from ..access_control import local_only
+from ..chat_helpers import _resolve_account_dir
 from .local_search import events
 from ..local_acceleration_runtime import AccelerationError
 from ..local_search.catalog import model_spec
 from ..local_acceleration import begin_validation, start_component
 from ..local_search.service import get_local_search
+
+
+def account_name(account):
+    return _resolve_account_dir(account).name
 
 
 router = APIRouter(prefix='/api/ai/local-acceleration', dependencies=[Depends(local_only)])
@@ -48,8 +53,6 @@ def capability_status(service, account=None):
     event_cursor = service.store.latest_event_id()
     from ..local_ocr import ocr_model_spec
     from ..voice_transcription import get_voice_transcription_service
-    from ..ai.insight_local_models import SPEC as LAYA
-    from ..ai.laya_runtime import get_laya_runtime_status
 
     manager = service.acceleration
     cfg = service.config(account) if account else {'device': 'auto', 'device_identity': None, 'model': None}
@@ -65,7 +68,12 @@ def capability_status(service, account=None):
                          'supported_backends': backends, 'settings': settings,
                          'runtime': manager.runtime_status(feature, owner, model) if model else {'actual_device': None},
                          'validations': manager.validations(feature, model) if model else []})
-    voice = get_voice_transcription_service().status()
+    voice_service = get_voice_transcription_service()
+    voice = (
+        voice_service.acceleration_runtime_summary()
+        if hasattr(voice_service, 'acceleration_runtime_summary')
+        else voice_service.status()
+    )
     features.append({'id': 'voice', 'name': '语音转文字',
                      'model': {'id': voice['model'], 'name': voice['model']} if voice['model'] else None,
                      'supported_backends': voice['supportedDevices'],
@@ -74,9 +82,6 @@ def capability_status(service, account=None):
                                  'active': voice['modelLoaded'], 'using_fallback': voice['usingFallback'],
                                  'reason': voice['fallbackReason'] or voice['reason']},
                      'amd_reason': '当前后端未接入 AMD'})
-    features.append({'id': 'laya', 'name': 'Laya 本地分析', 'model': {'id': LAYA['id'], 'name': LAYA['name']},
-                     'supported_backends': ['cpu'], 'settings': {'device': 'cpu'}, 'validations': [],
-                     'runtime': get_laya_runtime_status()})
     return {'hardware': manager.hardware, 'components': manager.component_statuses(), 'features': features,
             'jobs': list(manager.jobs.values()), 'event_cursor': event_cursor}
 

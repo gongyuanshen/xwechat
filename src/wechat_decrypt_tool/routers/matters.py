@@ -3,10 +3,16 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .ai import local_only
+from ..access_control import local_only
 from ..application_accounts import application_account_name as account_name
 from .chat import get_chat_messages_around
-from .library import Source, validate_message_source
+from .library import (
+    Source,
+    _NON_CHAT_SOURCE_FIELDS,
+    resolve_biz_provenance,
+    resolve_favorite_provenance,
+    validate_message_source,
+)
 from ..ai.service import get_ai_service
 from ..matter_service import MatterService
 from ..account_workers import account_to_thread
@@ -73,7 +79,22 @@ def service():
 
 async def read_source(request, account, source):
     account_dir = _resolve_account_dir(account)
+    anchor_lc = source.anchor.lower()
     with account_work(account_dir):
+        if anchor_lc.startswith('favorite:'):
+            if source.source_kind not in (None, 'favorite'):
+                raise HTTPException(422, '事项来源类型与收藏定位标识不一致')
+            return await account_to_thread(
+                account_dir, resolve_favorite_provenance, account_dir, account, source, mismatch_status=409,
+            )
+        if anchor_lc.startswith('biz:'):
+            if source.source_kind not in (None, 'biz'):
+                raise HTTPException(422, '事项来源类型与公众号定位标识不一致')
+            return await account_to_thread(
+                account_dir, resolve_biz_provenance, account_dir, source, mismatch_status=409,
+            )
+        if source.source_kind not in (None, 'chat') or any(getattr(source, field) is not None for field in _NON_CHAT_SOURCE_FIELDS):
+            raise HTTPException(422, '事项消息来源类型与定位标识不一致')
         await account_to_thread(account_dir, validate_message_source, account, source)
         evidence = await get_chat_messages_around(request=request, username=source.username, anchor_id=source.anchor,
                                                   account=account, before=0, after=0, source=None)
@@ -85,7 +106,8 @@ async def read_source(request, account, source):
         message = messages[0]
         result = {'username': source.username, 'anchor': evidence['anchorId'], 'text': message['content'],
                   'sender': message['senderUsername'], 'create_time': message['createTime'], 'render_type': message['renderType']}
-        if any(value is not None and value != result[key] for key, value in source.model_dump().items() if key not in ('anchor', 'username')):
+        if any(value is not None and value != result[key] for key, value in source.model_dump().items()
+               if key not in ('anchor', 'username', 'source_kind') and key not in _NON_CHAT_SOURCE_FIELDS):
             raise HTTPException(409, '原消息已变化，请重新查看原文后确认')
         return result
 
@@ -96,8 +118,20 @@ async def preview_source(body: Source, account: str, request: Request):
 
 
 @router.get('')
-def list_matters(account: str):
-    return service().list(account_name(account))
+def list_matters(account: str, username: str | None = None):
+    target_username = None
+    if username is not None:
+        target_username = username.strip()
+        if not target_username:
+            raise HTTPException(422, '会话标识不能为空')
+    return service().list(account_name(account), username=target_username)
+
+
+@router.get('/{id}')
+def get_matter(id: str, account: str):
+    owner, svc = account_name(account), service()
+    with svc.store.connection() as db:
+        return svc.get(db, id, owner)
 
 
 @router.post('')

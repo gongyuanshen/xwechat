@@ -10,19 +10,22 @@ from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 import hashlib
 import json
+import marshal
 import os
 from pathlib import Path
 import sqlite3
 
+from .account_identity import account_identity_candidates, resolve_account_self_username, resolve_account_username
 from .anti_revoke import (
     get_anti_revoke_connection, get_anti_revoke_db_path, parse_revoke_xml,
     process_revocation_event, save_messages_to_archive,
 )
 from .chat_helpers import (
     _extract_md5_from_packed_info, _iter_message_db_paths, _lookup_resource_md5,
-    _resolve_msg_table_name_by_map, _resource_lookup_chat_id,
+    _quote_ident, _resolve_snapshot_tables, _resource_lookup_chat_id,
 )
-from .snapshot_registry import _generation_account, _validate_generation, snapshot_read_scope
+from .snapshot_registry import _generation_account, _validate_generation, hold_snapshot_generation, snapshot_read_scope
+from .sns_archive import archive_sns_snapshot_generation, is_sns_retention_enabled
 
 
 def read_archive_state(account_dir: Path) -> dict | None:
@@ -41,6 +44,10 @@ def _create_tables(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS snapshot_archive_state (
         account TEXT PRIMARY KEY, generation TEXT NOT NULL,
         manifest_json TEXT NOT NULL, completed_at TEXT NOT NULL)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS snapshot_archive_proofs (
+        account TEXT NOT NULL, generation TEXT NOT NULL, shard TEXT NOT NULL,
+        digest BLOB NOT NULL CHECK(length(digest)=32),
+        PRIMARY KEY(account, shard, digest)) WITHOUT ROWID""")
     conn.execute("""CREATE TABLE IF NOT EXISTS snapshot_revoke_events (
         event_id TEXT PRIMARY KEY, account TEXT NOT NULL, username TEXT NOT NULL,
         xml_text TEXT NOT NULL, revoke_time INTEGER NOT NULL,
@@ -65,16 +72,38 @@ def _conversation_tables(database: Path, seeds: set[str]) -> dict[str, str]:
         if not tables:
             return {}
         mapped = {}
-        for username in sorted(seeds | _load_name2id_usernames(conn)):
-            name = _resolve_msg_table_name_by_map(tables, username)
-            if name is not None:
-                if name in mapped and mapped[name] != username:
-                    raise sqlite3.DatabaseError(f"Ambiguous conversation mapping in {database.name}: {name}")
-                mapped[name] = username
+        for name, username in _resolve_snapshot_tables(tables, seeds | _load_name2id_usernames(conn)):
+            if name in mapped and mapped[name] != username:
+                raise sqlite3.DatabaseError(f"Ambiguous conversation mapping in {database.name}: {name}")
+            mapped[name] = username
         missing = set(tables.values()) - mapped.keys()
         if missing:
             raise sqlite3.DatabaseError(f"Unmapped message tables in {database.name}: {sorted(missing)}")
         return mapped
+
+
+def _table_proofs(database, tables, identity, stopped):
+    """Hash every raw row, including in-place replacements; retain no message contents."""
+    proofs = {}
+    with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as db:
+        # Equal bytes in TEXT and BLOB have different SQLite join semantics.
+        db.text_factory = lambda raw: (raw,)
+        if not tables:
+            return proofs
+        senders = db.execute('SELECT rowid, user_name FROM Name2Id ORDER BY rowid').fetchall()
+        common = hashlib.sha256(marshal.dumps(('archive-v1', database.name, identity, senders), 2))
+        for table, username in tables.items():
+            cursor = db.execute(f'SELECT * FROM {_quote_ident(table)} NOT INDEXED')
+            digest = common.copy()
+            digest.update(marshal.dumps((table, username, cursor.description), 2))
+            count = 0
+            while rows := cursor.fetchmany(400):
+                if stopped():
+                    return None
+                digest.update(marshal.dumps(rows, 2))
+                count += len(rows)
+            proofs[table] = digest.digest(), count
+    return proofs
 
 
 def archive_published_snapshot(account_dir: Path, generation: Path, *, progress, stopped) -> dict | None:
@@ -83,6 +112,39 @@ def archive_published_snapshot(account_dir: Path, generation: Path, *, progress,
     The refresh worker owns the account work lease for this entire call. Every
     write targets the stable account archive; source snapshots remain immutable.
     """
+    with hold_snapshot_generation(account_dir, generation):
+        return _archive_generation(account_dir, generation, progress=progress, stopped=stopped)
+
+
+def _archive_sns_for_generation(
+    account_dir: Path,
+    generation: Path,
+    result: dict,
+    current_manifest: dict,
+    stopped,
+) -> bool:
+    """Archive SnsTimeLine read-only into sns_retention.db when enabled for this account.
+
+    Returns False only when interrupted by `stopped()`.
+    """
+    if not is_sns_retention_enabled(account_dir):
+        return True
+    sns_db_path = Path(result['account_path']) / 'sns.db'
+    if not sns_db_path.exists():
+        return True
+    completed = archive_sns_snapshot_generation(
+        account_dir,
+        sns_db_path=sns_db_path,
+        generation_name=generation.name,
+        source_manifest=_source_files(current_manifest, 'sns.db'),
+        stopped=stopped,
+    )
+    if completed is None and stopped():
+        return False
+    return True
+
+
+def _archive_generation(account_dir: Path, generation: Path, *, progress, stopped) -> dict | None:
     from .chat_export_service import (
         _iter_rows_for_conversation, _load_export_contact_usernames,
         _load_export_session_targets,
@@ -93,6 +155,8 @@ def archive_published_snapshot(account_dir: Path, generation: Path, *, progress,
     result = _validate_generation(account_dir, generation, generation_account)
     previous = read_archive_state(account_dir)
     if previous is not None and previous['generation'] == generation.name:
+        if not _archive_sns_for_generation(account_dir, generation, result, result['manifest'], stopped):
+            return None
         return previous
     previous_manifest = json.loads(previous['manifest_json']) if previous is not None else {}
     if not isinstance(previous_manifest, dict):
@@ -120,6 +184,14 @@ def archive_published_snapshot(account_dir: Path, generation: Path, *, progress,
             resource_has_chats = resource is not None and resource.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='ChatName2Id'").fetchone() is not None
             _create_tables(conn)
+            old = {}
+            if previous and not resource_changed:
+                for shard, digest in conn.execute(
+                        "SELECT shard,digest FROM snapshot_archive_proofs WHERE account=? AND generation=?",
+                        (account_dir.name, previous['generation'])):
+                    old.setdefault(shard, set()).add(digest)
+            proofs = {path.name: old[path.name] for path in paths if path.name in old}
+
             def save_batch(username, rows, events):
                 save_messages_to_archive(account_dir, account_dir.name, username, rows)
                 if events:
@@ -132,7 +204,18 @@ def archive_published_snapshot(account_dir: Path, generation: Path, *, progress,
             for database in changed:
                 if stopped():
                     return None
-                for table, username in _conversation_tables(database, seeds).items():
+                tables = _conversation_tables(database, seeds)
+                identity = (account_identity_candidates(account_dir), resolve_account_self_username(account_dir),
+                            resolve_account_username(account_dir))
+                current = _table_proofs(database, tables, identity, stopped)
+                if current is None:
+                    return None
+                proofs[database.name] = {digest for digest, _ in current.values()}
+                completed = old.get(database.name, set())
+                for table, username in tables.items():
+                    if current[table][0] in completed:
+                        state['messages_processed'] += current[table][1]
+                        continue
                     rows, events = [], []
                     resource_chat = _resource_lookup_chat_id(resource, username, strict=True) if resource_has_chats else None
                     stream = _iter_rows_for_conversation(account_dir=account_dir,
@@ -193,7 +276,15 @@ def archive_published_snapshot(account_dir: Path, generation: Path, *, progress,
                     cursor = event['event_id']
             if stopped():
                 return None
+            if not _archive_sns_for_generation(account_dir, generation, result, current_manifest, stopped):
+                return None
             completed_at = datetime.now(timezone.utc).isoformat()
+            # Keep only the completed generation's proofs. A crash cannot promote
+            # a partial batch, and restarting the watcher need not replay old chats.
+            conn.execute("DELETE FROM snapshot_archive_proofs WHERE account=?", (account_dir.name,))
+            conn.executemany("INSERT INTO snapshot_archive_proofs(account,generation,shard,digest) VALUES(?,?,?,?)",
+                             ((account_dir.name, generation.name, shard, digest)
+                              for shard, digests in proofs.items() for digest in digests))
             conn.execute("INSERT INTO snapshot_archive_state VALUES(?,?,?,?) ON CONFLICT(account) DO UPDATE SET generation=excluded.generation,manifest_json=excluded.manifest_json,completed_at=excluded.completed_at",
                          (account_dir.name, generation.name, json.dumps(current_manifest), completed_at))
             conn.commit()

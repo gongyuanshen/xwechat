@@ -1,4 +1,4 @@
-import { onScopeDispose, ref, watch } from 'vue';
+import { markRaw, onScopeDispose, ref, shallowRef, watch } from 'vue';
 
 export const localDate = (date = new Date()) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 
@@ -22,7 +22,7 @@ export function timeMachineError(error) {
 
 export function useTimeMachine(account, filters) {
   const base = `${useApiBase()}/time-machine`;
-  const catalog = ref(null), columns = ref([]), applied = ref(null), error = ref(''), loading = ref(false), refreshing = ref(false), notice = ref('');
+  const catalog = shallowRef(null), columns = ref([]), applied = ref(null), error = ref(''), loading = ref(false), refreshing = ref(false), notice = ref('');
   let generation = 0, controller, activeQuery;
 
   function invalidate() {
@@ -38,7 +38,8 @@ export function useTimeMachine(account, filters) {
         start: column.start, end: column.end, revision: catalog.value.revision, offset: column.offset, limit: 30 }, signal, retry: 0 });
       if (token !== generation || signal.aborted || owner !== account.value) return;
       if (result.account !== owner || result.revision !== catalog.value.revision) throw new Error('消息账号或索引版本不一致，请重新回看。');
-      column.items.push(...result.items); column.hasMore = result.has_more; column.offset = result.next_offset;
+      const items = Array.isArray(result.items) ? result.items.map(item => (item && typeof item === 'object' ? markRaw(item) : item)) : [];
+      column.items.push(...items); column.hasMore = result.has_more; column.offset = result.next_offset;
       column.loaded = true;
     } catch (e) { if (token === generation && !signal.aborted) column.error = timeMachineError(e); }
     finally { if (token === generation) column.loading = false; }

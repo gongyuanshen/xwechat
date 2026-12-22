@@ -1,13 +1,16 @@
 <template>
   <div class="qa-notice">自动回复隔离验收 · 全部为虚构数据 · 不连接后端、模型或微信</div>
   <main v-if="mode === 'settings'" class="qa-settings"><AiSettings /></main>
-  <div v-else-if="mode === 'settings-dialog'" class="qa-dialog-overlay">
+  <div v-else-if="mode === 'settings-dialog' || mode === 'review-dialog'" class="qa-dialog-overlay">
     <!-- Match the real SettingsDialog clipping and scroll containers. -->
     <div class="qa-dialog-panel">
       <aside class="qa-dialog-sidebar"><h2>设置</h2></aside>
       <div class="qa-dialog-content">
         <header>AI 服务</header>
-        <main class="qa-dialog-scroll"><AiSettings /></main>
+        <main class="qa-dialog-scroll">
+          <div v-if="mode === 'review-dialog'" class="ai-settings"><AutoReplySettings /></div>
+          <AiSettings v-else />
+        </main>
       </div>
     </div>
   </div>
@@ -16,9 +19,10 @@
 <script setup>
 import { reactive } from 'vue'
 import AiSettings from '../../components/AiSettings.vue'
+import AutoReplySettings from '../../components/AutoReplySettings.vue'
 import MessageInputWorkspace from '../../components/chat/MessageInputWorkspace.vue'
 const mode = new URLSearchParams(location.search).get('mode') || 'settings'
-const state = reactive({ selectedAccount: '演示数据账号', selectedContact: { username: 'group@chatroom', name: '产品测试群' } })
+const state = reactive({ draftUsesPlan: mode === 'chat-plan', selectedAccount: '演示数据账号', selectedContact: { username: 'group@chatroom', name: '产品测试群' } })
 </script>
 <style>
 body { margin: 0; font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif; background: var(--app-surface-soft); color: var(--app-text-primary); }

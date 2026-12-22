@@ -1,6 +1,6 @@
 <template>
   <article class="time-message" :class="{ 'time-message--sent': item.is_sent, 'privacy-blur': privacy }">
-    <header><strong>{{ item.is_sent ? '我' : item.sender_name || (item.kind === 'system' ? '系统消息' : '发送者未识别') }}</strong><time :datetime="new Date(item.create_time * 1000).toISOString()">{{ timestamp }}</time></header>
+    <header><strong>{{ item.is_sent ? '我' : item.sender_name || (item.kind === 'system' ? '系统消息' : '发送者未识别') }}</strong><time :datetime="timeMeta.iso">{{ timeMeta.label }}</time></header>
     <p class="time-conversation">{{ item.conversation_name }}</p>
     <p v-if="item.is_revoked" class="time-revoked">已撤回</p>
     <template v-if="item.kind === 'image'">
@@ -15,17 +15,26 @@
   </article>
 </template>
 
+<script>
+const TIME_MACHINE_FORMATTER = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+const KIND_LABELS = { video: '视频', voice: '语音', file: '文件', emoji: '表情', link: '链接', chatHistory: '聊天记录', system: '系统消息' };
+</script>
+
 <script setup>
 import { computed, ref } from 'vue';
 const props = defineProps({ item: { type: Object, required: true }, imageUrl: { type: String, required: true }, privacy: Boolean });
 defineEmits(['locate']);
 const imageError = ref(false);
-const timestamp = computed(() => new Date(props.item.create_time * 1000).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }));
-const kindLabel = computed(() => ({ video: '视频', voice: '语音', file: '文件', emoji: '表情', link: '链接', chatHistory: '聊天记录', system: '系统消息' })[props.item.kind] || props.item.kind);
+const timeMeta = computed(() => {
+  const dt = new Date(props.item.create_time * 1000);
+  return { iso: dt.toISOString(), label: TIME_MACHINE_FORMATTER.format(dt) };
+});
+const kindLabel = computed(() => KIND_LABELS[props.item.kind] || props.item.kind);
 </script>
 
 <style scoped>
-.time-message { padding: 18px 0; border-bottom: 1px solid var(--border-color); }
+.time-message { padding: 18px 0; border-bottom: 1px solid var(--border-color); content-visibility: auto; contain-intrinsic-size: auto 150px; }
+.time-message.privacy-blur { transition: none; }
 .time-message header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; font-size: 13px; }
 .time-message header strong { color: var(--text-primary); overflow-wrap: anywhere; }
 .time-message time { color: var(--wx-text-muted); font-size: 12px; white-space: nowrap; }

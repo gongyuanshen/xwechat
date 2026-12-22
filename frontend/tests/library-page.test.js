@@ -2,6 +2,7 @@ import { mount, flushPromises } from "@vue/test-utils";
 import { ref } from "vue";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import LibraryPage from "../pages/library.vue";
+import { appDialog } from "~/composables/useAppDialog";
 const state = vi.hoisted(() => ({ store: null, privacy: null }));
 vi.mock("~/stores/chatAccounts", () => ({
   useChatAccountsStore: () => state.store,
@@ -93,25 +94,25 @@ it('reports a removed saved item and consumes its navigation only once', async (
 it('does not discard an edited saved item when a navigation request is declined', async () => {
   const target = ref(null);
   vi.stubGlobal('useState', key => key === 'library-navigation-target' ? target : ref(null));
-  vi.spyOn(window, 'confirm').mockReturnValue(false);
+  const confirmSpy = vi.spyOn(appDialog, 'confirm').mockResolvedValue(false);
   wrapper = mount(LibraryPage); await flushPromises();
   await wrapper.find('.item').trigger('click'); await wrapper.find('textarea').setValue('未保存的备注');
   target.value = { account: 'b', item_id: 'item' }; await flushPromises();
   expect(state.store.selectedAccount.value).toBe('a');
   expect(wrapper.find('textarea').element.value).toBe('未保存的备注');
   expect(target.value).toBeNull();
-  window.confirm.mockRestore();
+  confirmSpy.mockRestore();
 });
 it('asks once before replacing an edited item with an explicitly selected saved source', async () => {
   const target = ref(null);
   vi.stubGlobal('useState', key => key === 'library-navigation-target' ? target : ref(null));
-  vi.spyOn(window, 'confirm').mockReturnValue(true);
+  const confirmSpy = vi.spyOn(appDialog, 'confirm').mockResolvedValue(true);
   wrapper = mount(LibraryPage); await flushPromises();
   await wrapper.find('.item').trigger('click'); await wrapper.find('textarea').setValue('未保存的备注');
   target.value = { account: 'a', item_id: 'item' }; await flushPromises();
-  expect(window.confirm).toHaveBeenCalledOnce();
+  expect(confirmSpy).toHaveBeenCalledOnce();
   expect(wrapper.find('textarea').element.value).toBe('');
-  window.confirm.mockRestore();
+  confirmSpy.mockRestore();
 });
 it('does not reopen an old requested item after its load failed and the user refreshed later', async () => {
   const target = ref(null);
@@ -351,7 +352,7 @@ it.each([
   expect(globalThis.navigateTo).toHaveBeenCalledWith('/chat');
 });
 it.each(['item', 'folder'])('removes the deleted %s from the interface while preserving the cleanup failure', async kind => {
-  vi.spyOn(window, 'confirm').mockReturnValue(true);
+  vi.spyOn(appDialog, 'confirm').mockResolvedValue(true);
   const failure = { data: { detail: { code: 'library_cleanup_failed', record_deleted: true, message: '记录已删除，但附件文件清理失败' } } };
   api.deleteItem = vi.fn().mockRejectedValue(failure);
   api.deleteFolder = vi.fn().mockRejectedValue(failure);
@@ -393,4 +394,379 @@ it.each(['report', 'message', 'image', 'video'])('privacy mode covers saved %s c
   }
   state.privacy.value = false; await flushPromises();
   for (const element of sensitiveElements()) expect(element.closest('.privacy-blur')).toBeNull();
+});
+
+it('fetches full item detail via api.getItem when list items omit content, guards stale responses on switch/account/lock, and shows explicit errors', async () => {
+  const summaryA = {
+    id: 'sum-a', folder_id: 'folder', kind: 'report', title: '摘要报告甲',
+    notes: '备注甲', tags: ['标签'], verified: false, updated_at: 1,
+    content_preview: '摘要预览…', content_length: 5000, content_omitted: true,
+    source: null, report: { citations: [] },
+  };
+  const summaryB = {
+    id: 'sum-b', folder_id: 'folder', kind: 'message', title: '摘要消息乙',
+    notes: '', tags: [], verified: true, updated_at: 2,
+    content_preview: '乙预览', content_length: 1200, content_omitted: true,
+    source: { username: 'friend', anchor: 'db:t:2' }, report: null,
+  };
+  const fullA = {
+    ...summaryA, content_omitted: false, content: '完整报告甲正文',
+    report: { answer: '完整报告甲正文', citations: [{ username: 'friend', anchor: 'db:t:1', text: '证据甲' }], references: [] },
+  };
+  const fullB = { ...summaryB, content_omitted: false, content: '完整消息乙正文' };
+
+  let emitAppLock = null;
+  window.wechatDesktop = {
+    onAppLockChanged: (cb) => { emitAppLock = cb; return () => { emitAppLock = null; }; },
+    onBackendChanging: () => () => {},
+  };
+
+  try {
+    // 1) Switching selection while first detail request is in flight discards late A and renders B.
+    let resolveA, resolveB;
+    api.listItems.mockResolvedValue([summaryA, summaryB]);
+    api.getItem = vi.fn()
+      .mockImplementationOnce(() => new Promise((r) => { resolveA = r; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveB = r; }));
+
+    wrapper = mount(LibraryPage);
+    await flushPromises();
+    const buttons = wrapper.findAll('.item');
+    await buttons[0].trigger('click');
+    expect(wrapper.text()).toContain('正在加载资料详情');
+    await buttons[1].trigger('click');
+    resolveB(fullB);
+    await flushPromises();
+    expect(wrapper.find('.detail pre').text()).toBe('完整消息乙正文');
+    // Late A arrives after B was selected — must be ignored!
+    resolveA(fullA);
+    await flushPromises();
+    expect(wrapper.find('.detail pre').text()).toBe('完整消息乙正文');
+    expect(wrapper.text()).not.toContain('完整报告甲正文');
+
+    // 2) Locking while detail fetch is in flight discards late detail response.
+    let resolveLocked;
+    api.getItem.mockImplementationOnce(() => new Promise((r) => { resolveLocked = r; }));
+    await buttons[0].trigger('click');
+    emitAppLock(true);
+    await flushPromises();
+    resolveLocked(fullA);
+    await flushPromises();
+    expect(wrapper.find('.detail form').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('完整报告甲正文');
+
+    // 3) Detail fetch failure displays explicit alert instead of degrading to empty content.
+    emitAppLock(false);
+    await flushPromises();
+    api.getItem.mockRejectedValueOnce(new Error('详情读取失败：磁盘 I/O 错误'));
+    await buttons[0].trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.detail form').exists()).toBe(false);
+    expect(wrapper.get('[role="alert"]').text()).toContain('详情读取失败：磁盘 I/O 错误');
+
+    // 4) Switching account while detail fetch is in flight discards late response from old account.
+    let resolveOldAcc;
+    api.getItem.mockImplementationOnce(() => new Promise((r) => { resolveOldAcc = r; }));
+    await buttons[0].trigger('click');
+    api.listItems.mockResolvedValueOnce([]);
+    state.store.selectedAccount.value = 'b';
+    await flushPromises();
+    resolveOldAcc(fullA);
+    await flushPromises();
+    expect(wrapper.find('.detail form').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('完整报告甲正文');
+  } finally {
+    delete window.wechatDesktop;
+  }
+});
+
+it('exports Word on web, clearly hides desktop-only PDF without silent fallback, and exports PDF via desktop IPC with lock/privacy/account guards', async () => {
+  const docxBlob = new Blob([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], {
+    type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  });
+  const pdfDoc = {
+    title: '报告',
+    subtitle: 'AI 报告 · 账号：a · 待人工核验',
+    edit_notice: '正文编辑标识：当前正文已由人工编辑',
+    warnings: ['部分范围仍有未读取的消息'],
+    metadata: [{ label: '查询范围', value: '1 个聊天：好友' }],
+    sections: [{ title: '正文内容', body: '内容' }],
+    citations: [
+      { number: 1, conversation: '好友', sender: '好友', time: '2026-12-10 09:00:00', text: '证据', anchor: 'stable', source_id: '1'.repeat(24), account: 'a' },
+    ],
+    references: [],
+  };
+  api.exportItem = vi.fn(async (_account, _id, format) => {
+    if (format === 'docx') return docxBlob;
+    if (format === 'pdf') return new Blob([JSON.stringify({ filename: '报告.pdf', document: pdfDoc })], { type: 'application/json' });
+    return new Blob(['text']);
+  });
+  const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-docx');
+  const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+  const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+  // 1) Web mode (no window.wechatDesktop): Word button works, PDF button hidden with explicit hint, no silent downgrade
+  delete window.wechatDesktop;
+  wrapper = mount(LibraryPage);
+  await flushPromises();
+  await wrapper.find('.item').trigger('click');
+  expect(wrapper.findAll('button').some(b => b.text() === '导出 Word')).toBe(true);
+  expect(wrapper.findAll('button').some(b => b.text() === '导出 PDF')).toBe(false);
+  expect(wrapper.text()).toContain('导出 PDF 仅桌面端支持');
+
+  await wrapper.findAll('button').find(b => b.text() === '导出 Word').trigger('click');
+  await flushPromises();
+  expect(api.exportItem).toHaveBeenCalledWith('a', 'item', 'docx');
+  expect(clickSpy).toHaveBeenCalledTimes(1);
+
+  // Calling exportFile('pdf') directly on web never falls back to HTML or invokes api.exportItem
+  api.exportItem.mockClear();
+  wrapper.vm.exportFile('pdf');
+  await flushPromises();
+  expect(api.exportItem).not.toHaveBeenCalled();
+  expect(wrapper.get('[role="alert"]').text()).toContain('仅桌面端支持');
+  wrapper.unmount();
+
+  // 2) Desktop mode: shows PDF button, invokes exportReportPdf IPC, handles cancel/error/privacy/lock/account switch
+  let emitLock = null;
+  const exportReportPdf = vi.fn().mockResolvedValue({ ok: true, canceled: false, filename: '报告.pdf', bytes: 1234 });
+  window.wechatDesktop = {
+    exportReportPdf,
+    onAppLockChanged: (cb) => { emitLock = cb; return () => { emitLock = null; }; },
+    onBackendChanging: () => () => {},
+  };
+  try {
+    wrapper = mount(LibraryPage);
+    await flushPromises();
+    await wrapper.find('.item').trigger('click');
+    const pdfBtn = wrapper.findAll('button').find(b => b.text() === '导出 PDF');
+    expect(pdfBtn).toBeTruthy();
+    expect(wrapper.text()).not.toContain('导出 PDF 仅桌面端支持');
+
+    // Happy path PDF export
+    await pdfBtn.trigger('click');
+    await flushPromises();
+    expect(api.exportItem).toHaveBeenCalledWith('a', 'item', 'pdf');
+    expect(exportReportPdf).toHaveBeenCalledWith({ account: 'a', filename: '报告.pdf', document: pdfDoc });
+    expect(wrapper.find('[role="status"]').text()).toContain('已导出 报告.pdf');
+
+    // Privacy mode blocks PDF export explicitly without calling backend or desktop IPC
+    api.exportItem.mockClear();
+    exportReportPdf.mockClear();
+    state.privacy.value = true;
+    await flushPromises();
+    await pdfBtn.trigger('click');
+    await flushPromises();
+    expect(api.exportItem).not.toHaveBeenCalled();
+    expect(exportReportPdf).not.toHaveBeenCalled();
+    expect(wrapper.get('[role="alert"]').text()).toContain('隐私模式下暂不能导出 PDF');
+    state.privacy.value = false;
+    await flushPromises();
+
+    // User cancel produces no error alert
+    exportReportPdf.mockResolvedValueOnce({ ok: false, canceled: true });
+    await pdfBtn.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+
+    // Desktop IPC failure surfaces explicit error
+    exportReportPdf.mockRejectedValueOnce(new Error('桌面 PDF 渲染失败'));
+    await pdfBtn.trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[role="alert"]').text()).toContain('桌面 PDF 渲染失败');
+
+    // Dirty state disables Word and PDF buttons
+    await wrapper.find('textarea').setValue('未保存备注');
+    expect(wrapper.findAll('button').find(b => b.text() === '导出 Word').attributes('disabled')).toBeDefined();
+    expect(wrapper.findAll('button').find(b => b.text() === '导出 PDF').attributes('disabled')).toBeDefined();
+    await wrapper.find('textarea').setValue('');
+
+    // Locking mid-flight discards late backend payload without calling desktop PDF IPC
+    let resolveLatePdf;
+    api.exportItem.mockImplementationOnce(() => new Promise(resolve => { resolveLatePdf = resolve; }));
+    exportReportPdf.mockClear();
+    await pdfBtn.trigger('click');
+    emitLock(true);
+    await flushPromises();
+    resolveLatePdf(new Blob([JSON.stringify({ filename: '报告.pdf', document: pdfDoc })], { type: 'application/json' }));
+    await flushPromises();
+    expect(exportReportPdf).not.toHaveBeenCalled();
+    emitLock(false);
+    await flushPromises();
+
+    // Account switch mid-flight discards late backend payload without calling desktop PDF IPC
+    let resolveOldAccPdf;
+    api.exportItem.mockImplementationOnce(() => new Promise(resolve => { resolveOldAccPdf = resolve; }));
+    exportReportPdf.mockClear();
+    await pdfBtn.trigger('click');
+    api.listItems.mockResolvedValueOnce([]);
+    state.store.selectedAccount.value = 'b';
+    await flushPromises();
+    resolveOldAccPdf(new Blob([JSON.stringify({ filename: '报告.pdf', document: pdfDoc })], { type: 'application/json' }));
+    await flushPromises();
+    expect(exportReportPdf).not.toHaveBeenCalled();
+  } finally {
+    delete window.wechatDesktop;
+    createUrl.mockRestore();
+    revokeUrl.mockRestore();
+    clickSpy.mockRestore();
+  }
+});
+
+it('saved reports render identical citation-bound visual cards in library.vue, jump to original messages without submitting form, and safely degrade XSS/malformed cards', async () => {
+  delete window.__libraryGenuiXss;
+  const srcA = 'a'.repeat(24);
+  const srcB = 'b'.repeat(24);
+  const bogusId = 'f'.repeat(24);
+  const cardCitations = [
+    { source: srcA, username: 'project_group', name: '项目群', sender: '林舟', anchor: 'msg_a', time: 1700000001, text: '项目群报价 12800 元' },
+    { source: srcB, username: 'vendor_a', name: '供应商甲', sender: '陈青', anchor: 'msg_b', time: 1700000002, text: '供应商甲确认周五交付' },
+  ];
+  const validCardsBody = [
+    '报告概览如下：',
+    '```xwechat-card\n' + JSON.stringify({
+      type: 'metrics',
+      title: '归档核心指标',
+      items: [
+        { label: '最终报价', value: '12,800', unit: '元', sources: [`[[source:${srcA}]]`] },
+        { label: '交付承诺', value: '周五前', sources: [`[[source:${srcB}]]`] },
+      ],
+    }) + '\n```',
+    '```xwechat-card\n' + JSON.stringify({
+      type: 'timeline',
+      title: '归档时间轴',
+      events: [
+        { time: '2026-03-10', title: '确认报价', status: 'confirmed', sources: [`[[source:${srcA}]]`] },
+        { time: '2026-03-11', title: '确认交付', status: 'pending', sources: [`[[source:${srcB}]]`] },
+      ],
+    }) + '\n```',
+  ].join('\n\n');
+  const xssReportBody = [
+    '```xwechat-card\n' + JSON.stringify({
+      type: 'metrics',
+      title: '<script>window.__libraryGenuiXss=1</script>恶意报告',
+      items: [
+        { label: '核对项', value: '100', sources: [`[[source:${srcA}]]`, `[[source:${bogusId}]]`] },
+      ],
+    }) + '\n```',
+  ].join('\n');
+
+  const validReportItem = {
+    ...item,
+    id: 'report-visual',
+    title: '可视化归档报告',
+    content: validCardsBody,
+    report: {
+      answer: validCardsBody,
+      citations: cardCitations,
+      references: [],
+    },
+  };
+  const xssReportItem = {
+    ...item,
+    id: 'report-xss',
+    title: '恶意降级报告',
+    content: xssReportBody,
+    report: {
+      answer: xssReportBody,
+      citations: cardCitations,
+      references: [],
+    },
+  };
+
+  let emitLock = null;
+  window.wechatDesktop = {
+    onAppLockChanged: cb => { emitLock = cb; return () => { emitLock = null; }; },
+    onBackendChanging: () => () => {},
+  };
+  const navState = ref(null);
+  vi.stubGlobal('useState', key => (key === 'ai-navigation-target' ? navState : ref(null)));
+  api.listItems.mockResolvedValue([validReportItem, xssReportItem]);
+
+  try {
+    wrapper = mount(LibraryPage, { attachTo: document.body });
+    await flushPromises();
+
+    // 1) Open valid visual-card saved report -> both main view and original answer details render identical visual cards
+    await wrapper.findAll('.item')[0].trigger('click');
+    await flushPromises();
+    const mainCards = wrapper.findAll('.detail form .agent-visual-card');
+    const origCards = wrapper.findAll('.detail details .agent-visual-card');
+    expect(mainCards).toHaveLength(2);
+    expect(origCards).toHaveLength(2);
+    expect(mainCards.map(c => c.attributes('data-card-type'))).toEqual(['metrics', 'timeline']);
+    expect(origCards.map(c => c.attributes('data-card-type'))).toEqual(['metrics', 'timeline']);
+
+    // Clicking a card citation chip inside <form> does NOT submit updateItem, opens preview, and locates original message
+    const timelineChip = wrapper.find(`.detail form .agent-visual-card[data-card-type="timeline"] button.agent-card-ref[data-source="${srcB}"]`);
+    expect(timelineChip.attributes('type')).toBe('button');
+    timelineChip.element.getBoundingClientRect = () => ({ top: 100, bottom: 124, left: 100, right: 124 });
+    await timelineChip.trigger('click');
+    await flushPromises();
+    expect(api.updateItem).not.toHaveBeenCalled();
+    expect(wrapper.find('.agent-citation-preview').text()).toContain('供应商甲确认周五交付');
+
+    // Locking app immediately closes open card preview in library.vue
+    emitLock(true);
+    await flushPromises();
+    expect(wrapper.find('.agent-citation-preview').exists()).toBe(false);
+    emitLock(false);
+    await flushPromises();
+
+    // Reopen and locate original message -> navigates to /chat with exact bound source
+    await timelineChip.trigger('click');
+    await flushPromises();
+    await wrapper.find('.agent-citation-locate').trigger('click');
+    await flushPromises();
+    expect(navState.value).toMatchObject({ kind: 'source', account: 'a', source: srcB, username: 'vendor_a', anchor: 'msg_b' });
+    expect(globalThis.navigateTo).toHaveBeenCalledWith('/chat');
+
+    // Privacy mode covers visual cards in saved report
+    state.privacy.value = true;
+    await flushPromises();
+    expect(wrapper.find('.detail form .agent-vc-title').element.closest('.privacy-blur')).not.toBeNull();
+    state.privacy.value = false;
+    await flushPromises();
+
+    // 2) Open XSS / bogus-citation saved report -> 0 scripts executed, cleanly degrades to Markdown with clickable valid citation
+    await wrapper.findAll('.item')[1].trigger('click');
+    await flushPromises();
+    expect(wrapper.findAll('.detail form .agent-visual-card')).toHaveLength(0);
+    expect(wrapper.find('.detail form script').exists()).toBe(false);
+    expect(window.__libraryGenuiXss).toBeUndefined();
+    expect(wrapper.find('.detail form .agent-answer').text()).toContain('[来源待核实]');
+    expect(wrapper.find('.detail form .agent-answer').text()).not.toContain(bogusId);
+    const fallbackBtn = wrapper.find(`.detail form button.agent-ref[data-source="${srcA}"]`);
+    expect(fallbackBtn.exists()).toBe(true);
+    fallbackBtn.element.getBoundingClientRect = () => ({ top: 100, bottom: 124, left: 100, right: 124 });
+    await fallbackBtn.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.agent-citation-preview').text()).toContain('项目群报价 12800 元');
+
+    // 3) Dossier view (LibraryDossier -> LibraryDossierEvidence -> AgentAnswer) inherits agentAnswerGuard for lock teardown
+    api.getDossier = vi.fn(async () => ({
+      folder_name: '资料',
+      item_count: 1,
+      token: 'tok-1',
+      search_id: null,
+      versions: [],
+      previous_folder_name: null,
+      changes: { added: [validReportItem], removed: [], changed: [] },
+    }));
+    await wrapper.findAll('.folder').find(b => b.text() === '资料').trigger('click');
+    await flushPromises();
+    const dossierChip = wrapper.find(`.dossier-panel .agent-visual-card button.agent-card-ref[data-source="${srcA}"]`);
+    expect(dossierChip.exists()).toBe(true);
+    dossierChip.element.getBoundingClientRect = () => ({ top: 100, bottom: 124, left: 100, right: 124 });
+    await dossierChip.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.dossier-panel .agent-citation-preview').exists()).toBe(true);
+    emitLock(true);
+    await flushPromises();
+    expect(wrapper.find('.dossier-panel .agent-citation-preview').exists()).toBe(false);
+    emitLock(false);
+    await flushPromises();
+  } finally {
+    delete window.wechatDesktop;
+  }
 });

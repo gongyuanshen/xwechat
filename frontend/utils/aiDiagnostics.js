@@ -25,8 +25,9 @@ export const aiTrace = () => globalThis.crypto?.randomUUID?.().replaceAll('-', '
 
 export function createDiagnosticQueue({ send, fallback = () => {}, schedule = setTimeout, cancel = clearTimeout }) {
   let queue = [], timer = null, busy = false, dropped = 0, stopped = false, inFlight = 0
+  let locked = false, active = null
   const later = (delay = 1000) => {
-    if (!stopped && !timer && (queue.length || dropped)) {
+    if (!stopped && !locked && !timer && (queue.length || dropped)) {
       timer = schedule(() => { timer = null; void flush() }, delay)
       timer?.unref?.()
     }
@@ -37,7 +38,7 @@ export function createDiagnosticQueue({ send, fallback = () => {}, schedule = se
     }
   }
   const flush = async () => {
-    if (busy || stopped) return
+    if (busy || stopped || locked) return
     busy = true
     if (dropped) {
       // 溢出计数占用一个位置，队列永不超过 500 条。
@@ -54,10 +55,14 @@ export function createDiagnosticQueue({ send, fallback = () => {}, schedule = se
       bytes += size; batch.push(queue.shift())
     }
     inFlight = batch.length
+    const request = new AbortController()
+    active = request
     let delay = 1000
     try {
-      if (batch.length) await send(batch.map(item => item.value))
+      if (batch.length) await send(batch.map(item => item.value), request.signal)
     } catch {
+      // A cancelled request may already have reached the server. Never replay it.
+      if (request.signal.aborted) return
       const first = batch.filter(item => item.attempt === 0)
       if (first.length) backup(first.map(item => item.value))
       const retained = batch.filter(item => ++item.attempt < 4)
@@ -67,20 +72,31 @@ export function createDiagnosticQueue({ send, fallback = () => {}, schedule = se
       if (queue.length > 500) { dropped += queue.length - 500; queue = queue.slice(-500) }
       delay = Math.min(8000, 1000 * 2 ** (batch[0]?.attempt || 1))
     } finally {
-      busy = false; inFlight = 0; later(delay)
+      active = null; busy = false; inFlight = 0; later(delay)
     }
   }
   return {
     record(event, metadata) {
-      if (stopped) return
+      if (stopped || locked) return
       const value = safeDiagnostic(event, metadata)
       if (!value) return
       if (queue.length >= 500 - inFlight) { queue.shift(); dropped++ }
       queue.push({ value, attempt: 0 }); later()
     },
     flush,
-    stop() { stopped = true; cancel(timer); timer = null; if (queue.length) backup(queue.map(item => item.value));
-      if (dropped) backup([safeDiagnostic('transport.dropped', { origin: 'frontend', dropped_count: dropped })]); queue = [] },
+    setLocked(value) {
+      locked = value
+      if (locked) {
+        cancel(timer); timer = null
+        active?.abort()
+      } else later()
+    },
+    stop() {
+      stopped = true; cancel(timer); timer = null; active?.abort()
+      if (!locked && queue.length) backup(queue.map(item => item.value))
+      if (!locked && dropped) backup([safeDiagnostic('transport.dropped', { origin: 'frontend', dropped_count: dropped })])
+      queue = []
+    },
     size: () => queue.length + inFlight,
   }
 }
@@ -90,19 +106,21 @@ export function aiDiagnostics(base) {
   if (typeof window === 'undefined') return { record() {} }
   if (!reporters.has(base)) {
     const queue = createDiagnosticQueue({
-      send: async events => {
+      send: async (events, lockSignal) => {
         const controller = new AbortController()
         const timeout = setTimeout(() => controller.abort(), 5000)
         try {
           // 使用原生 fetch，诊断入口不会触发 useAiApi 的再次上报。
-          const response = await fetch(`${base}/ai/diagnostics/events`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ events }), signal: controller.signal })
+          const signal = AbortSignal.any([lockSignal, controller.signal])
+          const response = await fetch(`${base}/ai/diagnostics/events`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ events }), signal })
           if (!response.ok) throw new Error('diagnostics unavailable')
         } finally { clearTimeout(timeout) }
       },
       fallback: events => window.wechatDesktop?.aiDiagnosticFallback?.(events),
     })
     reporters.set(base, queue)
-    window.addEventListener('pagehide', () => { queue.stop(); reporters.delete(base) }, { once: true })
+    const removeLockListener = window.wechatDesktop?.onAppLockChanged?.(queue.setLocked)
+    window.addEventListener('pagehide', () => { removeLockListener?.(); queue.stop(); reporters.delete(base) }, { once: true })
   }
   return reporters.get(base)
 }

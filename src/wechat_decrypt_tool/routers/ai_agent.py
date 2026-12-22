@@ -5,11 +5,18 @@ from pathlib import PurePosixPath
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from fastapi.responses import StreamingResponse
+from pydantic import Field
 
 from .ai import local_only, account_name as chat_account_name
-from ..application_accounts import application_account_name as account_name
+from .ai_request import watch_request
+from ..application_accounts import application_account_name as account_name, application_account_work
+from ..credential_vault import CredentialVaultError, get_credential_vault
+from ..library_service import LibraryService
+from ..ai import agent_references, agent_studio, public_search
 from ..ai.agent_schemas import ThreadInput, ThreadUpdate, TurnInput, RestartInput
 from ..ai.agent_service import get_agent_service
+from ..ai.deep_tools import ChatGateway
+from ..ai.providers import ProviderFailure
 
 router = APIRouter(prefix='/api/ai/agent', dependencies=[Depends(local_only)])
 SSE_HEARTBEAT_SECONDS = 15.0
@@ -28,6 +35,149 @@ def execution_account(id, account):
     if run.get('library_scope') is None:
         chat_account_name(owner)
     return owner
+
+
+class AgentTurnInput(TurnInput):
+    public_references: list[public_search.PublicWebReferenceInput] = Field(default_factory=list, max_length=10)
+
+
+def _enrich_public_run(service, run_id: str, owner: str) -> dict:
+    result = service.public_run(run_id, owner)
+    run = service.run(run_id, owner)
+    attached = list(run.get('public_references') or [])
+    if not attached:
+        attached = [
+            ref for ref in (run.get('references') or {}).values()
+            if isinstance(ref, dict) and ref.get('kind') == 'public_web'
+        ]
+    result['public_references'] = attached
+    if attached:
+        existing_ids = {ref.get('id') for ref in result.get('references', []) if isinstance(ref, dict)}
+        result['references'] = list(result.get('references', [])) + [
+            ref for ref in attached if ref.get('id') not in existing_ids
+        ]
+    return result
+
+
+@router.get('/specialists')
+def specialists(account: str):
+    try:
+        return agent_studio.specialists(get_agent_service().store, account_name(account))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@router.post('/specialists')
+def create_specialist(request: Request, account: str, body: agent_studio.Specialist):
+    try:
+        library = LibraryService(get_agent_service().ai, account_name)
+        with application_account_work(account), library.transaction(account) as (db, owner):
+            saved = agent_studio.save(db, owner, body)
+            if not get_credential_vault().run_if_request_epoch_current(request.state.app_lock_request_epoch, db.commit):
+                raise HTTPException(423, '应用锁状态已变化，未保存专员')
+            return saved
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@router.post('/specialists/import-preview')
+async def preview_specialist_import(request: Request, account: str):
+    raw = await request.body()
+    try:
+        owner = account_name(account)
+        return agent_studio.preview_import(get_agent_service().store, owner, raw)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@router.post('/specialists/import')
+async def import_specialist(request: Request, account: str):
+    raw = await request.body()
+    try:
+        # Validate the entire payload strictly before opening a write transaction.
+        agent_studio.parse_template(raw)
+        library = LibraryService(get_agent_service().ai, account_name)
+        with application_account_work(account), library.transaction(account) as (db, owner):
+            saved = agent_studio.import_specialist(db, owner, raw)
+            if not get_credential_vault().run_if_request_epoch_current(request.state.app_lock_request_epoch, db.commit):
+                raise HTTPException(423, '应用锁状态已变化，未导入专员')
+            return saved
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@router.get('/specialists/{specialist_id}/export')
+def export_specialist(specialist_id: str, account: str):
+    try:
+        return agent_studio.export_template(get_agent_service().store, account_name(account), specialist_id)
+    except ValueError as exc:
+        status = 404 if '不存在' in str(exc) else 422
+        raise HTTPException(status, str(exc)) from None
+
+
+@router.get('/public-search/settings')
+def get_public_search_settings():
+    try:
+        return public_search.get_settings(get_agent_service().store)
+    except CredentialVaultError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+    except public_search.PublicSearchConfigError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+
+
+@router.put('/public-search/settings')
+def save_public_search_settings(request: Request, body: public_search.PublicSearchSettingsInput):
+    epoch = getattr(request.state, 'app_lock_request_epoch', None)
+
+    def _guard(commit):
+        if epoch is None:
+            commit()
+            return True
+        return get_credential_vault().run_if_request_epoch_current(epoch, commit)
+
+    try:
+        return public_search.save_settings(get_agent_service().store, body, commit_guard=_guard)
+    except PermissionError as exc:
+        raise HTTPException(423, str(exc)) from None
+    except CredentialVaultError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+    except (public_search.PublicSearchConfigError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@router.post('/public-search/preview')
+def preview_public_search(body: public_search.PublicSearchPreviewInput):
+    try:
+        return public_search.preview_search(get_agent_service().store, body.query)
+    except CredentialVaultError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+    except (public_search.PublicSearchConfigError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@router.post('/public-search/query')
+async def query_public_search(request: Request, body: public_search.PublicSearchQueryInput):
+    try:
+        return await watch_request(
+            request,
+            public_search.execute_search(get_agent_service().store, body),
+        )
+    except HTTPException:
+        raise
+    except CredentialVaultError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+    except public_search.PublicSearchConfirmationError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+    except public_search.PublicSearchConfigError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+    except public_search.PublicSearchError as exc:
+        raise HTTPException(
+            exc.status_code,
+            str(exc),
+            headers={'X-Public-Search-Outcome': exc.outcome},
+        ) from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
 
 
 @router.get('/threads')
@@ -66,7 +216,8 @@ async def create_thread(body: ThreadInput):
             service.ai.deleted_accounts.discard(owner)
             service.store.revoked_accounts.discard(owner)
             return await service.create_thread(owner, body.username, body.title, origin=body.origin, chat_scope=body.chat_scope,
-                library_scope=body.library_scope.model_dump() if body.library_scope is not None else None)
+                library_scope=body.library_scope.model_dump() if body.library_scope is not None else None,
+                specialist_id=body.specialist_id)
         finally:
             lock.release()
     except ValueError as exc:
@@ -95,13 +246,29 @@ async def delete_thread(id: str, account: str):
 
 
 @router.post('/threads/{id}/messages')
-async def submit(id: str, account: str, body: TurnInput):
+async def submit(id: str, account: str, body: AgentTurnInput):
     record = thread(id, account)
     if record.get('library_scope') is None:
         chat_account_name(record['account'])
     try:
-        run = await get_agent_service().submit(id, record['account'], body.model_dump())
-        return get_agent_service().public_run(run['id'], record['account'])
+        service = get_agent_service()
+        payload = body.model_dump()
+        original_text = payload['text']
+        was_default_title = record.get('title') == '新的对话'
+        raw_public_refs = payload.pop('public_references', None) or []
+        attached_public_refs: list[dict] = []
+        if raw_public_refs:
+            attached_public_refs, _ = public_search.prepare_attached_references(record['account'], raw_public_refs)
+            payload['text'] = agent_references.append_public_web_context(original_text, attached_public_refs)
+        run = await service.submit(id, record['account'], payload)
+        if attached_public_refs:
+            if was_default_title:
+                updated_thread = service.thread(id, record['account'])
+                if updated_thread.get('title') != original_text[:30]:
+                    updated_thread['title'] = original_text[:30]
+                    service.store.put('agent_thread', updated_thread)
+            ChatGateway(service, run['id'], run['version']).attach_public_references(attached_public_refs)
+        return _enrich_public_run(service, run['id'], record['account'])
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(422, str(exc)) from None
 
@@ -109,7 +276,7 @@ async def submit(id: str, account: str, body: TurnInput):
 @router.get('/runs/{id}')
 def get_run(id: str, account: str):
     try:
-        return get_agent_service().public_run(id, account_name(account))
+        return _enrich_public_run(get_agent_service(), id, account_name(account))
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from None
 
@@ -119,9 +286,9 @@ async def restart_run(id: str, account: str, body: RestartInput):
     service = get_agent_service()
     try:
         owner = execution_account(id, account)
-        run = await service.restart(id, owner, body.request_id)
+        run = await service.restart(id, owner, body.model_dump())
         return service.public_run(run['id'], owner)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from None
 
 
@@ -135,7 +302,7 @@ async def resume_run(id: str, account: str):
                 'restart_url': f'/api/ai/agent/runs/{id}/restart'})
         await service.resume(id, account)
         return service.public_run(id, account)
-    except ValueError as exc:
+    except (ValueError, ProviderFailure) as exc:
         raise HTTPException(409, str(exc)) from None
 
 
@@ -156,7 +323,7 @@ async def run_action(id: str, action: str, account: str):
         else:
             raise HTTPException(404, '操作不存在')
         return service.public_run(id, account)
-    except ValueError as exc:
+    except (ValueError, ProviderFailure) as exc:
         raise HTTPException(409, str(exc)) from None
 
 

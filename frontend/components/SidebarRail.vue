@@ -1,386 +1,103 @@
 <template>
-  <div
-    class="sidebar-rail theme-scope border-r flex flex-col"
-  >
-    <div class="sidebar-rail-content flex-1 flex flex-col justify-start gap-0">
-      <!-- Avatar -->
-      <div class="sidebar-account w-full h-[72px] shrink-0 flex items-center justify-center">
-        <button
-          type="button"
-          class="sidebar-account-button group relative w-10 h-10 rounded-[14px] overflow-hidden bg-gray-300 flex-shrink-0 ring-1 ring-white/20 transition hover:ring-white/60"
-          :title="avatarButtonTitle"
-          :aria-label="avatarButtonTitle"
-          @click="openAccountDialog"
-        >
-          <img
-            v-if="selfAvatarUrl && !isAvatarBroken(selfAvatarUrl)"
-            :src="selfAvatarUrl"
-            alt="avatar"
-            class="w-full h-full object-cover"
-            @error="markAvatarBroken(selfAvatarUrl)"
-          />
-          <div
-            v-else
-            class="w-full h-full flex items-center justify-center text-white text-xs font-bold"
-            :style="{ backgroundColor: '#4B5563' }"
-          >
-            我
-          </div>
-        </button>
-      </div>
-
-      <!-- Chat -->
-      <button
-        type="button"
-        class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center cursor-pointer group"
-        title="聊天"
-        @click="goChat"
-        aria-label="聊天"
-      >
-        <span :class="{ 'sidebar-rail-plate-active': isChatRoute }" class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center transition-colors bg-transparent">
-          <span class="sidebar-rail-icon w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]" :class="{ 'sidebar-rail-icon-active': isChatRoute }">
-            <svg class="w-full h-full" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path d="M12 19.8C17.52 19.8 22 15.99 22 11.3C22 6.6 17.52 2.8 12 2.8C6.48 2.8 2 6.6 2 11.3C2 13.29 2.8 15.12 4.15 16.57C4.6 17.05 4.82 17.29 4.92 17.44C5.14 17.79 5.21 17.99 5.23 18.4C5.24 18.59 5.22 18.81 5.16 19.26C5.1 19.75 5.07 19.99 5.13 20.16C5.23 20.49 5.53 20.71 5.87 20.72C6.04 20.72 6.27 20.63 6.72 20.43L8.07 19.86C8.43 19.71 8.61 19.63 8.77 19.59C8.95 19.55 9.04 19.54 9.22 19.54C9.39 19.53 9.64 19.57 10.14 19.65C10.74 19.75 11.37 19.8 12 19.8Z" />
-            </svg>
-          </span>
-        </span>
+  <nav class="sidebar-rail rail-frosted-bed theme-scope" aria-label="主导航">
+    <button type="button" class="sidebar-account-button" :title="avatarButtonTitle" :aria-label="avatarButtonTitle" @click="openAccountDialog">
+      <span class="rail-avatar" :class="{ 'privacy-blur': privacyMode }">
+        <img v-if="selfAvatarUrl && !isAvatarBroken(selfAvatarUrl)" :src="selfAvatarUrl" alt="" @error="markAvatarBroken(selfAvatarUrl)" />
+        <span v-else>我</span>
+      </span>
+      <span class="rail-identity">
+        <strong :class="{ 'privacy-blur': privacyMode }">{{ selectedAccountDisplayName || selectedAccount || 'xwechat' }}</strong>
+        <small class="sr-only">{{ avatarButtonTitle }}</small>
+      </span>
+    </button>
+    <div ref="railPinsRef" class="rail-pins" aria-label="常驻栏">
+      <div
+        class="nav-liquid-lens key-glass key-glass-accent"
+        :class="{ 'is-visible': lensVisible, 'is-reduced-motion': isReducedMotion }"
+        :style="lensStyle"
+        aria-hidden="true"
+      ><span class="nav-lens-bar" /></div>
+      <p v-if="readError" role="alert">常驻栏读取失败：{{ readError }}<button type="button" @click="loadPins">重试读取</button></p>
+      <button v-for="item in pinned" :key="item.id" type="button" class="sidebar-rail-action"
+        :aria-label="item.name" :aria-current="isCurrent(item) ? 'page' : undefined" @click="activate(item)">
+        <component :is="item.icon" :size="19" :stroke-width="1.8" aria-hidden="true" />
+        <span>{{ item.name }}</span>
       </button>
-
-      <button
-        type="button"
-        class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center cursor-pointer group"
-        title="AI 助手"
-        aria-label="AI 助手"
-        :aria-current="isAgentRoute ? 'page' : undefined"
-        @click="goAgent"
-      >
-        <span :class="{ 'sidebar-rail-plate-active': isAgentRoute }" class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center transition-colors bg-transparent">
-          <Bot class="sidebar-rail-icon w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]" :class="{ 'sidebar-rail-icon-active': isAgentRoute }" :stroke-width="1.7" aria-hidden="true" />
-        </span>
-      </button>
-
-      <button type="button" class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center" title="事项" aria-label="事项" :aria-current="isMattersRoute ? 'page' : undefined" @click="goMatters">
-        <span :class="{ 'sidebar-rail-plate-active': isMattersRoute }" class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center"><ListChecks class="sidebar-rail-icon w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]" :class="{ 'sidebar-rail-icon-active': isMattersRoute }" :stroke-width="1.7" aria-hidden="true" /></span>
-      </button>
-      <button type="button" class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center" title="聊天时光机" aria-label="聊天时光机" :aria-current="isTimeMachineRoute ? 'page' : undefined" @click="goTimeMachine">
-        <span :class="{ 'sidebar-rail-plate-active': isTimeMachineRoute }" class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center"><History class="sidebar-rail-icon w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]" :class="{ 'sidebar-rail-icon-active': isTimeMachineRoute }" :stroke-width="1.7" aria-hidden="true" /></span>
-      </button>
-      <button type="button" class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center" title="搜索 · 内容与附件" aria-label="搜索" :aria-current="isSearchRoute ? 'page' : undefined" @click="navigateTo('/search')">
-        <span :class="{ 'sidebar-rail-plate-active': isSearchRoute }" class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center"><Search class="sidebar-rail-icon w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]" :class="{ 'sidebar-rail-icon-active': isSearchRoute }" :stroke-width="1.7" aria-hidden="true" /></span>
-      </button>
-      <button type="button" class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center" title="本地资料夹 · 专题档案" aria-label="本地资料夹" :aria-current="isLibraryRoute ? 'page' : undefined" @click="goLibrary">
-        <span :class="{ 'sidebar-rail-plate-active': isLibraryRoute }" class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center"><FolderOpen class="sidebar-rail-icon w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]" :class="{ 'sidebar-rail-icon-active': isLibraryRoute }" :stroke-width="1.7" aria-hidden="true" /></span>
-      </button>
-      <!-- Moments -->
-      <button
-        type="button"
-        class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center cursor-pointer group"
-        title="朋友圈"
-        @click="goSns"
-        aria-label="朋友圈"
-      >
-        <span :class="{ 'sidebar-rail-plate-active': isSnsRoute }" class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center transition-colors bg-transparent">
-          <span class="sidebar-rail-icon w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]" :class="{ 'sidebar-rail-icon-active': isSnsRoute }">
-            <svg
-              class="w-full h-full"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.5"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
-              <circle cx="12" cy="12" r="10" />
-              <line x1="14.31" y1="8" x2="20.05" y2="17.94" />
-              <line x1="9.69" y1="8" x2="21.17" y2="8" />
-              <line x1="7.38" y1="12" x2="13.12" y2="2.06" />
-              <line x1="9.69" y1="16" x2="3.95" y2="6.06" />
-              <line x1="14.31" y1="16" x2="2.83" y2="16" />
-              <line x1="16.62" y1="12" x2="10.88" y2="21.94" />
-            </svg>
-          </span>
-        </span>
-      </button>
-
-
-
-      <!-- Favorites -->
-      <button
-        type="button"
-        class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center cursor-pointer group"
-        title="收藏"
-        @click="goFavorites"
-        aria-label="收藏"
-      >
-        <span :class="{ 'sidebar-rail-plate-active': isFavoritesRoute }" class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center transition-colors bg-transparent">
-          <span class="sidebar-rail-icon w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]" :class="{ 'sidebar-rail-icon-active': isFavoritesRoute }">
-            <svg class="w-full h-full" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M6.5 4.5A2.5 2.5 0 0 1 9 2h6a2.5 2.5 0 0 1 2.5 2.5V21L12 17.5 6.5 21V4.5Z" />
-            </svg>
-          </span>
-        </span>
-      </button>
-
-      <!-- Contacts -->
-      <button
-        type="button"
-        class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center cursor-pointer group"
-        title="联系人"
-        @click="goContacts"
-        aria-label="联系人"
-      >
-        <span :class="{ 'sidebar-rail-plate-active': isContactsRoute }" class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center transition-colors bg-transparent">
-          <span class="sidebar-rail-icon w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]" :class="{ 'sidebar-rail-icon-active': isContactsRoute }">
-            <svg class="w-full h-full" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M17 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2" />
-              <circle cx="10" cy="7" r="4" />
-              <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
-              <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-            </svg>
-          </span>
-        </span>
-      </button>
-
-      <button
-        type="button"
-        class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center cursor-pointer group"
-        title="服务号"
-        @click="goBiz"
-        aria-label="服务号"
-      >
-        <span :class="{ 'sidebar-rail-plate-active': isBizRoute }" class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center transition-colors bg-transparent">
-          <span class="sidebar-rail-icon w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]" :class="{ 'sidebar-rail-icon-active': isBizRoute }">
-            <svg class="w-full h-full" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M11 5L6 9H2v6h4l5 4V5z"></path>
-              <path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"></path>
-            </svg>
-          </span>
-        </span>
-      </button>
-
-      <!-- Mini Programs -->
-      <button
-        type="button"
-        class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center cursor-pointer group"
-        title="小程序"
-        @click="goMiniPrograms"
-        aria-label="小程序"
-      >
-        <span :class="{ 'sidebar-rail-plate-active': isMiniProgramsRoute }" class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center transition-colors bg-transparent">
-          <span class="sidebar-rail-icon sidebar-rail-icon-mini-program w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]" :class="{ 'sidebar-rail-icon-active': isMiniProgramsRoute }">
-            <svg class="w-full h-full" viewBox="0 0 1025 1024" fill="currentColor" aria-hidden="true">
-              <path d="M740.672 37.504c156.352 0 283.52 115.584 283.52 258.496 0 44.416-13.056 87.872-36.608 127.04-35.648 57.216-92.672 99.584-161.664 119.744a161.408 161.408 0 0 1-45.184 7.36 52.8 52.8 0 0 1-53.76-52.928c0-29.76 23.68-52.864 53.76-52.864 2.112 0 6.528 0 11.904-2.048 46.336-12.8 82.944-39.168 103.424-74.24 13.952-22.144 20.48-46.72 20.48-72.064 0-83.84-78.72-152.512-174.72-152.512a197.76 197.76 0 0 0-94.72 24.32c-50.816 28.544-80.896 76.16-80.896 128.192v443.904c0 89.984-50.752 172.672-134.848 219.328-45.184 25.408-96 38.272-147.712 38.272-156.288 0-283.52-115.648-283.52-258.56 0-44.352 13.12-87.872 36.608-127.04 35.648-57.216 92.736-99.584 161.664-119.68 19.328-5.312 32.384-7.36 45.184-7.36 30.272 0 53.824 23.36 53.824 52.864a52.8 52.8 0 0 1-53.76 52.928c-2.176 0-6.592 0-11.904 2.048-46.4 13.76-82.944 40.32-103.424 74.176-14.016 22.208-20.48 46.72-20.48 72.128 0 83.84 78.72 152.448 175.616 152.448a197.76 197.76 0 0 0 94.784-24.256c50.752-28.608 80.832-76.224 80.832-128.192V296.192c0-89.984 50.752-172.608 134.848-219.328a283.52 283.52 0 0 1 146.752-39.36z" />
-            </svg>
-          </span>
-        </span>
-      </button>
-
-      <!-- Finder / Live -->
-      <button
-        type="button"
-        class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center cursor-pointer group"
-        title="视频号 / 直播"
-        @click="goFinder"
-        aria-label="视频号 / 直播"
-      >
-        <span :class="{ 'sidebar-rail-plate-active': isFinderRoute }" class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center transition-colors bg-transparent">
-          <span class="sidebar-rail-icon w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]" :class="{ 'sidebar-rail-icon-active': isFinderRoute }">
-            <svg class="w-full h-full" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="3" y="5" width="14" height="14" rx="2" />
-              <path d="M17 9l4-2v10l-4-2" />
-              <path d="M8.5 9.2v5.6L13 12l-4.5-2.8Z" />
-            </svg>
-          </span>
-        </span>
-      </button>
-
-      <!-- Payments -->
-      <button
-        type="button"
-        class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center cursor-pointer group"
-        title="转账 / 红包"
-        @click="goPayments"
-        aria-label="转账 / 红包"
-      >
-        <span :class="{ 'sidebar-rail-plate-active': isPaymentsRoute }" class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center transition-colors bg-transparent">
-          <span class="sidebar-rail-icon w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]" :class="{ 'sidebar-rail-icon-active': isPaymentsRoute }">
-            <svg class="w-full h-full" viewBox="0 0 1109 1024" fill="currentColor" aria-hidden="true">
-              <path d="M391.183105 392.073178H42.628017a18.472141 18.472141 0 0 1-14.209339-30.976359l330.651321-355.233477a18.472141 18.472141 0 0 1 31.971013 12.646311v227.349426a18.472141 18.472141 0 0 0 18.472141 18.330047H1089.856308a18.614234 18.614234 0 0 1 18.472141 18.472141v90.93977a18.472141 18.472141 0 0 1-18.472141 18.472141H391.183105z m325.962239 239.853644H1065.700432a18.472141 18.472141 0 0 1 14.209339 30.976359l-330.367134 355.233477a18.472141 18.472141 0 0 1-31.971013-12.646311V778.851388a18.472141 18.472141 0 0 0-18.472141-18.472141H18.472141a18.472141 18.472141 0 0 1-18.472141-18.472141v-91.650237a18.472141 18.472141 0 0 1 18.472141-18.47214h698.673203z" />
-            </svg>
-          </span>
-        </span>
-      </button>
-
-      <!-- Wrapped -->
-      <button
-        type="button"
-        class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center cursor-pointer group"
-        title="年度总结"
-        @click="goWrapped"
-        aria-label="年度总结"
-      >
-        <span :class="{ 'sidebar-rail-plate-active': isWrappedRoute }" class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center transition-colors bg-transparent">
-          <span class="sidebar-rail-icon w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]" :class="{ 'sidebar-rail-icon-active': isWrappedRoute }">
-            <svg
-              class="w-full h-full"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.5"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
-              <rect x="4" y="5" width="16" height="15" rx="2" />
-              <path d="M8 3v4" />
-              <path d="M16 3v4" />
-              <path d="M4 9h16" />
-              <path d="M8.5 15l2-2 1.5 1.5 3-3" />
-            </svg>
-          </span>
-        </span>
-      </button>
-
-      <!-- Export -->
-      <button
-        type="button"
-        v-if="showGlobalExportEntry"
-        class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center cursor-pointer group"
-        title="导出"
-        @click="openExportDialog"
-        aria-label="导出"
-      >
-        <span :class="{ 'sidebar-rail-plate-active': exportDialogOpen }" class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center transition-colors bg-transparent">
-          <span class="sidebar-rail-icon w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]" :class="{ 'sidebar-rail-icon-active': exportDialogOpen }">
-            <svg
-              class="w-full h-full"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.8"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M12 3v11" />
-              <path d="M7.5 10.5L12 15l4.5-4.5" />
-              <path d="M4 19h16" />
-            </svg>
-          </span>
-        </span>
-      </button>
-
-      <!-- Privacy -->
-      <button
-        type="button"
-        class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center cursor-pointer group"
-        @click="privacyStore.toggle"
-        :aria-pressed="privacyMode"
-        :title="privacyMode ? '关闭隐私模式' : '开启隐私模式'"
-        :aria-label="privacyMode ? '关闭隐私模式' : '开启隐私模式'"
-      >
-        <span :class="{ 'sidebar-rail-plate-active': privacyMode }" class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center transition-colors bg-transparent">
-          <svg class="sidebar-rail-icon w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]" :class="{ 'sidebar-rail-icon-active': privacyMode }" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-            <path v-if="privacyMode" stroke-linecap="round" stroke-linejoin="round" d="M3.98 8.223A10.477 10.477 0 001.934 12C3.226 16.338 7.244 19.5 12 19.5c.993 0 1.953-.138 2.863-.395M6.228 6.228A10.45 10.45 0 0112 4.5c4.756 0 8.773 3.162 10.065 7.498a10.523 10.523 0 01-4.293 5.774M6.228 6.228L3 3m3.228 3.228l3.65 3.65m7.894 7.894L21 21m-3.228-3.228l-3.65-3.65m0 0a3 3 0 10-4.243-4.243m4.242 4.242L9.88 9.88" />
-            <path v-else stroke-linecap="round" stroke-linejoin="round" d="M2.036 12.322a1.012 1.012 0 010-.639C3.423 7.51 7.36 4.5 12 4.5c4.638 0 8.573 3.007 9.963 7.178.07.207.07.431 0 .639C20.577 16.49 16.64 19.5 12 19.5c-4.638 0-8.573-3.007-9.963-7.178z" />
-            <circle v-if="!privacyMode" cx="12" cy="12" r="3" />
-          </svg>
-        </span>
-      </button>
-
-      <!-- Theme -->
-      <button
-        type="button"
-        class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center cursor-pointer group"
-        :title="themeToggleTitle"
-        @click="themeStore.toggle"
-        :aria-pressed="themeStore.isDark"
-        :aria-label="themeToggleTitle"
-      >
-        <span :class="{ 'sidebar-rail-plate-active': themeStore.isDark }" class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center transition-colors bg-transparent">
-          <svg
-            v-if="themeStore.isDark"
-            class="sidebar-rail-icon sidebar-rail-icon-active w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.6"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <circle cx="12" cy="12" r="4.5" />
-            <path d="M12 2.5v2.2M12 19.3v2.2M4.93 4.93l1.56 1.56M17.51 17.51l1.56 1.56M2.5 12h2.2M19.3 12h2.2M4.93 19.07l1.56-1.56M17.51 6.49l1.56-1.56" />
-          </svg>
-          <svg
-            v-else
-            class="sidebar-rail-icon w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M21 12.79A9 9 0 1 1 11.21 3c-.08.5-.12 1.01-.12 1.54a8.25 8.25 0 0 0 8.37 8.25c.52 0 1.03-.04 1.54-.12Z" />
-          </svg>
-        </span>
-      </button>
-
-      <div class="mt-auto pt-3 pb-3">
-        <!-- Guide -->
-        <button
-          type="button"
-          class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center cursor-pointer group"
-          title="引导页"
-          @click="goGuide"
-          aria-label="引导页"
-        >
-          <span class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center transition-colors bg-transparent">
-            <svg class="sidebar-rail-icon w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M3 10.5L12 3l9 7.5" />
-              <path d="M5 9.5V20h14V9.5" />
-              <path d="M10 20v-6h4v6" />
-            </svg>
-          </span>
-        </button>
-
-        <!-- Settings -->
-        <button
-          type="button"
-          class="sidebar-rail-action w-full h-[var(--sidebar-rail-step)] flex items-center justify-center cursor-pointer group"
-          @click="goSettings"
-          title="设置"
-          aria-label="设置"
-        >
-          <span :class="{ 'sidebar-rail-plate-active': settingsDialogOpen }" class="sidebar-rail-plate w-[var(--sidebar-rail-btn)] h-[var(--sidebar-rail-btn)] rounded-[14px] flex items-center justify-center transition-colors bg-transparent">
-            <svg class="sidebar-rail-icon w-[var(--sidebar-rail-icon)] h-[var(--sidebar-rail-icon)]" :class="{ 'sidebar-rail-icon-active': settingsDialogOpen }" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"
-              />
-              <path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-            </svg>
-          </span>
-        </button>
-      </div>
     </div>
-  </div>
+    <div class="rail-tools">
+      <button type="button" class="sidebar-rail-action" aria-label="更多" aria-haspopup="dialog" @click="showMore">
+        <Ellipsis :size="19" aria-hidden="true" /><span>更多</span>
+      </button>
+      <button type="button" class="sidebar-rail-action" :aria-label="privacyMode ? '关闭隐私模式' : '开启隐私模式'" :aria-pressed="privacyMode" @click="privacyStore.toggle">
+        <component :is="privacyMode ? EyeOff : Eye" :size="19" aria-hidden="true" /><span>隐私</span>
+      </button>
+      <button
+        type="button"
+        class="sidebar-rail-action"
+        aria-label="设置"
+        :aria-expanded="settingsDialogOpen"
+        @pointerenter="prefetchSettingsDialog()"
+        @focus="prefetchSettingsDialog()"
+        @click="openSettingsDialog()"
+      >
+        <Settings :size="19" aria-hidden="true" /><span>设置</span>
+      </button>
+    </div>
+    <dialog ref="menu" class="rail-menu" aria-labelledby="rail-title" @click.self="menu.close()">
+      <div class="rail-dialog">
+        <header>
+          <h2 id="rail-title">{{ editing ? '编辑常驻栏' : '更多' }}</h2>
+          <button v-if="!editing" type="button" class="rail-edit key-glass key-glass-btn" @click="editPins"><SlidersHorizontal :size="15" />编辑常驻栏</button>
+          <button type="button" class="rail-close-btn key-glass key-glass-btn" aria-label="关闭" @click="menu.close()"><X :size="18" /></button>
+        </header>
+        <div class="rail-options">
+          <template v-if="editing">
+            <p>所有账号共用此顺序。移出后仍可从“更多”打开。</p>
+            <p v-if="readError" role="alert">配置读取失败：{{ readError }} 请重试读取，或明确恢复默认。</p>
+            <ol v-if="draft.length">
+              <li v-for="(id, index) in draft" :key="id">
+                <component :is="featureById.get(id).icon" :size="17" />
+                <span>{{ featureById.get(id).name }}</span>
+                <button type="button" :aria-label="'上移' + featureById.get(id).name" :disabled="index === 0" @click="move(index, -1)"><ArrowUp :size="16" /></button>
+                <button type="button" :aria-label="'下移' + featureById.get(id).name" :disabled="index === draft.length - 1" @click="move(index, 1)"><ArrowDown :size="16" /></button>
+                <button type="button" :aria-label="'移出' + featureById.get(id).name" @click="draft.splice(index, 1)"><Minus :size="16" /></button>
+              </li>
+            </ol>
+            <p v-else-if="!readError">常驻栏为空。可从下方添加功能。</p>
+          </template>
+          <section v-for="[group, entries] in sections" :key="group">
+            <h3>{{ group }}</h3>
+            <div class="rail-grid">
+              <button v-for="item in entries" :key="item.id" type="button"
+                :class="{ 'key-glass key-glass-accent': !editing && isCurrent(item) }"
+                :aria-label="editing ? '添加' + item.name : item.name" :aria-current="!editing && isCurrent(item) ? 'page' : undefined"
+                @click="editing ? draft.push(item.id) : activate(item)">
+                <component :is="item.icon" :size="17" />{{ item.name }}<Plus v-if="editing" :size="15" />
+              </button>
+            </div>
+          </section>
+        </div>
+        <p v-if="saveError" role="alert">保存失败：{{ saveError }}</p>
+        <footer v-if="editing">
+          <button type="button" class="rail-reset-btn" @click="restoreDefaults">恢复默认</button>
+          <button type="button" class="rail-cancel-btn key-glass key-glass-btn" @click="menu.close()">取消</button>
+          <button type="button" class="rail-save key-send" :disabled="!!readError && !resetRequested" @click="savePins">完成</button>
+        </footer>
+      </div>
+    </dialog>
+  </nav>
 
   <div
     v-if="accountDialogOpen"
-    class="account-info-dialog theme-scope fixed inset-0 z-[130] flex items-center justify-center bg-black/35 px-4"
+    class="account-info-dialog glass-modal-backdrop theme-scope fixed inset-0 z-[130] flex items-center justify-center px-4"
     @click.self="closeAccountDialog"
   >
-    <div class="account-info-dialog-panel w-full max-w-[520px] overflow-hidden rounded-[12px] border border-[#e7e7e7] bg-white shadow-2xl">
-      <div class="flex items-center justify-between border-b border-[#efefef] px-4 py-3">
-        <div class="text-[14px] font-semibold text-[#222]">账号切换</div>
+    <div class="account-info-dialog-panel glass-modal-panel w-full max-w-[520px] overflow-hidden">
+      <div class="account-dialog-header flex items-center justify-between px-5 py-3.5">
+        <div class="account-dialog-title text-[14px] font-semibold">账号切换</div>
         <button
           type="button"
-          class="flex h-7 w-7 items-center justify-center rounded-md text-[#888] transition hover:bg-[#f2f2f2] hover:text-[#222]"
+          class="account-dialog-close key-glass key-glass-btn flex h-7 w-7 items-center justify-center rounded-full transition"
           title="关闭"
           :disabled="accountDeleteLoading"
           @click="closeAccountDialog"
@@ -391,13 +108,13 @@
         </button>
       </div>
 
-      <div class="space-y-3 px-4 py-4">
-        <div class="rounded-[10px] border border-[#ededed] bg-[#fafafa] p-2">
+      <div class="space-y-3 px-5 py-4">
+        <div class="bento-card rounded-[16px] p-2.5">
           <div class="mb-2 flex items-center justify-between px-1">
-            <div class="text-[12px] font-medium text-[#444]">可切换账号</div>
+            <div class="account-dialog-section-label text-[12px] font-medium">可切换账号</div>
             <button
               type="button"
-              class="text-[11px] text-[#07b75b] hover:text-[#04994c] disabled:cursor-not-allowed disabled:opacity-50"
+              class="account-dialog-accent-btn text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50"
               :disabled="chatAccounts.loading"
               @click="refreshSwitchableAccounts"
             >
@@ -405,27 +122,27 @@
             </button>
           </div>
 
-          <div v-if="chatAccounts.loading && !switchableAccountItems.length" class="px-1 py-2 text-[12px] text-[#7a7a7a]">
+          <div v-if="chatAccounts.loading && !switchableAccountItems.length" class="account-dialog-muted px-1 py-2 text-[12px]">
             正在加载可切换账号...
           </div>
           <div v-else-if="!switchableAccountItems.length" class="space-y-1 px-1 py-2">
-            <div class="text-[12px] text-[#666]">暂无可切换账号</div>
-            <div class="text-[11px] leading-relaxed text-[#8a8a8a]">
-              只有已经获取并保存“数据库密钥 + 图片密钥”的账号会出现在这里。
+            <div class="account-dialog-secondary text-[12px]">暂无可切换账号</div>
+            <div class="account-dialog-muted text-[11px] leading-relaxed">
+              只有已有本地解密记录的账号可以切换。
             </div>
             <ErrorNotice v-if="chatAccounts.error" :message="chatAccounts.error" compact class="text-[11px] text-red-600" />
           </div>
-          <div v-else class="max-h-[260px] space-y-1 overflow-y-auto pr-1">
+          <div v-else class="max-h-[260px] space-y-1.5 overflow-y-auto pr-1">
             <button
               v-for="item in switchableAccountItems"
               :key="item.account"
               type="button"
-              class="flex w-full items-center gap-3 rounded-[8px] border px-2.5 py-2 text-left transition"
-              :class="item.active ? 'border-[#07b75b]/45 bg-[#ecfff5]' : 'border-transparent bg-white hover:border-[#e4e4e4] hover:bg-[#f7f7f7]'"
+              class="account-switch-row flex w-full items-center gap-3 rounded-[14px] px-2.5 py-2 text-left transition"
+              :class="item.active ? 'key-glass key-glass-accent is-active' : 'account-switch-row--idle'"
               :disabled="accountDeleteLoading"
               @click="selectAccountFromDialog(item.account)"
             >
-              <div class="h-[38px] w-[38px] shrink-0 overflow-hidden rounded-md bg-gray-300">
+              <div class="h-[38px] w-[38px] shrink-0 overflow-hidden rounded-[11px] bg-gray-300/70">
                 <img
                   v-if="item.avatarUrl && !isAvatarBroken(item.avatarUrl)"
                   :src="item.avatarUrl"
@@ -436,28 +153,27 @@
                 />
                 <div
                   v-else
-                  class="flex h-full w-full items-center justify-center text-xs font-bold text-white"
-                  :style="{ backgroundColor: '#4B5563' }"
+                  class="account-avatar-fallback flex h-full w-full items-center justify-center text-xs font-bold text-white"
                 >
                   {{ accountFallbackText(item.account) }}
                 </div>
               </div>
               <div class="min-w-0 flex-1">
-                <div class="truncate text-[13px] font-semibold text-[#222]">{{ item.displayName || item.account }}</div>
-                <div v-if="item.displayName" class="truncate text-[10px] text-[#8a8a8a]">{{ item.account }}</div>
+                <div class="account-dialog-title truncate text-[13px] font-semibold">{{ item.displayName || item.account }}</div>
+                <div v-if="item.displayName" class="account-dialog-muted truncate text-[10px]">{{ item.account }}</div>
               </div>
-              <div class="flex shrink-0 items-center gap-1">
-                <span class="rounded-full bg-[#eefbf4] px-1.5 py-0.5 text-[10px] font-medium text-[#07964c]">DB</span>
-                <span class="rounded-full bg-[#eefbf4] px-1.5 py-0.5 text-[10px] font-medium text-[#07964c]">图片</span>
+              <div v-if="item.dbKeyPresent || item.imageKeyPresent" class="flex shrink-0 items-center gap-1">
+                <span v-if="item.dbKeyPresent" class="account-key-badge rounded-full px-2 py-0.5 text-[10px] font-medium">DB</span>
+                <span v-if="item.imageKeyPresent" class="account-key-badge rounded-full px-2 py-0.5 text-[10px] font-medium">图片</span>
               </div>
             </button>
           </div>
         </div>
 
-        <div v-if="accountInfoLoading" class="text-[12px] text-[#7a7a7a]">正在加载账号信息...</div>
+        <div v-if="accountInfoLoading" class="account-dialog-muted text-[12px]">正在加载账号信息...</div>
         <template v-else>
           <div class="flex items-center gap-3">
-            <div class="w-[42px] h-[42px] rounded-md overflow-hidden bg-gray-300 flex-shrink-0">
+            <div class="w-[42px] h-[42px] rounded-[12px] overflow-hidden bg-gray-300/70 flex-shrink-0">
               <img
                 v-if="selfAvatarUrl && !isAvatarBroken(selfAvatarUrl)"
                 :src="selfAvatarUrl"
@@ -467,48 +183,47 @@
               />
               <div
                 v-else
-                class="w-full h-full flex items-center justify-center text-white text-xs font-bold"
-                :style="{ backgroundColor: '#4B5563' }"
+                class="account-avatar-fallback w-full h-full flex items-center justify-center text-white text-xs font-bold"
               >
                 我
               </div>
             </div>
             <div class="min-w-0 flex-1">
-              <div class="truncate text-[14px] font-semibold text-[#222]">{{ selectedAccountDisplayName || selectedAccount || '未选择账号' }}</div>
-              <div v-if="selectedAccountDisplayName" class="mt-0.5 truncate text-[11px] text-[#8a8a8a]">{{ selectedAccount }}</div>
-              <div v-else class="mt-0.5 text-[11px] text-[#8a8a8a]">账号标识（wxid）</div>
+              <div class="account-dialog-title truncate text-[14px] font-semibold">{{ selectedAccountDisplayName || selectedAccount || '未选择账号' }}</div>
+              <div v-if="selectedAccountDisplayName" class="account-dialog-muted mt-0.5 truncate text-[11px]">{{ selectedAccount }}</div>
+              <div v-else class="account-dialog-muted mt-0.5 text-[11px]">账号标识（wxid）</div>
             </div>
           </div>
 
-            <div class="rounded-[8px] border border-[#ededed] bg-[#fafafa] px-3 py-2 text-[12px] text-[#5f5f5f] space-y-1.5">
+          <div class="bento-card rounded-[16px] px-3.5 py-2.5 text-[12px] space-y-1.5">
             <div class="flex items-start justify-between gap-3">
-              <span class="text-[#8a8a8a] shrink-0">本地解密库数量</span>
-              <span class="font-medium text-[#333]">{{ accountInfo?.database_count ?? '—' }}</span>
+              <span class="account-dialog-muted shrink-0">本地解密库数量</span>
+              <span class="account-dialog-title font-medium">{{ accountInfo?.database_count ?? '—' }}</span>
             </div>
             <div class="flex items-start justify-between gap-3">
-              <span class="text-[#8a8a8a] shrink-0">数据目录</span>
-              <span class="break-all text-right text-[#444]">{{ accountDataPath }}</span>
+              <span class="account-dialog-muted shrink-0">数据目录</span>
+              <span class="account-dialog-secondary break-all text-right">{{ accountDataPath }}</span>
             </div>
             <div class="flex items-start justify-between gap-3">
-              <span class="text-[#8a8a8a] shrink-0">最近会话库更新时间</span>
-              <span class="text-[#444]">{{ sessionUpdatedAtText }}</span>
+              <span class="account-dialog-muted shrink-0">最近会话库更新时间</span>
+              <span class="account-dialog-secondary">{{ sessionUpdatedAtText }}</span>
             </div>
           </div>
         </template>
 
-        <div class="rounded-[8px] border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] leading-relaxed text-amber-900">
+        <div class="account-dialog-notice rounded-[14px] px-3 py-2 text-[12px] leading-relaxed">
           仅删除本项目中的该账号解析数据和缓存，不会删除微信客户端中的任何聊天内容或账号数据。
         </div>
 
         <button
           type="button"
-          class="w-full rounded-[8px] border border-red-200 bg-red-50 px-3 py-2 text-[12px] font-medium text-red-700 transition hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50"
+          class="account-dialog-danger-btn w-full rounded-[14px] px-3 py-2 text-[12px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50"
           :disabled="!selectedAccount || accountDeleteLoading"
           @click="deleteCurrentAccountData"
         >
           {{ accountDeleteLoading ? '删除中...' : '删除当前账号的项目数据' }}
         </button>
-        <div class="text-[11px] text-[#8a8a8a]">删除成功后将自动返回引导页。</div>
+        <div class="account-dialog-muted text-[11px]">删除成功后将自动返回引导页。</div>
 
         <ErrorNotice v-if="accountInfoError" :message="accountInfoError" compact class="text-[11px] text-red-600" />
         <ErrorNotice v-if="accountDeleteError" :message="accountDeleteError" compact class="text-[11px] text-red-600" />
@@ -516,17 +231,27 @@
     </div>
   </div>
 
-  <GlobalExportDialog v-if="showGlobalExportEntry" :open="exportDialogOpen" @close="closeExportDialog" />
+  <GlobalExportDialog v-if="!!exportMode" :open="!!exportMode" :queue-only="exportMode === 'jobs'" @close="closeExportDialog" />
 
 </template>
 
 <script setup>
+import { appConfirm } from '~/composables/useAppDialog'
 import { storeToRefs } from 'pinia'
-import { Bot, FolderOpen, History, ListChecks, Search } from '@lucide/vue'
+import { ArrowDown, ArrowUp, Ellipsis, Eye, EyeOff, Minus, Plus, Settings, SlidersHorizontal, X } from '@lucide/vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { SIDEBAR_KEY, sidebarFeatures, featureById, defaultPins, readPins } from '~/lib/sidebar-layout'
 import { buildAccountAvatarUrl } from '~/lib/account-avatar'
+import { prefetchSettingsDialog } from '~/composables/useSettingsDialog'
+import { useSearchVisit } from '~/composables/useSearchVisit'
 import { useChatAccountsStore } from '~/stores/chatAccounts'
 import { usePrivacyStore } from '~/stores/privacy'
 import { useThemeStore } from '~/stores/theme'
+import { isImeComposing } from '~/utils/ime'
+import { hasBlockingModal, SIDEBAR_HIGHER_MODAL_SELECTOR } from '~/utils/modal'
+import { defineNamedAsyncComponent } from '~/utils/asyncComponent'
+
+const GlobalExportDialog = defineNamedAsyncComponent('GlobalExportDialog', () => import('~/components/GlobalExportDialog.vue'))
 
 const route = useRoute()
 
@@ -541,24 +266,13 @@ const privacyStore = usePrivacyStore()
 const { privacyMode } = storeToRefs(privacyStore)
 
 const themeStore = useThemeStore()
-themeStore.init()
-
-// 主题存在 localStorage 里，服务端渲染时无从得知，而 Vue 不会修正 hydration
-// 的属性不一致 —— 直接绑 isDark 的话，深色下这里会一直挂着「切换深色模式」。
-// 挂载后再给标题，避免服务端先写死一个反的值。
-const themeMounted = ref(false)
-onMounted(() => { themeMounted.value = true })
-const themeToggleTitle = computed(() => {
-  if (!themeMounted.value) return '切换深色/浅色模式'
-  return themeStore.isDark ? '切换浅色模式' : '切换深色模式'
-})
 
 const { open: settingsDialogOpen, openDialog: openSettingsDialog } = useSettingsDialog()
 const { getChatAccountInfo, deleteChatAccount } = useApi()
+const { visit: searchVisit, clear: clearSearchVisit } = useSearchVisit()
 
-const showGlobalExportEntry = true
 const accountDialogOpen = ref(false)
-const exportDialogOpen = ref(false)
+const exportMode = ref('')
 const accountInfoLoading = ref(false)
 const accountInfoError = ref('')
 const accountInfo = ref(null)
@@ -625,6 +339,8 @@ const switchableAccountItems = computed(() => {
         active: account === normalizeAccountName(selectedAccount.value),
         displayName: accountDisplayName(account, info),
         avatarUrl: accountAvatarUrl(account, info),
+        dbKeyPresent: info?.dbKeyPresent === true,
+        imageKeyPresent: info?.imageKeyPresent === true,
       }
     })
 })
@@ -647,26 +363,42 @@ const sessionUpdatedAtText = computed(() => {
   }
 })
 
+let accountInfoRequest = null
+const cancelAccountInfoLoad = () => {
+  accountInfoRequest?.abort()
+  accountInfoRequest = null
+  accountInfoLoading.value = false
+}
+
 const loadAccountInfo = async () => {
-  accountInfoLoading.value = true
+  cancelAccountInfoLoad()
   accountInfoError.value = ''
   const account = String(selectedAccount.value || '').trim()
   if (!account) {
     accountInfo.value = null
-    accountInfoLoading.value = false
     return
   }
+  const request = new AbortController()
+  accountInfoRequest = request
+  accountInfoLoading.value = true
+  const current = () => accountInfoRequest === request && account === String(selectedAccount.value || '').trim()
   try {
-    const res = await getChatAccountInfo({ account })
+    const res = await getChatAccountInfo({ account, signal: request.signal })
+    if (!current()) return
     if (res?.status !== 'success') {
       throw new Error(res?.message || '读取账号信息失败：接口未返回成功状态')
     }
+    if (res.account !== account) throw new Error('账号详情与当前账号不一致')
     accountInfo.value = res
   } catch (error) {
+    if (!current()) return
     accountInfo.value = null
     accountInfoError.value = error?.message || '读取账号信息失败'
   } finally {
-    accountInfoLoading.value = false
+    if (accountInfoRequest === request) {
+      accountInfoRequest = null
+      accountInfoLoading.value = false
+    }
   }
 }
 
@@ -676,34 +408,143 @@ const openAccountDialog = async () => {
   await loadAccountInfo()
 }
 
-const openExportDialog = () => {
-  exportDialogOpen.value = true
-}
-
 const closeAccountDialog = () => {
   if (accountDeleteLoading.value) return
+  cancelAccountInfoLoad()
   accountDialogOpen.value = false
 }
 
 const closeExportDialog = () => {
-  exportDialogOpen.value = false
+  exportMode.value = ''
 }
 
-watch(selectedAccount, () => {
-  if (!accountDialogOpen.value) return
-  void loadAccountInfo()
+watch(() => searchVisit.value?.returning, returning => {
+  const trip = searchVisit.value
+  if (!returning || trip?.view !== 'export-missing' || trip.data?.source !== 'jobs') return
+  if (trip.account !== selectedAccount.value) {
+    clearSearchVisit()
+    return
+  }
+  exportMode.value = 'jobs'
 })
 
-onMounted(async () => {
-  await chatAccounts.ensureLoaded()
-  if (process.client && typeof window !== 'undefined') {
-    window.addEventListener('keydown', onWindowKeydown)
+watch(selectedAccount, () => {
+  accountInfo.value = null
+  if (!accountDialogOpen.value) return
+  void loadAccountInfo()
+}, { flush: 'sync' })
+
+const railPinsRef = ref(null)
+const lensTop = ref(0)
+const lensHeight = ref(52)
+const lensVisible = ref(false)
+const prefersReducedMotion = ref(false)
+let railResizeObserver = null
+let removeReducedMotionListener = null
+
+const isReducedMotion = computed(() => prefersReducedMotion.value || Boolean(themeStore?.reducedMotion))
+
+const lensStyle = computed(() => ({
+  transform: `translateY(${lensTop.value}px) scale(1.02)`,
+  height: `${lensHeight.value}px`,
+  opacity: lensVisible.value ? '1' : '0',
+}))
+
+const updateLensPosition = () => {
+  const container = railPinsRef.value
+  if (!container) {
+    lensVisible.value = false
+    return
   }
+  const activeEl = container.querySelector('.sidebar-rail-action[aria-current="page"]')
+  if (!activeEl) {
+    lensVisible.value = false
+    return
+  }
+  lensTop.value = Number(activeEl.offsetTop) || 0
+  const measuredHeight = Number(activeEl.offsetHeight) || 0
+  lensHeight.value = measuredHeight > 0 ? measuredHeight : 52
+  lensVisible.value = true
+}
+
+const observeRailPins = () => {
+  if (!railResizeObserver) return
+  railResizeObserver.disconnect()
+  const container = railPinsRef.value
+  if (!container) return
+  railResizeObserver.observe(container)
+  for (const child of container.children) {
+    if (child.classList?.contains('nav-liquid-lens')) continue
+    railResizeObserver.observe(child)
+  }
+}
+
+let unmounted = false
+
+const syncLens = async () => {
+  await nextTick()
+  if (unmounted) return
+  observeRailPins()
+  updateLensPosition()
+}
+
+const bindReducedMotion = () => {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    prefersReducedMotion.value = false
+    return
+  }
+  let mql
+  try {
+    mql = window.matchMedia('(prefers-reduced-motion: reduce)')
+  } catch {
+    prefersReducedMotion.value = false
+    return
+  }
+  if (!mql) return
+  prefersReducedMotion.value = Boolean(mql.matches)
+  const handler = (event) => {
+    prefersReducedMotion.value = Boolean(event?.matches ?? mql.matches)
+  }
+  if (typeof mql.addEventListener === 'function') {
+    mql.addEventListener('change', handler)
+    removeReducedMotionListener = () => {
+      try { mql.removeEventListener('change', handler) } catch {}
+    }
+  } else if (typeof mql.addListener === 'function') {
+    mql.addListener(handler)
+    removeReducedMotionListener = () => {
+      try { mql.removeListener(handler) } catch {}
+    }
+  }
+}
+
+onMounted(async () => {
+  loadPins()
+  bindReducedMotion()
+  if (typeof ResizeObserver === 'function') {
+    railResizeObserver = new ResizeObserver(() => {
+      updateLensPosition()
+    })
+  }
+  if (process.client && typeof window !== 'undefined') {
+    document.addEventListener('keydown', onWindowKeydown)
+    window.addEventListener('resize', updateLensPosition)
+  }
+  void syncLens()
+  await chatAccounts.ensureLoaded()
+  if (unmounted) return
 })
 
 onBeforeUnmount(() => {
+  unmounted = true
+  cancelAccountInfoLoad()
+  railResizeObserver?.disconnect()
+  railResizeObserver = null
+  removeReducedMotionListener?.()
+  removeReducedMotionListener = null
   if (!process.client || typeof window === 'undefined') return
-  window.removeEventListener('keydown', onWindowKeydown)
+  document.removeEventListener('keydown', onWindowKeydown)
+  window.removeEventListener('resize', updateLensPosition)
 })
 
 const apiBase = useApiBase()
@@ -729,63 +570,107 @@ const selectAccountFromDialog = async (account) => {
   if (!next || accountDeleteLoading.value) return
   if (next === normalizeAccountName(selectedAccount.value)) return
 
-  accountInfoError.value = ''
   accountDeleteError.value = ''
-  accountInfo.value = null
   chatAccounts.setSelectedAccount(next)
 }
 
-const isChatRoute = computed(() => route.path?.startsWith('/chat'))
-const isLibraryRoute = computed(() => route.path === '/library')
-const isSearchRoute = computed(() => route.path === '/search')
-const isMattersRoute = computed(() => route.path === '/matters')
-const isTimeMachineRoute = computed(() => route.path === '/time-machine')
-const goLibrary = async () => { await navigateTo('/library') }
-const goMatters = async () => { await navigateTo('/matters') }
-const goTimeMachine = async () => { await navigateTo('/time-machine') }
-const isAgentRoute = computed(() => route.path === '/agent' || route.path?.startsWith('/agent/'))
-const isSnsRoute = computed(() => route.path?.startsWith('/sns'))
-const isFavoritesRoute = computed(() => route.path?.startsWith('/favorites'))
-const isContactsRoute = computed(() => route.path?.startsWith('/contacts'))
-const isBizRoute = computed(() => route.path?.startsWith('/biz')) // 新增
-const isMiniProgramsRoute = computed(() => route.path?.startsWith('/mini-programs'))
-const isFinderRoute = computed(() => route.path?.startsWith('/finder'))
-const isPaymentsRoute = computed(() => route.path?.startsWith('/payments'))
-const isWrappedRoute = computed(() => route.path?.startsWith('/wrapped'))
+const menu = ref(null)
+const pins = ref([]), draft = ref([])
+const editing = ref(false), resetRequested = ref(false)
+const readError = ref(''), saveError = ref('')
+const pinned = computed(() => pins.value.map(id => featureById.get(id)))
+const sections = computed(() => {
+  const ids = editing.value ? draft.value : pins.value
+  const groups = new Map()
+  for (const item of sidebarFeatures) {
+    if (ids.includes(item.id)) continue
+    if (!groups.has(item.group)) groups.set(item.group, [])
+    groups.get(item.group).push(item)
+  }
+  return groups
+})
 
-const goChat = async () => { await navigateTo('/chat') }
-const goAgent = async () => { await navigateTo('/agent') }
-const goSns = async () => { await navigateTo('/sns') }
-const goFavorites = async () => { await navigateTo('/favorites') }
-const goContacts = async () => { await navigateTo('/contacts') }
-const goBiz = async () => { await navigateTo('/biz') }
-const goMiniPrograms = async () => { await navigateTo('/mini-programs') }
-const goFinder = async () => { await navigateTo('/finder') }
-const goPayments = async () => { await navigateTo('/payments') }
-const goWrapped = async () => { await navigateTo('/wrapped') }
-const goGuide = async () => { await navigateTo('/') }
-const goSettings = () => { openSettingsDialog() }
+function loadPins() {
+  try {
+    pins.value = readPins()
+    readError.value = ''
+  } catch (error) { readError.value = error.message }
+}
+function showMore() {
+  editing.value = false
+  saveError.value = ''
+  menu.value.showModal()
+}
+async function editPins() {
+  draft.value = [...pins.value]
+  resetRequested.value = false
+  editing.value = true
+  await nextTick()
+  menu.value.querySelector('.rail-options').scrollTop = 0
+  menu.value.querySelector('footer button').focus({ preventScroll: true })
+}
+function move(index, delta) {
+  const [id] = draft.value.splice(index, 1)
+  draft.value.splice(index + delta, 0, id)
+}
+function restoreDefaults() {
+  resetRequested.value = true
+  draft.value = [...defaultPins]
+}
+function savePins() {
+  try {
+    localStorage.setItem(SIDEBAR_KEY, JSON.stringify(draft.value))
+    pins.value = [...draft.value]
+    readError.value = ''
+    menu.value.close()
+  } catch (error) { saveError.value = error.message }
+}
+function isCurrent(item) {
+  const path = route.path.replace(/\/$/, '')
+  if (path === '/search') return item.id === 'files' && route.query.view === 'attachments'
+  return item.path && (path === item.path || path.startsWith(item.path + '/'))
+}
+function activate(item) {
+  if (menu.value.open) menu.value.close()
+  if (item.path) return navigateTo(item.path)
+  if (item.id === 'backup') return openSettingsDialog('data-backup')
+  exportMode.value = item.id
+}
 
 const onWindowKeydown = (event) => {
-  if (event?.key !== 'Escape') return
-  if (exportDialogOpen.value) {
-    return
-  }
-  event.preventDefault()
+  if (event?.key !== 'Escape' || event.defaultPrevented || isImeComposing(event)) return
   if (accountDialogOpen.value) {
+    if (hasBlockingModal(SIDEBAR_HIGHER_MODAL_SELECTOR)) return
+    event.preventDefault()
+    event.stopPropagation()
     closeAccountDialog()
   }
 }
 
+watch(
+  () => [route.path, route.query?.view, pins.value.join(','), readError.value],
+  () => {
+    void syncLens()
+  },
+  { flush: 'post' },
+)
+
 const deleteCurrentAccountData = async () => {
   const account = String(selectedAccount.value || '').trim()
-  if (!account || accountDeleteLoading.value) return
+  if (!account || accountDeleteLoading.value || deleteCurrentAccountData._confirming) return
 
   if (process.client && typeof window !== 'undefined') {
-    const confirmed = window.confirm(
-      '将删除当前账号在本项目中的数据（解析缓存、导出缓存等），不会删除微信客户端内容。确认删除吗？'
-    )
-    if (!confirmed) return
+    deleteCurrentAccountData._confirming = true
+    let confirmed = false
+    try {
+      confirmed = await appConfirm(
+        '将删除当前账号在本项目中的数据（解析缓存、导出缓存等），不会删除微信客户端内容。确认删除吗？',
+        { danger: true }
+      )
+    } finally {
+      deleteCurrentAccountData._confirming = false
+    }
+    if (!confirmed || String(selectedAccount.value || '').trim() !== account || accountDeleteLoading.value) return
   }
 
   accountDeleteLoading.value = true
@@ -796,6 +681,7 @@ const deleteCurrentAccountData = async () => {
       throw new Error(result?.message || '删除账号数据失败：接口未返回成功状态')
     }
 
+    cancelAccountInfoLoad()
     accountDialogOpen.value = false
     await chatAccounts.ensureLoaded({ force: true })
     await navigateTo('/')
@@ -810,68 +696,314 @@ const deleteCurrentAccountData = async () => {
 
 <style scoped>
 .sidebar-rail {
-  width: var(--sidebar-rail-width, 68px);
-  min-width: var(--sidebar-rail-width, 68px);
-  max-width: var(--sidebar-rail-width, 68px);
-  background-color: var(--sidebar-rail-bg);
-  border-color: var(--sidebar-rail-border);
+  --sidebar-rail-width: 84px;
+  flex: 0 0 var(--sidebar-rail-width);
+  width: var(--sidebar-rail-width);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin: 10px 0 10px 10px;
+  padding: 12px 8px;
+  border-radius: 20px;
+  color: var(--sidebar-rail-icon-color);
+}
+.sidebar-rail button { cursor: pointer; border-radius: 14px; }
+.sidebar-rail button:focus-visible { outline: 2px solid var(--chat-focus-ring); outline-offset: -2px; }
+.sidebar-rail button:disabled { opacity: 0.35; cursor: default; }
+
+.sidebar-account-button {
+  position: relative;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  width: 100%;
+  padding: 4px 2px;
+  margin-bottom: 10px;
+  text-align: center;
+  transition: background 0.2s ease, transform 0.2s ease;
+}
+.sidebar-account-button:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+html[data-theme='dark'] .sidebar-account-button:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+.rail-avatar {
+  width: 40px;
+  height: 40px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 13px;
+  background: linear-gradient(140deg, #279972, #12523d);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 5px 14px rgba(16, 94, 68, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+}
+.rail-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.rail-identity { width: 100%; min-width: 0; }
+.rail-identity strong {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--txt-1, var(--app-text-primary));
+}
+
+.rail-pins {
+  position: relative;
+  z-index: 10;
+  width: 100%;
   overflow-y: auto;
-  scrollbar-width: none;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
-.sidebar-rail::-webkit-scrollbar {
-  display: none;
+.nav-liquid-lens {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  border-radius: 15px;
+  pointer-events: none;
+  z-index: 2;
+  transition:
+    transform 0.36s cubic-bezier(0.32, 1.28, 0.54, 1),
+    height 0.28s cubic-bezier(0.32, 1.28, 0.54, 1),
+    opacity 0.2s ease,
+    background 0.16s ease,
+    box-shadow 0.16s ease;
+}
+.nav-liquid-lens.is-reduced-motion {
+  transition: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .nav-liquid-lens {
+    transition: none;
+  }
+}
+.nav-lens-bar {
+  position: absolute;
+  left: 4px;
+  top: 14px;
+  bottom: 14px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--accent, var(--sidebar-rail-icon-active-color));
+  box-shadow: 0 0 8px rgba(20, 168, 108, 0.55);
+  z-index: 2;
 }
 
-.sidebar-rail-content {
-  min-height: 100%;
-}
-
-.sidebar-account {
-  margin-bottom: 8px;
+.rail-tools {
+  position: relative;
+  z-index: 10;
+  flex: none;
+  width: 100%;
+  padding-top: 8px;
+  margin-top: 6px;
+  border-top: 1px solid var(--hairline, var(--sidebar-rail-border));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .sidebar-rail-action {
-  flex-shrink: 0;
+  position: relative;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 52px;
+  gap: 2px;
+  margin: 0;
+  padding: 6px 4px;
+  border-radius: 15px;
+  text-align: center;
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--txt-2, var(--sidebar-rail-icon-color));
+  opacity: 0.74;
+  transition: color 0.2s ease, opacity 0.2s ease, transform 0.2s ease, background 0.2s ease;
 }
-
-.sidebar-rail-plate {
-  transition: background-color 0.15s ease, transform 0.15s ease;
+.rail-tools .sidebar-rail-action {
+  min-height: 44px;
+  border-radius: 12px;
 }
-
-.sidebar-rail-action:hover .sidebar-rail-plate {
-  background-color: var(--sidebar-rail-hover);
+.sidebar-rail-action svg { flex: none; }
+.sidebar-rail-action span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-
-.sidebar-rail-action:active .sidebar-rail-plate {
-  transform: scale(0.95);
+.sidebar-rail-action:hover:not([aria-current='page']) {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.24);
 }
-
-.sidebar-rail-action .sidebar-rail-plate-active,
-.sidebar-rail-action:hover .sidebar-rail-plate-active {
-  background-color: var(--sidebar-rail-active-bg);
+html[data-theme='dark'] .sidebar-rail-action:hover:not([aria-current='page']) {
+  background: rgba(255, 255, 255, 0.06);
 }
-
-.sidebar-rail-action:focus-visible,
-.sidebar-account-button:focus-visible {
-  outline: 2px solid var(--sidebar-rail-icon-color);
-  outline-offset: -3px;
-  border-radius: 14px;
-}
-
-.sidebar-rail-icon {
-  color: var(--sidebar-rail-icon-color);
-  transition: color 0.15s ease;
-}
-
-.sidebar-rail-icon-active {
+.sidebar-rail-action:is([aria-current=page],[aria-pressed=true],[aria-expanded=true]) {
+  background: var(--sidebar-rail-active-bg);
   color: var(--sidebar-rail-icon-active-color);
+  opacity: 1;
+  font-weight: 600;
+}
+.rail-pins .sidebar-rail-action[aria-current='page'] {
+  background: transparent;
+  transform: translateY(-0.5px);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .sidebar-rail-plate,
-  .sidebar-rail-icon {
-    transition: none;
+.rail-menu {
+  margin: auto auto 14px calc(var(--sidebar-rail-width, 84px) + 18px);
+  width: min(410px, calc(100vw - var(--sidebar-rail-width, 84px) - 32px));
+  max-height: calc(100dvh - 64px);
+  background: var(--modal-bg, var(--app-surface-bg));
+  color: var(--txt-1, var(--app-text-primary));
+  border: 1px solid var(--island-border, var(--app-border));
+  border-radius: 22px;
+  padding: 0;
+  box-shadow: 0 24px 64px rgba(10, 42, 34, 0.22), inset 0 1.5px 0 var(--rim-top, rgba(255, 255, 255, 0.8));
+}
+.rail-menu::backdrop {
+  background: var(--modal-backdrop, rgba(12, 30, 24, 0.34));
+}
+html[data-theme='dark'] .rail-menu {
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.52), inset 0 1.5px 0 var(--rim-top, rgba(255, 255, 255, 0.18));
+}
+.rail-dialog { display: flex; flex-direction: column; max-height: calc(100dvh - 68px); font-size: 13px; }
+.rail-dialog header, .rail-dialog footer, .rail-dialog li, .rail-dialog button { display: flex; align-items: center; gap: 8px; }
+.rail-dialog header, .rail-dialog footer { flex: none; padding: 12px 16px; }
+.rail-dialog header, .rail-dialog li { border-bottom: 1px solid var(--hairline, var(--app-border)); }
+.rail-dialog h2 { flex: 1; font-size: 15px; font-weight: 600; color: var(--txt-1, var(--app-text-primary)); }
+.rail-dialog h3 { font-size: 12px; margin: 12px 8px 6px; color: var(--txt-3, var(--app-text-secondary)); font-weight: 600; }
+.rail-dialog button { padding: 7px 10px; border-radius: 12px; color: var(--txt-1, var(--app-text-primary)); transition: background 0.16s ease, color 0.16s ease; }
+.rail-dialog button:not(:disabled):not(.key-glass):not(.key-send):hover { background: var(--accent-soft, rgba(18, 158, 104, 0.12)); }
+.rail-edit {
+  color: var(--accent, var(--chat-accent));
+  font-size: 12px;
+  font-weight: 600;
+  border-radius: 999px;
+  padding: 5px 11px;
+}
+.rail-close-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 999px;
+  color: var(--txt-2, var(--app-text-secondary));
+}
+.rail-reset-btn {
+  color: var(--accent, var(--chat-accent));
+  font-size: 13px;
+  font-weight: 500;
+}
+.rail-cancel-btn {
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-size: 13px;
+}
+.rail-options { padding: 0 12px 14px; overflow-y: auto; overscroll-behavior: contain; min-height: 0; }
+.rail-options p { font-size: 12px; margin: 12px 8px; color: var(--txt-2, var(--app-text-secondary)); }
+.rail-options li { padding: 5px 4px 5px 8px; }
+.rail-options li span { flex: 1; }
+.rail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+.rail-grid button { text-align: left; }
+.rail-grid button[aria-current='page'] { color: var(--accent, var(--sidebar-rail-icon-active-color)); font-weight: 600; }
+.rail-grid button svg:last-child:not(:first-child) { margin-left: auto; }
+.rail-dialog footer { border-top: 1px solid var(--hairline, var(--app-border)); }
+.rail-dialog footer button:first-child { margin-right: auto; }
+.rail-dialog .rail-save,
+.rail-dialog .rail-save:not(:disabled):hover {
+  color: #ffffff;
+  border-radius: 999px;
+  padding: 6px 18px;
+  font-weight: 600;
+}
+.sidebar-rail [role=alert] { color: var(--danger-color, #b91c1c); padding: 6px; overflow-wrap: anywhere; font-size: 11px; position: relative; z-index: 4; }
+.rail-pins [role=alert] button { display: block; margin-top: 6px; text-decoration: underline; }
+
+.account-info-dialog-panel {
+  color: var(--txt-1, var(--app-text-primary));
+}
+.account-dialog-header {
+  border-bottom: 1px solid var(--hairline, var(--app-border));
+}
+.account-dialog-title { color: var(--txt-1, var(--app-text-primary)); }
+.account-dialog-section-label,
+.account-dialog-secondary { color: var(--txt-2, var(--app-text-secondary)); }
+.account-dialog-muted { color: var(--txt-3, var(--app-text-muted)); }
+.account-dialog-close { color: var(--txt-2, var(--app-text-secondary)); }
+.account-dialog-accent-btn { color: var(--accent, var(--chat-accent)); }
+.account-dialog-accent-btn:hover { opacity: 0.82; }
+.account-avatar-fallback {
+  background: linear-gradient(140deg, #279972, #12523d);
+}
+.account-switch-row--idle {
+  border: 1px solid transparent;
+  background: transparent;
+}
+.account-switch-row--idle:hover {
+  background: rgba(255, 255, 255, 0.34);
+  border-color: var(--island-border, var(--app-border));
+}
+html[data-theme='dark'] .account-switch-row--idle:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+.account-key-badge {
+  background: var(--accent-soft, rgba(18, 158, 104, 0.14));
+  color: var(--accent, var(--chat-accent));
+}
+.account-dialog-notice {
+  border: 1px solid rgba(217, 119, 6, 0.28);
+  background: rgba(254, 243, 199, 0.65);
+  color: #78350f;
+}
+html[data-theme='dark'] .account-dialog-notice {
+  border-color: rgba(245, 158, 11, 0.32);
+  background: rgba(120, 53, 15, 0.28);
+  color: #fde68a;
+}
+.account-dialog-danger-btn {
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  background: rgba(254, 226, 226, 0.72);
+  color: #b91c1c;
+}
+.account-dialog-danger-btn:hover:not(:disabled) {
+  background: rgba(254, 202, 202, 0.88);
+}
+html[data-theme='dark'] .account-dialog-danger-btn {
+  border-color: rgba(248, 113, 113, 0.32);
+  background: rgba(127, 29, 29, 0.34);
+  color: #fca5a5;
+}
+html[data-theme='dark'] .account-dialog-danger-btn:hover:not(:disabled) {
+  background: rgba(153, 27, 27, 0.48);
+}
+
+@media (max-width: 640px) {
+  .sidebar-rail {
+    --sidebar-rail-width: 72px;
+    margin: 6px 0 6px 6px;
+    padding: 10px 6px;
   }
+  .rail-menu { margin: auto; width: calc(100vw - 24px); }
+  .rail-identity { display: none; }
 }
 </style>

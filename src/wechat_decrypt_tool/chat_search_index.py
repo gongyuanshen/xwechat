@@ -1,18 +1,21 @@
 from .snapshot_registry import (
     resolve_account_database_dir, snapshot_cache_dir, start_snapshot_thread,
-    _check_ancestors, _generation_account, _validate_generation, SnapshotRegistryError,
+    _check_ancestors, _generation_account, _GENERATION_NAME, _reject_link, _validate_generation, SnapshotRegistryError,
 )
+from .snapshot_retention import snapshot_file_inventory
 from contextlib import closing
 import os
 import hashlib
 import json
 import sqlite3
+import stat
 import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
 
 from .account_identity import account_identity_candidates, resolve_account_self_rowid
+from .app_paths import get_output_dir
 from .anti_revoke import (
     format_revoked_message_as_chat_item,
     get_all_revoked_messages,
@@ -22,6 +25,7 @@ from .anti_revoke import (
 from .chat_helpers import (
     _decode_sqlite_text,
     _decode_message_content,
+    _extract_at_usernames_from_source,
     _quote_ident,
     _resolve_msg_table_name_by_map,
     _row_to_search_hit,
@@ -31,18 +35,29 @@ from .chat_helpers import (
     _resource_lookup_chat_id,
 )
 from .logging_config import get_logger
+from .sqlite_diagnostics import open_sqlite_readonly
 from .account_identity import resolve_account_username
 from .data_source import normalize_data_source
 
 logger = get_logger(__name__)
 
-_SCHEMA_VERSION = 6
+_SCHEMA_VERSION = 7
 _INDEX_DB_NAME = "chat_search_index.db"
 _INDEX_DB_TMP_NAME = "chat_search_index.tmp.db"
 _LEGACY_INDEX_DB_NAME = "message_fts.db"
+CHAT_SEARCH_INDEX_FILES = frozenset(name + suffix for name in (
+    _INDEX_DB_NAME, _INDEX_DB_TMP_NAME, _LEGACY_INDEX_DB_NAME,
+) for suffix in ("", "-wal", "-shm", "-journal"))
 
 _BUILD_LOCK = threading.Lock()
 _BUILD_STATE: dict[str, dict[str, Any]] = {}
+_INDEX_MIGRATION_LOCK = threading.Lock()
+_VOIP_INDEX_NAME = "idx_message_meta_voip_time"
+_VOIP_INDEX_SQL = """
+    CREATE INDEX IF NOT EXISTS idx_message_meta_voip_time
+    ON message_meta(is_hidden, is_official, create_time DESC, sort_seq DESC, local_id DESC)
+    WHERE local_type = 50 AND render_type = 'voip'
+"""
 
 _DEFAULT_INSERT_BATCH_SIZE = 5000
 _COMMIT_EVERY_MESSAGES = 100000
@@ -199,8 +214,8 @@ def _latest_decrypted_source_mtime(account_dir: Path) -> tuple[int, str]:
     paths = [resolve_account_database_dir(account_dir) / "session.db", resolve_account_database_dir(account_dir) / "contact.db"]
     try:
         paths.extend(_iter_message_db_paths(account_dir))
-    except Exception:
-        pass
+    except OSError as exc:
+        logger.warning("Failed to list message DB paths for mtime check (%s): %s", account_dir.name, exc)
 
     latest_mtime_ns = 0
     latest_path = ""
@@ -234,14 +249,16 @@ def _latest_decrypted_source_mtime(account_dir: Path) -> tuple[int, str]:
 def get_chat_search_index_status(account_dir: Path, *, source: Optional[str] = None) -> dict[str, Any]:
     desired_source = _normalize_index_source(source, default="decrypted")
     key = _account_key(account_dir)
-    index_path = get_chat_search_index_db_path(account_dir)
-    inspect = _inspect_index(index_path)
-    meta = _read_meta(index_path)
+    # Read progress before the file probe so completion cannot outrun its evidence.
+    with _BUILD_LOCK:
+        state = dict(_BUILD_STATE.get(key) or {})
+    # A SQLite handle held by a status poll blocks the worker's atomic replace on Windows.
+    with snapshot_file_inventory():
+        index_path = get_chat_search_index_db_path(account_dir)
+        inspect = _inspect_index(index_path)
+        meta = _read_meta(index_path)
+        index_mtime_ns = index_path.stat().st_mtime_ns if inspect["exists"] else 0
     actual_source = _index_meta_source(meta)
-    try:
-        index_mtime_ns = int(index_path.stat().st_mtime_ns)
-    except (FileNotFoundError, OSError):
-        index_mtime_ns = 0
     source_latest_mtime_ns, source_latest_path = _latest_decrypted_source_mtime(account_dir)
     stale_for_source_data = bool(
         inspect.get("ready")
@@ -268,8 +285,6 @@ def get_chat_search_index_status(account_dir: Path, *, source: Optional[str] = N
         and not stale_for_anti_revoke
     )
     up_to_date = bool(ready and not stale_for_source_data)
-    with _BUILD_LOCK:
-        state = dict(_BUILD_STATE.get(key) or {})
     return {
         "status": "success",
         "account": account_dir.name,
@@ -348,6 +363,45 @@ def forget_account_search_index(account_dir: Path) -> None:
                 del _BUILD_STATE[key]
 
 
+def remove_retired_search_index(account_dir: Path, generation_name: str) -> None:
+    """Remove allowlisted search derivatives while the caller owns retirement and inventory exclusion."""
+    if not _GENERATION_NAME.fullmatch(generation_name):
+        raise SnapshotRegistryError(f'Invalid retired search index generation: {generation_name!r}')
+    directory = account_dir / '_snapshot_cache' / generation_name
+    _check_ancestors(directory)
+    try:
+        identity = directory.lstat()
+    except FileNotFoundError:
+        identity = None
+    if identity is not None:
+        _reject_link(directory, identity)
+        if not stat.S_ISDIR(identity.st_mode):
+            raise SnapshotRegistryError(f'Expected a retired generation index directory: {directory}')
+        targets = []
+        for name in sorted(CHAT_SEARCH_INDEX_FILES):
+            path = directory / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            _reject_link(path, info)
+            if not stat.S_ISREG(info.st_mode):
+                raise SnapshotRegistryError(f'Retired search index is not a regular file: {path}')
+            targets.append((path, info))
+        for path, info in targets:
+            _check_ancestors(path)
+            if not os.path.samestat(identity, directory.lstat()) or not os.path.samestat(info, path.lstat()):
+                raise SnapshotRegistryError(f'Retired search index path changed: {path}')
+            path.unlink()
+        if not any(directory.iterdir()):
+            _check_ancestors(directory)
+            if not os.path.samestat(identity, directory.lstat()):
+                raise SnapshotRegistryError(f'Retired index directory changed: {directory}')
+            directory.rmdir()
+    with _BUILD_LOCK:
+        _BUILD_STATE.pop(str(directory), None)
+
+
 def _snapshot_index_sources(account_dir: Path, db_paths: list[Path], sessions: dict,
                             anti_revoke_signature: str) -> dict | None:
     """Reuse only verified generations, proving both captured and decrypted bytes."""
@@ -390,11 +444,27 @@ def _reuse_snapshot_index(account_dir: Path, tmp_path: Path, sources: dict | Non
     """Copy a compatible index privately; no prior generation becomes current/ready."""
     if rebuild or sources is None:
         return set()
-    candidates = list((account_dir / '_snapshot_cache').glob(f'generation-*/{_INDEX_DB_NAME}'))
-    candidates.sort(key=lambda path: path.stat().st_mtime_ns, reverse=True)
-    for path in candidates:
+    cache = account_dir / '_snapshot_cache'
+    snapshots = get_output_dir().absolute() / 'verified_snapshots'
+    _check_ancestors(cache)
+    _check_ancestors(snapshots)
+    candidates = []
+    for path in cache.glob(f'generation-*/{_INDEX_DB_NAME}'):
+        if not _GENERATION_NAME.fullmatch(path.parent.name):
+            continue
+        generation = snapshots / path.parent.name
+        try:
+            info = generation.lstat()
+        except FileNotFoundError:
+            # Detached or orphaned index files can remain after a sharing conflict.
+            continue
+        _reject_link(generation, info)
+        if not stat.S_ISDIR(info.st_mode):
+            raise SnapshotRegistryError(f'Index donor generation is not a directory: {generation}')
         _check_ancestors(path)
-        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as previous:
+        candidates.append((path.lstat().st_mtime_ns, path))
+    for _, path in sorted(candidates, reverse=True):
+        with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as previous:
             previous.execute('BEGIN')
             meta = dict(previous.execute('SELECT key,value FROM meta'))
             if (meta.get('schema_version') != str(_SCHEMA_VERSION) or meta.get('source') != 'decrypted'
@@ -417,6 +487,7 @@ def _reuse_snapshot_index(account_dir: Path, tmp_path: Path, sources: dict | Non
                 expected_tokens = int(meta['single_char_token_count'])
             except (KeyError, ValueError) as exc:
                 raise sqlite3.DatabaseError(f"Cannot reuse incomplete chat search index {path}: invalid stored counts") from exc
+            previous.execute('SELECT is_sent, mentions_self FROM message_meta LIMIT 0')
             fts_count = previous.execute('SELECT count(*) FROM message_fts').fetchone()[0]
             meta_count = previous.execute('SELECT count(*) FROM message_meta').fetchone()[0]
             token_count, invalid_tokens = previous.execute(
@@ -451,21 +522,20 @@ def _sqlite_table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]
     return columns
 
 
-def _load_session_table_targets(account_dir: Path) -> dict[str, dict[str, Any]]:
+def _load_session_table_targets(account_dir: Path, *, required: bool = False) -> dict[str, dict[str, Any]]:
     session_db_path = resolve_account_database_dir(account_dir) / "session.db"
-    if not session_db_path.exists():
+    if not required and not session_db_path.exists():
         return {}
 
-    conn = sqlite3.connect(str(session_db_path))
-    conn.row_factory = sqlite3.Row
-    try:
-        columns = _sqlite_table_columns(conn, "SessionTable")
+    with closing(open_sqlite_readonly(session_db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        columns = {row["name"].lower() for row in conn.execute("PRAGMA table_info(SessionTable)")}
         if "username" not in columns:
+            if required:
+                raise ValueError("session.db is missing SessionTable.username")
             return {}
         hidden_expr = "is_hidden" if "is_hidden" in columns else "0"
         rows = conn.execute(f"SELECT username, {hidden_expr} AS is_hidden FROM SessionTable").fetchall()
-    finally:
-        conn.close()
 
     out: dict[str, dict[str, Any]] = {}
     for r in rows:
@@ -599,8 +669,8 @@ def _init_index_db(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA cache_size=-131072")
     try:
         conn.execute("PRAGMA mmap_size=268435456")
-    except Exception:
-        pass
+    except sqlite3.Error as exc:
+        logger.debug("SQLite PRAGMA mmap_size unsupported during index build: %s", exc)
 
     conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     conn.execute(
@@ -640,7 +710,9 @@ def _init_index_db(conn: sqlite3.Connection) -> None:
             table_name TEXT NOT NULL,
             sender_username TEXT NOT NULL,
             is_hidden INTEGER NOT NULL DEFAULT 0,
-            is_official INTEGER NOT NULL DEFAULT 0
+            is_official INTEGER NOT NULL DEFAULT 0,
+            is_sent INTEGER CHECK(is_sent IN (0, 1)),
+            mentions_self INTEGER CHECK(mentions_self IN (0, 1))
         )
         """
     )
@@ -686,6 +758,33 @@ def _create_message_meta_indexes(conn: sqlite3.Connection) -> None:
         ON message_meta(sender_username, create_time DESC, sort_seq DESC, local_id DESC)
         """
     )
+    conn.execute(_VOIP_INDEX_SQL)
+
+
+def ensure_chat_search_voip_index(index_path: Path | str) -> bool:
+    """Losslessly backfill the partial VoIP index on an existing search index DB."""
+    path = Path(index_path)
+    with _INDEX_MIGRATION_LOCK:
+        with snapshot_file_inventory():
+            if not path.exists():
+                return False
+            before = path.stat()
+            with closing(sqlite3.connect(str(path), timeout=30)) as conn:
+                has_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_meta'"
+                ).fetchone()
+                if not has_table:
+                    return False
+                has_index = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                    (_VOIP_INDEX_NAME,),
+                ).fetchone()
+                if has_index:
+                    return False
+                conn.execute(_VOIP_INDEX_SQL)
+                conn.commit()
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            return True
 
 
 def _safe_begin(conn: sqlite3.Connection) -> None:
@@ -771,25 +870,10 @@ def _flush_index_batch(
     meta_rows: list[tuple[Any, ...]] = []
     rowid = int(next_rowid)
     for rec in batch:
-        fts_rows.append((rowid, *rec))
-        meta_rows.append(
-            (
-                rowid,
-                rec[0],   # text
-                rec[1],   # username
-                rec[2],   # render_type
-                rec[3],   # create_time
-                rec[4],   # sort_seq
-                rec[5],   # local_id
-                rec[6],   # server_id
-                rec[7],   # local_type
-                rec[8],   # db_stem
-                rec[9],   # table_name
-                rec[10],  # sender_username
-                rec[11],  # is_hidden
-                rec[12],  # is_official
-            )
-        )
+        # The FTS and metadata tables share all fields before payload_json.
+        *shared, payload, is_sent, mentions_self = rec
+        fts_rows.append((rowid, *shared, payload))
+        meta_rows.append((rowid, *shared, is_sent, mentions_self))
         rowid += 1
 
     conn.executemany(insert_fts_sql, fts_rows)
@@ -804,6 +888,8 @@ def _hit_to_index_payload(hit: dict[str, Any], *, source: str) -> dict[str, Any]
     for key in _INDEX_PAYLOAD_KEYS:
         if key in hit and hit.get(key) is not None:
             payload[key] = hit.get(key)
+    if hit.get("renderType") == "voip" and "voipType" in hit:
+        payload["voipType"] = str(hit.get("voipType") or "")
     payload["source"] = source
     return payload
 
@@ -842,7 +928,9 @@ def _build_worker(account_dir: Path, rebuild: bool, source: str = "decrypted") -
         all_revoked = get_all_revoked_messages(account_dir)
         anti_revoke_signature = _anti_revoke_signature(all_revoked)
         snapshot_sources = _snapshot_index_sources(account_dir, db_paths, sessions, anti_revoke_signature)
-        unchanged_shards = _reuse_snapshot_index(account_dir, tmp_path, snapshot_sources, rebuild)
+        # The current build holds its own lease, not the donor generation's lease.
+        with snapshot_file_inventory():
+            unchanged_shards = _reuse_snapshot_index(account_dir, tmp_path, snapshot_sources, rebuild)
         conn_fts = sqlite3.connect(str(tmp_path))
         conn_fts.isolation_level = None  # manual transaction control (prevents implicit BEGIN)
         resource_conn = None
@@ -862,8 +950,8 @@ def _build_worker(account_dir: Path, rebuild: bool, source: str = "decrypted") -
             insert_meta_sql = (
                 "INSERT INTO message_meta("
                 "rowid, text, username, render_type, create_time, sort_seq, local_id, server_id, local_type, "
-                "db_stem, table_name, sender_username, is_hidden, is_official"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                "db_stem, table_name, sender_username, is_hidden, is_official, is_sent, mentions_self"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             )
 
             batch: list[tuple[Any, ...]] = []
@@ -953,19 +1041,21 @@ def _build_worker(account_dir: Path, rebuild: bool, source: str = "decrypted") -
                         quoted_table = _quote_ident(table_name)
                         columns = {_decode_sqlite_text(column[1]).lower() for column in msg_conn.execute(f'PRAGMA table_info({quoted_table})')}
                         packed_select = 'm.packed_info_data AS packed_info_data, ' if 'packed_info_data' in columns else 'NULL AS packed_info_data, '
+                        source_col = next((name for name in ("source", "msg_source") if name in columns), None)
+                        source_select = f'm.{source_col} AS msg_source, ' if is_group and source_col else 'NULL AS msg_source, '
                         resource_chat_id = _resource_lookup_chat_id(resource_conn, conv_username) if resource_conn is not None else None
 
                         sql_with_join = (
                             "SELECT "
                             "m.local_id, m.server_id, m.local_type, m.sort_seq, m.real_sender_id, m.create_time, "
-                            "m.message_content, m.compress_content, " + packed_select + "n.user_name AS sender_username "
+                            "m.message_content, m.compress_content, " + packed_select + source_select + "n.user_name AS sender_username "
                             f"FROM {quoted_table} m "
                             "LEFT JOIN Name2Id n ON m.real_sender_id = n.rowid"
                         )
                         sql_no_join = (
                             "SELECT "
                             "m.local_id, m.server_id, m.local_type, m.sort_seq, m.real_sender_id, m.create_time, "
-                            "m.message_content, m.compress_content, " + packed_select + "'' AS sender_username "
+                            "m.message_content, m.compress_content, " + packed_select + source_select + "'' AS sender_username "
                             f"FROM {quoted_table} m "
                         )
 
@@ -1032,12 +1122,16 @@ def _build_worker(account_dir: Path, rebuild: bool, source: str = "decrypted") -
                             if hit.get("isRevoked"):
                                 hay_items.insert(0, "【已撤回】")
                             haystack = "\n".join([x for x in hay_items if x.strip()])
-                            if not haystack.strip():
-                                continue
-
+                            # Even a message with no searchable text can be the latest reply.
                             token_text = _to_char_token_text(haystack)
-                            if not token_text:
-                                continue
+                            direction = hit["isSent"] if my_rowid is not None and r["sender_username"] else None
+                            mentioned = None
+                            if is_group and not is_sys and not direction:
+                                targets = _extract_at_usernames_from_source(r["msg_source"], require_structure=True)
+                                if targets is not None:
+                                    mentioned = db_self_username in targets and not any(
+                                        name.lower() == "notify@all" for name in targets
+                                    )
                             _update_single_char_token_stats(token_doc_counts, token_text)
 
                             batch.append(
@@ -1056,6 +1150,7 @@ def _build_worker(account_dir: Path, rebuild: bool, source: str = "decrypted") -
                                     int(sess_info.get("is_hidden") or 0),
                                     int(sess_info.get("is_official") or 0),
                                     _json_dumps_compact(_hit_to_index_payload(hit, source="decrypted")),
+                                    direction, mentioned,
                                 )
                             )
 
@@ -1131,6 +1226,7 @@ def _build_worker(account_dir: Path, rebuild: bool, source: str = "decrypted") -
                         int(sess_info.get("is_hidden") or 0),
                         int(sess_info.get("is_official") or 0),
                         _json_dumps_compact(_hit_to_index_payload(chat_item, source="anti_revoke")),
+                        chat_item.get("isSent"), None,
                     )
                 )
                 if rsid and rsid != "0":
@@ -1208,6 +1304,7 @@ def _build_worker(account_dir: Path, rebuild: bool, source: str = "decrypted") -
             )
             conn_fts.execute('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)',
                              ('single_char_token_count', str(len(token_doc_counts))))
+            conn_fts.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('build_id',?)", (os.urandom(16).hex(),))
             if snapshot_sources is not None:
                 conn_fts.execute('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)',
                                  ('snapshot_sources', json.dumps(snapshot_sources, ensure_ascii=False, sort_keys=True)))
@@ -1217,15 +1314,9 @@ def _build_worker(account_dir: Path, rebuild: bool, source: str = "decrypted") -
                 resource_conn.close()
             conn_fts.close()
 
-        if rebuild or final_path.exists():
-            try:
-                os.replace(str(tmp_path), str(final_path))
-            except Exception:
-                if tmp_path.exists():
-                    tmp_path.unlink()
-                raise
-        else:
-            os.replace(str(tmp_path), str(final_path))
+        # A newer generation may be copying this index on Windows.
+        with snapshot_file_inventory():
+            os.replace(tmp_path, final_path)
 
         duration = max(0.0, time.time() - started)
         _update_build_state(

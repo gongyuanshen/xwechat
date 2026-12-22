@@ -1,6 +1,6 @@
 <template>
   <Teleport to="body">
-    <div v-if="open" class="app-export-backdrop" role="presentation" @keydown.esc="requestClose">
+    <div v-if="open" class="app-export-backdrop" role="presentation" @keydown.esc="onDialogEsc">
       <div class="app-export-backdrop__hit-area" aria-hidden="true" @mousedown="requestClose"></div>
       <section
         class="app-export-modal app-export-modal--compact record-export-dialog"
@@ -187,6 +187,10 @@
 </template>
 
 <script setup>
+import { onBeforeUnmount, onMounted } from 'vue'
+import { isImeComposing } from '~/utils/ime'
+import { hasBlockingModal, TOP_PRIORITY_MODAL_SELECTOR } from '~/utils/modal'
+
 const props = defineProps({
   open: { type: Boolean, default: false },
   dataset: { type: String, required: true },
@@ -265,6 +269,29 @@ const requestClose = () => {
   if (!exporting.value) emit('close')
 }
 
+const onDialogEsc = (event) => {
+  if (event.defaultPrevented || isImeComposing(event) || hasBlockingModal(TOP_PRIORITY_MODAL_SELECTOR)) return
+  event.preventDefault()
+  event.stopPropagation()
+  requestClose()
+}
+
+const onDocumentKeydown = (event) => {
+  if (!props.open || event?.key !== 'Escape' || event.defaultPrevented || isImeComposing(event)) return
+  if (hasBlockingModal(TOP_PRIORITY_MODAL_SELECTOR)) return
+  event.preventDefault()
+  event.stopPropagation()
+  requestClose()
+}
+
+onMounted(() => {
+  if (typeof document !== 'undefined') document.addEventListener('keydown', onDocumentKeydown)
+})
+
+onBeforeUnmount(() => {
+  if (typeof document !== 'undefined') document.removeEventListener('keydown', onDocumentKeydown)
+})
+
 const chooseDirectory = async () => {
   if (!process.client) return
   pickingDirectory.value = true
@@ -326,7 +353,7 @@ watch(() => props.open, (open) => {
   message.value = ''
   status.value = ''
   resetSelection()
-})
+}, { immediate: true })
 
 watch(normalizedTypeOptions, () => {
   if (props.open) resetSelection()

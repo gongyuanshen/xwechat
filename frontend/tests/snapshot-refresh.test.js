@@ -32,7 +32,7 @@ afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
-const setup = (overrides = {}, getDisplayedGeneration) => {
+const setup = (overrides = {}, getDisplayedGeneration, manageWatcher = true) => {
   const api = {
     getSnapshotRefreshStatus: vi.fn(async ({ account }) => status({ account })),
     subscribeSnapshotRefresh: vi.fn(() => ({ close: vi.fn() })),
@@ -44,13 +44,158 @@ const setup = (overrides = {}, getDisplayedGeneration) => {
   const selectedAccount = ref('a'), active = ref(true), onPublished = vi.fn(async () => {})
   let state
   wrapper = mount(defineComponent({ setup() {
-    state = useSnapshotRefresh({ api, selectedAccount, active, onPublished, getDisplayedGeneration })
+    state = useSnapshotRefresh({ api, selectedAccount, active, onPublished, getDisplayedGeneration, manageWatcher })
     return () => h('div')
   } }))
   return { api, selectedAccount, active, onPublished, state }
 }
 
+const desktopLockEvents = () => {
+  let listener
+  const remove = vi.fn(() => { listener = null })
+  vi.stubGlobal('wechatDesktop', { onAppLockChanged: (callback) => { listener = callback; return remove } })
+  return { emit: (locked) => listener(locked), remove }
+}
+
 describe('聊天自动同步', () => {
+  it('迁移时断开同步，维护结束不能代替解锁，也不能重放手动刷新', async () => {
+    const lock = desktopLockEvents()
+    let changing
+    const remove = vi.fn()
+    window.wechatDesktop.onBackendChanging = (fn) => { changing = fn; return remove }
+    const { api, state, selectedAccount } = setup()
+    await flushPromises()
+    const source = api.subscribeSnapshotRefresh.mock.results[0].value
+    changing(true)
+    expect(source.close).toHaveBeenCalledOnce()
+    selectedAccount.value = 'b'
+    await state.refreshOnce()
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(api.getSnapshotRefreshStatus).toHaveBeenCalledTimes(1)
+    lock.emit(true)
+    changing(false)
+    await flushPromises()
+    expect(api.getSnapshotRefreshStatus).toHaveBeenCalledTimes(1)
+    lock.emit(false)
+    await flushPromises()
+    expect(api.getSnapshotRefreshStatus).toHaveBeenCalledTimes(2)
+    expect(api.getSnapshotRefreshStatus.mock.calls.at(-1)[0].account).toBe('b')
+    expect(api.refreshSnapshotOnce).not.toHaveBeenCalled()
+    wrapper.unmount()
+    wrapper = null
+    expect(remove).toHaveBeenCalledOnce()
+  })
+
+  it('应用锁关闭旧推送和只读检查，解锁后只根据新状态恢复', async () => {
+    const lock = desktopLockEvents()
+    const initial = status({ enabled: true, revision: 1, generation: 'g1' })
+    const { api, state, onPublished } = setup({ getSnapshotRefreshStatus: vi.fn(async () => initial) }, undefined, false)
+    await flushPromises()
+    const previous = api.subscribeSnapshotRefresh.mock.calls[0][0]
+    const stale = deferred()
+    api.getSnapshotRefreshStatus.mockReturnValueOnce(stale.promise)
+    previous.onChange()
+    const signal = api.getSnapshotRefreshStatus.mock.lastCall[0].signal
+
+    lock.emit(true)
+    expect(signal.aborted).toBe(true)
+    expect(api.subscribeSnapshotRefresh.mock.results[0].value.close).toHaveBeenCalledOnce()
+    expect(state.syncing.value).toBe(false)
+    previous.onError(new Error('旧推送迟到的断开通知'))
+    await state.refreshOnce()
+    await vi.advanceTimersByTimeAsync(3000)
+    stale.resolve(status({ ...initial, revision: 2, generation: 'old' }))
+    await flushPromises()
+    expect(api.getSnapshotRefreshStatus).toHaveBeenCalledTimes(2)
+    expect(onPublished).not.toHaveBeenCalled()
+
+    api.getSnapshotRefreshStatus.mockResolvedValue(status({ ...initial, revision: 3, generation: 'g3' }))
+    lock.emit(false)
+    await flushPromises()
+    expect(api.subscribeSnapshotRefresh).toHaveBeenCalledTimes(2)
+    expect(onPublished).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ account: 'a', generation: 'g3' }))
+    expect(api.startSnapshotRefresh).not.toHaveBeenCalled()
+    expect(api.refreshSnapshotOnce).not.toHaveBeenCalled()
+    wrapper.unmount()
+    wrapper = null
+    expect(lock.remove).toHaveBeenCalledOnce()
+  })
+
+  it('等待已提交的手动检查离场，解锁后不重发该检查或恢复用户已暂停的同步', async () => {
+    const lock = desktopLockEvents()
+    const manual = deferred()
+    const { api, state } = setup({
+      getSnapshotRefreshStatus: vi.fn(async () => status({ enabled: true, phase: 'waiting' })),
+      refreshSnapshotOnce: vi.fn(() => manual.promise),
+    })
+    await flushPromises()
+    const refresh = state.refreshOnce()
+    await flushPromises()
+    expect(state.manualRefreshing.value).toBe(true)
+    expect(api.refreshSnapshotOnce).toHaveBeenCalledOnce()
+
+    lock.emit(true)
+    expect(state.manualRefreshing.value).toBe(false)
+    api.getSnapshotRefreshStatus.mockResolvedValue(status({ user_paused: true, phase: 'stopped' }))
+    lock.emit(false)
+    manual.resolve(status({ enabled: true, running: true }))
+    await refresh
+    expect(api.refreshSnapshotOnce).toHaveBeenCalledOnce()
+    expect(api.startSnapshotRefresh).not.toHaveBeenCalled()
+    expect(state.status.value.user_paused).toBe(true)
+  })
+
+  it.each(['APP_LOCK_LOCKED', 'snapshot_refresh_failed'])('解锁不重试无关错误：%s', async (code) => {
+    const lock = desktopLockEvents()
+    const { api, state } = setup({ getSnapshotRefreshStatus: vi.fn().mockRejectedValueOnce(Object.assign(new Error(code), { code }))
+      .mockResolvedValue(status({ enabled: true, phase: 'waiting' })) })
+    await flushPromises()
+    expect(state.errorCode.value).toBe(code)
+    lock.emit(true)
+    expect(api.getSnapshotRefreshStatus).toHaveBeenCalledOnce()
+    lock.emit(false)
+    await flushPromises()
+    if (code === 'APP_LOCK_LOCKED') {
+      expect(api.getSnapshotRefreshStatus).toHaveBeenCalledTimes(2)
+      expect(state.error.value).toBe('')
+    } else {
+      expect(api.getSnapshotRefreshStatus).toHaveBeenCalledOnce()
+      expect(state.errorCode.value).toBe(code)
+    }
+  })
+
+  it('独立会话窗观察自己的快照，不停止另一账号的同步或提交一次性刷新', async () => {
+    const current = status({ active_account: 'b', revision: 1, generation: 'g1', archive_generation: 'g1' })
+    const { api, state, onPublished } = setup({ getSnapshotRefreshStatus: vi.fn(async () => current) }, undefined, false)
+    await flushPromises()
+    expect(api.stopSnapshotRefresh).not.toHaveBeenCalled()
+    expect(api.subscribeSnapshotRefresh.mock.calls[0][0].account).toBe('a')
+    expect(state.syncing.value).toBe(false)
+    expect(onPublished).toHaveBeenLastCalledWith(expect.objectContaining({ account: 'a', generation: 'g1' }))
+
+    await state.refreshOnce()
+    expect(onPublished).toHaveBeenCalledTimes(2)
+    api.getSnapshotRefreshStatus.mockResolvedValue({ ...current, revision: 2, generation: 'g2', archive_generation: 'g2' })
+    api.subscribeSnapshotRefresh.mock.calls[0][0].onChange()
+    await flushPromises()
+    expect(onPublished).toHaveBeenLastCalledWith(expect.objectContaining({ account: 'a', generation: 'g2' }))
+    expect(api.startSnapshotRefresh).not.toHaveBeenCalled()
+    expect(api.stopSnapshotRefresh).not.toHaveBeenCalled()
+    expect(api.refreshSnapshotOnce).not.toHaveBeenCalled()
+  })
+
+  it('没有后台同步任务时，独立会话窗只重读已发布的视图', async () => {
+    const published = status({ revision: 1, generation: 'g1', archive_generation: 'g1' })
+    const { api, state, onPublished } = setup({ getSnapshotRefreshStatus: vi.fn(async () => published) }, undefined, false)
+    await flushPromises()
+    expect(api.startSnapshotRefresh).not.toHaveBeenCalled()
+    expect(api.subscribeSnapshotRefresh).toHaveBeenCalledTimes(1)
+    await state.retry()
+    expect(onPublished).toHaveBeenCalledTimes(2)
+    expect(api.startSnapshotRefresh).not.toHaveBeenCalled()
+    expect(api.refreshSnapshotOnce).not.toHaveBeenCalled()
+  })
+
   it('用户暂停后不自动重启，手动刷新明确恢复持续同步', async () => {
     const { api, state } = setup({ getSnapshotRefreshStatus: vi.fn(async () => status({ user_paused: true, phase: 'stopped' })) })
     await flushPromises()
@@ -62,12 +207,48 @@ describe('聊天自动同步', () => {
   })
 
   it('用户暂停仍在安全退场时，手动刷新提示等待，不提交新任务', async () => {
-    const { api, state } = setup({ getSnapshotRefreshStatus: vi.fn(async () => status({ user_paused: true, running: true, phase: 'stopping' })) })
+    const { api, state } = setup({ getSnapshotRefreshStatus: vi.fn(async () => status({ active_account: 'a', user_paused: true, running: true, phase: 'stopping' })) })
     await flushPromises()
     await state.refreshOnce()
     expect(api.startSnapshotRefresh).not.toHaveBeenCalled()
     expect(api.refreshSnapshotOnce).not.toHaveBeenCalled()
     expect(state.error.value).toContain('尚未结束')
+  })
+
+  it('停止后的线程仍占用本账号时只轮询，释放后才自动启动', async () => {
+    const { api, state } = setup({
+      getSnapshotRefreshStatus: vi.fn(async () => status({ active_account: 'a', phase: 'stopped' })),
+    })
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(api.getSnapshotRefreshStatus).toHaveBeenCalledTimes(2)
+    expect(api.startSnapshotRefresh).not.toHaveBeenCalled()
+    expect(state.error.value).toBe('')
+
+    api.getSnapshotRefreshStatus.mockResolvedValue(status({ phase: 'stopped' }))
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(api.startSnapshotRefresh).toHaveBeenCalledExactlyOnceWith({ account: 'a', interval_seconds: 30 })
+  })
+
+  it.each([false, true])('交接中的手动刷新不修改同步，退出后保持用户暂停=%s', async (userPaused) => {
+    const { api, state } = setup({
+      getSnapshotRefreshStatus: vi.fn(async () => status({ active_account: 'a', enabled: true, phase: 'waiting' })),
+    })
+    await flushPromises()
+    api.getSnapshotRefreshStatus.mockResolvedValue(status({ active_account: 'a', phase: 'stopped', user_paused: userPaused }))
+    await state.refreshOnce()
+    expect(state.error.value).toContain('尚未结束')
+    expect(state.manualRefreshing.value).toBe(false)
+    expect(api.startSnapshotRefresh).not.toHaveBeenCalled()
+    expect(api.stopSnapshotRefresh).not.toHaveBeenCalled()
+    expect(api.refreshSnapshotOnce).not.toHaveBeenCalled()
+
+    api.getSnapshotRefreshStatus.mockResolvedValue(status({ phase: 'stopped', user_paused: userPaused }))
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(state.error.value).toBe('')
+    if (userPaused) expect(api.startSnapshotRefresh).not.toHaveBeenCalled()
+    else expect(api.startSnapshotRefresh).toHaveBeenCalledExactlyOnceWith({ account: 'a', interval_seconds: 30 })
+    expect(api.refreshSnapshotOnce).not.toHaveBeenCalled()
   })
 
   it('首连和重复推送只核对状态，实际发布和归档完成才更新内容', async () => {
@@ -250,6 +431,65 @@ describe('聊天自动同步', () => {
     expect(state.manualRefreshing.value).toBe(false)
   })
 
+  it('源数据库占用时保持推送，手动刷新只排队直到同步完成', async () => {
+    const busy = status({ active_account: 'a', enabled: true, phase: 'source_busy', revision: 3, generation: 'g3', request_id: 1, completed_request_id: 1 })
+    const accepted = { ...busy, request_id: 2 }
+    const { api, state, onPublished } = setup({
+      getSnapshotRefreshStatus: vi.fn(async () => busy),
+      refreshSnapshotOnce: vi.fn(async () => accepted)
+    })
+    await flushPromises()
+    const subscription = api.subscribeSnapshotRefresh.mock.results[0].value
+    expect(state.error.value).toBe('')
+    expect(state.paused.value).toBe(false)
+    await state.refreshOnce()
+    expect(api.refreshSnapshotOnce).toHaveBeenCalledExactlyOnceWith({ account: 'a' })
+    api.getSnapshotRefreshStatus.mockResolvedValue(accepted)
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(state.manualRefreshing.value).toBe(true)
+    expect(onPublished).not.toHaveBeenCalled()
+    expect(subscription.close).not.toHaveBeenCalled()
+
+    const published = { ...accepted, phase: 'waiting', revision: 4, generation: 'g4' }
+    api.getSnapshotRefreshStatus.mockResolvedValue(published)
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(state.manualRefreshing.value).toBe(true)
+    expect(onPublished).not.toHaveBeenCalled()
+    api.getSnapshotRefreshStatus.mockResolvedValue({ ...published, completed_request_id: 2 })
+    api.subscribeSnapshotRefresh.mock.calls[0][0].onChange()
+    await flushPromises()
+    expect(onPublished).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ account: 'a', generation: 'g4' }))
+    expect(state.manualRefreshing.value).toBe(false)
+    expect(api.startSnapshotRefresh).not.toHaveBeenCalled()
+  })
+
+  it('占用期间同步被停止时不把未确认的手动请求视为完成', async () => {
+    const busy = status({ active_account: 'a', enabled: true, phase: 'source_busy', request_id: 2, completed_request_id: 1 })
+    const { api, state, onPublished } = setup({
+      getSnapshotRefreshStatus: vi.fn(async () => busy),
+      refreshSnapshotOnce: vi.fn(async () => busy)
+    })
+    await flushPromises()
+    await state.refreshOnce()
+    expect(state.manualRefreshing.value).toBe(true)
+    api.getSnapshotRefreshStatus.mockResolvedValue({ ...busy, enabled: false, active_account: null, phase: 'stopped' })
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(state.manualRefreshing.value).toBe(false)
+    expect(state.error.value).toBe('同步已停止，本次手动刷新未完成。')
+    expect(api.startSnapshotRefresh).not.toHaveBeenCalled()
+    expect(onPublished).not.toHaveBeenCalled()
+  })
+
+  it('源数据库占用不影响固定会话窗读取已有快照', async () => {
+    const busy = status({ active_account: 'a', enabled: true, phase: 'source_busy', revision: 3, generation: 'g3' })
+    const { api, state, onPublished } = setup({ getSnapshotRefreshStatus: vi.fn(async () => busy) }, undefined, false)
+    await flushPromises()
+    await state.refreshOnce()
+    expect(onPublished).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ account: 'a', generation: 'g3' }))
+    expect(api.refreshSnapshotOnce).not.toHaveBeenCalled()
+    expect(state.manualRefreshing.value).toBe(false)
+  })
+
   it('初次窗口仍旧代时重读，首屏迟到也会核对代次', async () => {
     const displayed = ref(null)
     const { api, onPublished } = setup({ getSnapshotRefreshStatus: vi.fn(async () => status({ enabled: true, phase: 'waiting', revision: 2, generation: 'g2' })) }, () => displayed.value)
@@ -349,10 +589,11 @@ describe('聊天自动同步', () => {
   })
 
   it('后台失败显示原始原因，不自动重启；用户重试恢复持续同步', async () => {
-    const fetchStatus = vi.fn(async () => status({ phase: 'failed', error: { stage: 'build', type: 'ValueError', message: 'bad hmac' } }))
+    const fetchStatus = vi.fn(async () => status({ phase: 'failed', error: { code: 'snapshot_refresh_failed', stage: 'build', type: 'ValueError', message: 'bad hmac' } }))
     const { state, api } = setup({ getSnapshotRefreshStatus: fetchStatus })
     await flushPromises()
     expect(state.error.value).toContain('build · ValueError · bad hmac')
+    expect(state.errorCode.value).toBe('snapshot_refresh_failed')
     await vi.advanceTimersByTimeAsync(60000)
     expect(api.startSnapshotRefresh).not.toHaveBeenCalled()
     await state.retry()

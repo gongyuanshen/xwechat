@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / 'src'))
 ACCOUNT = 'synthetic-unified-benchmark'
 SOURCES = ('chat', 'documents', 'ocr', 'notes')
 EPOCH = 1_700_000_000
-FIXTURE_VERSION = 2
+FIXTURE_VERSION = 3
 
 
 def digest(value):
@@ -107,7 +107,7 @@ def seed(folder, size):
                 token_text = _to_char_token_text(payload['content'] + '\n' + payload['title'])
                 values = (rowid, token_text, username, kind, timestamp, rowid, rowid, rowid,
                           payload['type'], 'message_0', 'Msg_bench', payload['senderUsername'], 0, 0)
-                db.execute('INSERT INTO message_meta VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)', values)
+                db.execute('INSERT INTO message_meta VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL)', values)
                 db.execute('INSERT INTO message_fts(rowid,text,username,render_type,create_time,sort_seq,local_id,server_id,local_type,db_stem,table_name,sender_username,is_hidden,is_official,payload_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                            (*values, json.dumps(payload, ensure_ascii=False)))
                 if source != 'chat':
@@ -168,12 +168,13 @@ def check(response, source, expected, offset, limit, scenario, scoped_numbers):
     assert all(item['source'] == source and item['matched_fields'] == fields for item in response['items'])
     scoped = len(scoped_numbers)
     coverage = response['coverage']
-    assert coverage['available'] == scoped * (3 if source == 'chat' else 2 if source in ('documents', 'ocr') else 1)
-    assert coverage['searched'] == scoped * (3 if source == 'chat' else 1)
+    assert coverage['available'] == scoped * (2 if source in ('chat', 'ocr') else 1)
+    assert coverage['searched'] == scoped * (2 if source == 'chat' else 1)
     if source in ('documents', 'ocr'):
-        partial = sum(number % 23 == 0 for number in scoped_numbers) * 2
-        assert coverage['counts'] == {'complete': scoped * 2 - partial, 'partial': partial, 'no_text': 0,
-            'not_extracted': 0, 'stale': 0, 'document_text': scoped, 'local_ocr': scoped}
+        copies = 2 if source == 'ocr' else 1
+        partial = sum(number % 23 == 0 for number in scoped_numbers) * copies
+        assert coverage['counts'] == {'complete': scoped * copies - partial, 'partial': partial, 'no_text': 0,
+            'not_extracted': 0, 'stale': 0, 'document_text': scoped, 'local_ocr': scoped if source == 'ocr' else 0}
     return result_checksum(response)
 
 

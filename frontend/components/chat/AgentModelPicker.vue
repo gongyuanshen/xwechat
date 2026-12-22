@@ -2,17 +2,16 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { Check, ChevronDown, ChevronLeft, ChevronRight, RotateCcw } from '@lucide/vue'
 
-const props = defineProps({ modelValue: { type: Object, default: () => ({}) }, profiles: { type: Array, default: () => [] }, profilesLoading: Boolean, profilesError: String })
-const emit = defineEmits(['update:modelValue', 'refresh'])
+const props = defineProps({ modelValue: { type: Object, default: () => ({}) }, profiles: { type: Array, default: () => [] }, profilesLoading: Boolean, profilesError: String, fixed: Boolean })
+const emit = defineEmits(['update:modelValue', 'refresh', 'follow', 'configure'])
 const api = useAiApi()
 const menu = ref(null), center = ref(null), back = ref(null), view = ref('strength')
-const catalogs = ref({}), errors = ref({}), loading = ref({}), manual = ref(''), manualProfile = ref(''), manualOpen = ref(false)
 const capabilityCache = ref({}), capabilityLoading = ref(false), capabilityError = ref(''), draft = ref(null)
 const profile = computed(() => props.profiles.find(p => p.id === props.modelValue.profile_id))
 const modelId = computed(() => props.modelValue.model_id || profile.value?.model || '')
 const identity = computed(() => JSON.stringify([profile.value?.id, profile.value?.revision, profile.value?.base_url, profile.value?.protocol, modelId.value]))
 // 当前配置已合并手动能力；上游的简略模型列表不能覆盖已确认的能力。
-const metadata = computed(() => capabilityCache.value[identity.value] || (modelId.value === profile.value?.model ? profile.value?.model_metadata : catalogs.value[profile.value?.id]?.find(m => m.id === modelId.value)) || {})
+const metadata = computed(() => capabilityCache.value[identity.value] || (modelId.value === profile.value?.model ? profile.value?.model_metadata : null) || {})
 const modelName = computed(() => profile.value ? metadata.value.name || modelId.value : '选择模型')
 const labels = { none: '直接回答', minimal: '极低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高' }
 const capability = computed(() => metadata.value.reasoning_controls || {
@@ -41,7 +40,7 @@ const label = computed(() => {
 const progress = computed(() => (isDefault.value && draft.value == null) || maximum.value === minimum.value ? 0 : 100 * (value.value - minimum.value) / (maximum.value - minimum.value))
 const fillWidth = computed(() => `calc(${progress.value}% + ${13 - progress.value * .26}px)`)
 const adjustable = computed(() => steps.value.length > 0 || !!budget.value)
-const choices = p => [{ ...p.model_metadata, id: p.model }, ...(catalogs.value[p.id] || []).filter(m => m.id !== p.model)]
+const choices = p => [{ ...p.model_metadata, id: p.model }, ...(p.saved_models || []).map(id => ({ id }))]
 let capabilityRequest = 0
 const fetchCapability = async () => {
   const token = ++capabilityRequest, key = identity.value, p = profile.value, id = modelId.value
@@ -51,24 +50,12 @@ const fetchCapability = async () => {
   try {
     const data = await api.request(`/profiles/${encodeURIComponent(p.id)}/model-capabilities?model_id=${encodeURIComponent(id)}`)
     if (data?.metadata) capabilityCache.value[key] = data.metadata
-  } catch { if (token === capabilityRequest) capabilityError.value = '模型能力暂时未更新' }
+  } catch (error) { if (token === capabilityRequest) capabilityError.value = '模型能力暂时未更新：' + error.message }
   finally { if (token === capabilityRequest) capabilityLoading.value = false }
 }
 watch(identity, () => { draft.value = null; fetchCapability() }, { immediate: true })
-const fetchModels = async p => {
-  if (loading.value[p.id]) return
-  loading.value[p.id] = true; errors.value[p.id] = ''
-  try {
-    const data = await api.request(`/profiles/${p.id}/models`)
-    catalogs.value[p.id] = data.model_details || (data.models || []).map(id => ({ id }))
-    // 列表刷新可能补齐原本未知的能力，不能继续被旧的空缓存挡住。
-    if (p.id === profile.value?.id) { delete capabilityCache.value[identity.value]; await fetchCapability() }
-  }
-  catch { errors.value[p.id] = '列表加载失败，仍可使用已保存模型或手动输入' }
-  finally { loading.value[p.id] = false }
-}
 const chooseStrength = selection => {
-  emit('update:modelValue', { profile_id: profile.value.id, model_id: modelId.value, reasoning_effort: null, ...selection })
+  emit('update:modelValue', { profile_id: profile.value.id, revision: profile.value.revision, model_id: modelId.value, reasoning_effort: null, ...selection })
   draft.value = null
 }
 const commitStrength = event => {
@@ -78,12 +65,8 @@ const commitStrength = event => {
 const showModels = async () => { view.value = 'models'; await nextTick(); back.value?.focus() }
 const showStrength = async () => { view.value = 'strength'; await nextTick(); center.value?.focus() }
 const select = async (p, id) => {
-  if (p.id !== profile.value?.id || id !== modelId.value) emit('update:modelValue', { profile_id: p.id, model_id: id, reasoning_effort: null })
+  if (p.id !== profile.value?.id || id !== modelId.value) emit('update:modelValue', { profile_id: p.id, revision: p.revision, model_id: id, reasoning_effort: null })
   draft.value = null; await showStrength()
-}
-const submitManual = () => {
-  const p = props.profiles.find(p => p.id === manualProfile.value) || profile.value || props.profiles[0]
-  if (p && manual.value.trim()) select(p, manual.value.trim())
 }
 const opening = () => {
   if (!menu.value?.open) { view.value = profile.value ? 'strength' : 'models'; draft.value = null }
@@ -141,12 +124,12 @@ onBeforeUnmount(() => { capabilityRequest++; suspendMenu() })
           <p v-if="profilesError" role="alert">{{ profilesError }}<button type="button" class="text-action" @click="emit('refresh')">重试</button></p>
           <p v-if="!profilesLoading && !profilesError && !profiles.length">请先在 AI 设置中添加服务配置。</p>
           <section v-for="p in profiles" :key="p.id">
-            <header><span>{{ p.name }}</span><button type="button" class="text-action" :disabled="loading[p.id]" @click="fetchModels(p)">{{ loading[p.id] ? '加载中…' : '获取模型' }}</button></header>
-            <p v-if="errors[p.id]" role="status">{{ errors[p.id] }}</p>
+            <header><span>{{ p.name }}</span></header>
             <button v-for="m in choices(p)" :key="m.id" type="button" class="model-row" :aria-pressed="profile?.id === p.id && modelId === m.id" @click="select(p, m.id)"><span>{{ m.name || m.id }}</span><Check v-if="profile?.id === p.id && modelId === m.id" :size="16" :stroke-width="1.8" aria-hidden="true" /></button>
           </section>
-          <button type="button" class="manual-toggle" :aria-expanded="manualOpen" @click="manualOpen = !manualOpen">手动输入模型 <ChevronDown :size="14" :stroke-width="1.8" aria-hidden="true" /></button>
-          <form v-if="manualOpen" @submit.prevent="submitManual"><select v-model="manualProfile" aria-label="手动模型的服务配置"><option value="">当前服务</option><option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</option></select><input v-model="manual" aria-label="手动模型 ID" placeholder="输入模型 ID" maxlength="200" /><button type="submit" class="text-action" :disabled="!manual.trim() || !profiles.length">使用</button></form>
+          <button v-if="fixed" class="text-action" type="button" @click="emit('follow')">恢复跟随默认</button>
+          <button type="button" class="text-action" @click="emit('refresh')">刷新已保存模型</button>
+          <button type="button" class="text-action" @click="emit('configure')">AI 服务</button>
         </div>
       </div>
     </details>
@@ -184,7 +167,7 @@ html[data-theme="dark"] .agent-selection-popover { --strength-green: #3eb575; }
 .single-strength { display: block; margin: 4px auto 0; border: 0; background: transparent; color: var(--strength-green); }
 .model-list { max-height: min(380px, 55vh); overflow-y: auto; margin: -4px -6px; scrollbar-width: thin; }
 .model-list-heading { display: grid; grid-template-columns: 54px 1fr 54px; align-items: center; gap: 4px; padding: 2px 2px 8px; border-bottom: 1px solid var(--app-border, #eee); }
-.model-list-heading>button { border: 0; height: 28px; padding: 0; gap: 2px; white-space: nowrap; border-radius: 6px; color: var(--app-text-secondary, #777); background: transparent; }
+.model-list-heading>button { display: flex; align-items: center; justify-content: center; border: 0; height: 28px; padding: 0; gap: 2px; white-space: nowrap; border-radius: 6px; color: var(--app-text-secondary, #777); background: transparent; }
 .model-list-heading>strong { font-weight: 500; text-align: center; }
 .model-list section { padding-top: 6px; }
 .model-list section>header { display: flex; justify-content: space-between; align-items: center; gap: 8px; color: var(--app-text-secondary, #888); padding: 3px 8px; font-size: 11px; }
@@ -192,13 +175,9 @@ html[data-theme="dark"] .agent-selection-popover { --strength-green: #3eb575; }
 .text-action { flex-shrink: 0; border: 0; background: transparent; color: var(--strength-green); padding: 2px 4px; }
 .model-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 9px 10px; border: 0; border-radius: 8px; background: transparent; color: inherit; text-align: left; }
 .model-row>span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.model-row:hover { background: var(--app-surface-soft, #f5f5f5); }
+.model-list>.text-action { display: block; width: 100%; min-height: 32px; padding: 5px 10px; border-radius: 8px; text-align: left; }
+.model-row:hover, .model-list>.text-action:hover, .model-list-heading>button:hover { background: var(--app-surface-soft, #f5f5f5); }
 .model-row[aria-pressed=true] { background: color-mix(in srgb, var(--strength-green) 8%, transparent); }
 .model-row>:is(i,svg) { color: var(--strength-green); }
 .model-list p { color: var(--app-text-secondary, #777); font-size: 12px; margin: 8px; }
-.manual-toggle { width: 100%; display: flex; align-items: center; justify-content: space-between; padding: 10px; margin-top: 8px; border: 0; border-top: 1px solid var(--app-border, #eee); background: transparent; color: var(--app-text-secondary, #777); text-align: left; }
-.manual-toggle :is(i,svg) { font-size: 9px; }
-.model-list form { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 4px 8px 8px; }
-.model-list form select { grid-column: 1 / -1; }
-.model-list form input, .model-list form select { width: 100%; min-width: 0; box-sizing: border-box; border: 1px solid var(--app-border, #ddd); border-radius: 6px; padding: 6px 8px; background: var(--app-surface-bg, #fff); color: inherit; font: inherit; }
 </style>

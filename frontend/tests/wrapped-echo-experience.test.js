@@ -139,4 +139,64 @@ describe('production echo experience',()=>{
     await wrapper.setProps({scene:5,cards:next});wrapper.vm.setSelection(pending);await flushPromises()
     expect(wrapper.find('.echo-person').text()).toContain(FIXTURE_PRIVATE.phrases[2])
   })
+  it('renders custom 90-day calendar & single-chat relationship metrics safely in both normal and anonymous modes', async () => {
+    const cards = createEchoCardFixture()
+    const daily90 = Array(90).fill(0)
+    daily90[50] = 42
+    cards[0].data.annualHeatmap = { year: 2025, startDate: '2025-03-01', endDate: '2025-05-29', days: 90, dailyCounts: daily90 }
+    cards[0].data.peakDay = { date: '2025-04-20', count: 42 }
+    cards[0].data.timeRange = { startDate: '2025-03-01', endDate: '2025-05-29', days: 90, isCustom: true }
+    cards[0].data.chatScope = { username: 'wxid_peer_secret', displayName: '绝密好友备注', maskedName: '******', isGroup: false, chatType: 'private' }
+    cards[0].data.relationship = { chatType: 'private', totalMessages: 42, sentMessages: 21, receivedMessages: 21, sentRatioPct: 50, receivedRatioPct: 50, balanceRatio: 1, activeDays: 1, totalDays: 90, activeDayRatioPct: 1.1, longestStreakDays: 3 }
+    const scope = { timeRange: cards[0].data.timeRange, chatScope: cards[0].data.chatScope }
+    wrapper = mount(EchoExperience, { props: { scene: 1, year: 2025, cards, scope, privacy: false, motion: false }, attachTo: document.body })
+    expect(wrapper.text()).toContain('2025-03-01 ~ 2025-05-29')
+    expect(wrapper.text()).toContain('绝密好友备注')
+    // Open custom-range calendar modal and pick a day inside the 90-day range
+    await wrapper.find('.echo-secondary').trigger('click'); await flushPromises()
+    const dialog = document.querySelector('dialog')
+    expect(dialog.open).toBe(true)
+    const dayBtn = dialog.querySelector('.echo-calendar-peak')
+    expect(dayBtn.getAttribute('aria-label')).toContain('2025-04-20')
+    dayBtn.click(); await flushPromises()
+    expect(wrapper.emitted('detail')[0][0]).toEqual({ kind: 'day', value: '2025-04-20', period: 'all' })
+    // Switch to scene 2 with privacy ON -> relationship metrics visible, real name & wxid completely absent
+    await wrapper.setProps({ scene: 2, privacy: true })
+    expect(wrapper.text()).toContain('50%')
+    expect(wrapper.text()).toContain('单聊（已匿名）')
+    expect(wrapper.html()).not.toContain('绝密好友备注')
+    expect(wrapper.html()).not.toContain('wxid_peer_secret')
+  })
+
+  it('maps 3D month picks (1..12) to custom date range calendar bucket indices instead of out-of-bounds month numbers', async () => {
+    const cards = createEchoCardFixture()
+    const daily90 = Array(90).fill(0)
+    daily90[50] = 42 // 2025-04-20
+    cards[0].data.annualHeatmap = { year: 2025, startDate: '2025-03-01', endDate: '2025-05-29', days: 90, dailyCounts: daily90 }
+    cards[0].data.peakDay = { date: '2025-03-10', count: 10 }
+    cards[0].data.timeRange = { startDate: '2025-03-01', endDate: '2025-05-29', days: 90, isCustom: true }
+    const scope = { timeRange: cards[0].data.timeRange, chatScope: null }
+    wrapper = mount(EchoExperience, { props: { scene: 1, year: 2025, cards, scope, privacy: false, motion: false }, attachTo: document.body })
+
+    // Emit 3D world pick for April (month = 4) -> must select index 1 (2025-04) in custom range [Mar, Apr, May]
+    wrapper.findComponent({ name: 'EchoWorld' }).vm.$emit('pick', 'month', 4)
+    await flushPromises()
+    const dialog = document.querySelector('dialog')
+    expect(dialog?.open).toBe(true)
+    const select = dialog.querySelector('select')
+    expect(select.value).toBe('1')
+    expect(select.selectedOptions[0].textContent).toContain('2025 年 4 月')
+    const dayLabels = [...dialog.querySelectorAll('.echo-calendar-grid button')].map(btn => btn.getAttribute('aria-label'))
+    expect(dayLabels[0]).toContain('2025-04-01')
+    expect(dayLabels.at(-1)).toContain('2025-04-30')
+
+    // Emit out-of-range month (February = 2) -> must fall back cleanly to bucket 0 (2025-03), NOT May (index 2)
+    dialog.querySelector('.echo-dialog-top button').click()
+    await flushPromises()
+    wrapper.findComponent({ name: 'EchoWorld' }).vm.$emit('pick', 'month', 2)
+    await flushPromises()
+    const dialog2 = document.querySelector('dialog')
+    expect(dialog2.querySelector('select').value).toBe('0')
+    expect(dialog2.querySelector('.echo-calendar-grid button').getAttribute('aria-label')).toContain('2025-03-01')
+  })
 })

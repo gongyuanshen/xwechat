@@ -2,7 +2,7 @@
 
 The product name is `xwechat`, and its icon source is `frontend/public/logo.png`. Earlier work updated only some screens and build product names, missing the desktop npm package name, child-window defaults, export credits, and other entry points. As a result, service-account windows still displayed an old name and Electron's default icon.
 
-This consolidation covered desktop application and package metadata, main-window and child-window icons, page titles, canvas/SVG branding in annual recaps, export credits and project links, backend API/logs, MCP display names, and website demos. Native service-account article titles were cleared; article text and the web page's own title retained their original content. Imported-account avatar placeholders use the current icon, and the unused historical `frontend/public/Contact.png` was removed.
+This consolidation covered desktop application and package metadata, main-window and child-window icons, page titles, canvas/SVG branding in annual recaps, export credits and project links, backend API/logs, MCP display names, and website demos. Native service-account article titles were cleared; article text and the web page's own title retained their original content. Imported-account avatar placeholders use the current icon, and the unused historical Contact.png placeholder asset in `frontend/public/` was removed.
 
 `desktop/scripts/build-icon.cjs` derives desktop PNG/ICO assets, the browser favicon, and the website logo from the single source image. Regenerated static UI is copied to `desktop/resources/ui`. Text replacement does not update previously installed applications or compiled binaries; this branding task did not publish an installer.
 

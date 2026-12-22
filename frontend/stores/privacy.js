@@ -20,12 +20,14 @@ export const usePrivacyStore = defineStore('privacy', () => {
   const toggle = () => {
     set(!privacyMode.value)
   }
+  const syncFromStorage = () => { privacyMode.value = readPrivacyMode(false) }
 
   return {
     privacyMode,
     init,
     set,
     toggle,
+    syncFromStorage,
   }
 })
 

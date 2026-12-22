@@ -252,3 +252,56 @@ it('privacy mode covers save fields while keeping save and cancel available', as
   state.privacy.value = false; await flushPromises();
   for (const field of fields) expect(field.element.closest('.privacy-blur')).toBeNull();
 });
+
+it('supports favorite and biz archive copy, pre-fills tags, and emits locked on HTTP 423', async () => {
+  api.createItem.mockResolvedValueOnce({ id: 'saved-fav' });
+  wrapper = mount(LibrarySaveDialog, {
+    props: {
+      open: true,
+      account: 'a',
+      item: {
+        kind: 'favorite',
+        title: '评审笔记',
+        tags: ['项目重点', '收藏'],
+        source: { username: 'wxid_peer', anchor: 'favorite:1:6001' },
+      },
+    },
+  });
+  await flushPromises();
+  expect(wrapper.text()).toContain('保存微信收藏正文与稳定来源标识');
+  expect(wrapper.find('button[type="submit"]').text()).toBe('保存收藏副本');
+  await wrapper.find('select').setValue('folder');
+  await wrapper.find('form').trigger('submit');
+  await flushPromises();
+  expect(api.createItem).toHaveBeenCalledWith('a', {
+    kind: 'favorite',
+    title: '评审笔记',
+    tags: ['项目重点', '收藏'],
+    notes: '',
+    folder_id: 'folder',
+    source: { username: 'wxid_peer', anchor: 'favorite:1:6001' },
+  });
+  expect(wrapper.emitted('saved')[0]).toEqual([{ id: 'saved-fav' }]);
+  wrapper.unmount();
+
+  api.createItem.mockRejectedValueOnce(Object.assign(new Error('应用已锁定'), { status: 423 }));
+  wrapper = mount(LibrarySaveDialog, {
+    props: {
+      open: true,
+      account: 'a',
+      item: {
+        kind: 'biz',
+        title: '账单提醒',
+        source: { username: 'gh_demo', anchor: 'biz:biz_message_0:Msg_gh_demo:42:0' },
+      },
+    },
+  });
+  await flushPromises();
+  expect(wrapper.text()).toContain('保存公众号文章或服务号通知正文');
+  expect(wrapper.find('button[type="submit"]').text()).toBe('保存公众号内容');
+  await wrapper.find('select').setValue('folder');
+  await wrapper.find('form').trigger('submit');
+  await flushPromises();
+  expect(wrapper.emitted('locked')).toHaveLength(1);
+  expect(wrapper.get('[role=alert]').text()).toContain('应用已锁定');
+});

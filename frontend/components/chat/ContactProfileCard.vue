@@ -195,13 +195,26 @@
           <div class="contact-value contact-code" :class="{ 'privacy-blur': privacyMode }">{{ contactProfileResolvedAddTime }}</div>
         </div>
       </div>
+
+      <div v-if="canOpenSessionDetail" class="contact-profile-section compact">
+        <button
+          type="button"
+          class="contact-detail-jump"
+          data-testid="contact-card-open-detail-btn"
+          @click.stop="openSessionDetailFromCard"
+        >
+          <span>查看会话详情与统计</span>
+          <i class="fa-solid fa-chevron-right" aria-hidden="true"></i>
+        </button>
+      </div>
     </div>
   </div>
 </template>
 
 <script>
-import { defineComponent, onUnmounted, ref } from 'vue'
+import { computed, defineComponent, onUnmounted, ref, unref } from 'vue'
 import { useRouter } from 'vue-router'
+import { showErrorAlert } from '~/composables/useErrorNotice'
 
 export default defineComponent({
   name: 'ContactProfileCard',
@@ -217,10 +230,15 @@ export default defineComponent({
       const text = String(value || '').trim()
       if (!text) return
       try {
-        if (process.client && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(text)
+        if (!process.client || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+          throw new Error('当前环境不支持剪贴板写入')
         }
-      } catch {}
+        await navigator.clipboard.writeText(text)
+      } catch (error) {
+        console.warn('[ContactProfileCard] 复制联系人信息失败:', error)
+        showErrorAlert(`复制失败：${error?.message || '无法写入剪贴板'}`)
+        return
+      }
       copiedField.value = String(field || '')
       if (copiedTimer) clearTimeout(copiedTimer)
       copiedTimer = setTimeout(() => {
@@ -274,9 +292,34 @@ export default defineComponent({
         try {
           await window.wechatDesktop.openExternalUrl(url)
           return
-        } catch {}
+        } catch (error) {
+          console.warn('[ContactProfileCard] 桌面端打开验证链接失败，回退浏览器打开:', error)
+        }
       }
-      try { window.open(url, '_blank', 'noopener,noreferrer') } catch {}
+      try {
+        window.open(url, '_blank', 'noopener,noreferrer')
+      } catch (error) {
+        console.warn('[ContactProfileCard] 打开外部验证链接失败:', error)
+      }
+    }
+
+    const canOpenSessionDetail = computed(() => {
+      const username = String(unref(props.state?.contactProfileResolvedUsername) || '').trim()
+      return props.state?.canOpenSessionDetailForContact?.({ username }) === true
+    })
+
+    const openSessionDetailFromCard = async () => {
+      const username = String(unref(props.state?.contactProfileResolvedUsername) || '').trim()
+      if (!canOpenSessionDetail.value) return
+      const contact = {
+        username,
+        id: username,
+        name: String(unref(props.state?.contactProfileResolvedName) || username).trim() || username,
+        avatar: String(unref(props.state?.contactProfileResolvedAvatar) || '').trim() || null,
+        isGroup: username.endsWith('@chatroom')
+      }
+      props.state.closeContactProfileCard()
+      await props.state.openSessionDetailForContact(contact)
     }
 
     onUnmounted(() => {
@@ -290,7 +333,9 @@ export default defineComponent({
       copyContactProfileText,
       openCommonChatroom,
       verificationContentSegments,
-      openVerificationUrl
+      openVerificationUrl,
+      canOpenSessionDetail,
+      openSessionDetailFromCard
     }
   }
 })
@@ -311,7 +356,7 @@ export default defineComponent({
 }
 
 .contact-card-body {
-  max-height: min(680px, calc(100vh - 120px));
+  max-height: min(680px, var(--contact-profile-max-height, calc(100vh - 120px)));
   overflow-y: auto;
   padding: 14px;
 }
@@ -764,6 +809,25 @@ html[data-theme='dark'] .contact-error {
 
 .contact-verification-item .contact-verification-empty {
   color: var(--app-text-muted);
+}
+
+.contact-detail-jump {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 2px;
+  border: 0;
+  background: transparent;
+  color: var(--app-accent, #07c160);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.contact-detail-jump:hover {
+  opacity: 0.85;
 }
 
 html[data-theme='dark'] .chat-contact-card {

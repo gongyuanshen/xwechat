@@ -10,11 +10,12 @@ beforeEach(() => vi.stubGlobal('crypto', webcrypto))
 afterEach(() => { wrappers.splice(0).forEach(w => w.unmount()); vi.useRealTimers() })
 async function settle() { await flushPromises(); await new Promise(resolve => setTimeout(resolve, 15)); await flushPromises() }
 function setup({ saved = false, messages = [message(1)], contact: initialContact = { username: 'friend' }, intercept, keepAlive = false } = {}) {
-  const account = ref('acc'), contact = ref(initialContact), loaded = ref(messages), engine = ref('api'), choice = ref({ profile_id: 'p', model_id: 'm' })
+  const account = ref('acc'), contact = ref(initialContact), loaded = ref(messages), choice = ref({ profile_id: 'p', model_id: 'm' })
   let enabled = saved, sequence = 0, batch = null, callback, state
   const cache = new Map()
   const record = r => ({ ...r, text: `消息${r.time}`, emotion: '温和友善', intent: '日常交流', reason: '依据原文', source: r.identity, sources: [r.identity], sender_id: 'friend' })
   const request = vi.fn(async (path, options) => {
+    if (path === '/permissions') return { ...options.query, targets: [{ profile_id: 'p', recipient: 'synthetic', granted: true }] }
     const custom = intercept?.(path, options); if (custom !== undefined) return custom
     if (path.endsWith('/state')) return { scope_id: options.body.username, enabled, items: options.body.messages.map(r => cache.get(r.identity)).filter(Boolean), batch, mood: null }
     if (path.endsWith('/settings')) { enabled = options.body.enabled; if (!enabled && batch) batch = { ...batch, status: 'cancelled' }; return { scope_id: options.body.username, enabled, items: [], batch, mood: null } }
@@ -22,11 +23,11 @@ function setup({ saved = false, messages = [message(1)], contact: initialContact
     return batch
   })
   const visible = ref(true), closeEvents = vi.fn()
-  const component = defineComponent({ setup() { state = useMessageRecognition({ account, contact, messages: loaded, engine, modelChoice: choice, api: { request, events: (_, fn) => { callback = fn; return closeEvents } } }); return () => null } })
+  const component = defineComponent({ setup() { state = useMessageRecognition({ account, contact, messages: loaded, modelChoice: choice, api: { request, events: (_, fn) => { callback = fn; return closeEvents } } }); return () => null } })
   wrappers.push(mount(keepAlive ? defineComponent({ setup: () => () => h(KeepAlive, null, () => visible.value ? h(component) : null) }) : component))
   const emit = body => callback({ kind: 'insight_live', body: { scope_id: contact.value.username, batch_id: batch.id, ...body } })
   const finish = async (status = 'completed') => { const items = batch.messages.map(record); items.forEach(r => cache.set(r.identity, r)); batch = { ...batch, items, status, progress: { total: items.length, analyzed: items.length }, error: status === 'failed' ? { code: 'MODEL', message: '模型失败', diagnostic_id: 'd' } : null }; emit({ status, error: batch.error }); await settle() }
-  return { state, request, loaded, account, contact, engine, choice, emit, finish, cache, record, visible, closeEvents, batch: () => batch }
+  return { state, request, loaded, account, contact, choice, emit, finish, cache, record, visible, closeEvents, batch: () => batch }
 }
 
 describe('缓存聊天页的识别生命周期', () => {
@@ -222,13 +223,13 @@ describe('已加载消息自动识别', () => {
     failed = false; await c.state.retry(); await settle()
     expect(c.request.mock.calls.filter(([p]) => p.endsWith('/batches')).at(-1)[1].body.retry).toBe(true)
   })
-  it('切账号/会话/模型后迟到批次和事件不能串结果；local不带API选择', async () => {
+  it('切账号/会话/模型后迟到批次和事件不能串结果', async () => {
     let resolvePost
     const c = setup({ intercept: p => p.endsWith('/batches') ? new Promise(resolve => { resolvePost = resolve }) : undefined }); await settle()
     await c.state.setEnabled(true); await settle()
-    c.contact.value = { username: 'next' }; c.loaded.value = []; c.engine.value = 'laya'; await settle()
+    c.contact.value = { username: 'next' }; c.loaded.value = []; c.choice.value = { profile_id: 'p', model_id: 'other' }; await settle()
     resolvePost({ id: 'old', scope_id: 'friend', status: 'completed', items: [{ identity: 's:1', text: '私密', fingerprint: 'x' }], progress: { total: 1, analyzed: 1 }, mood: null }); await settle()
     expect(c.state.labels.value).toEqual({}); expect(c.state.batch.value?.id).not.toBe('old')
-    expect(c.request.mock.calls.filter(([p]) => p.endsWith('/state')).at(-1)[1].body.selected_model).toBe(null)
+    expect(c.request.mock.calls.filter(([p]) => p.endsWith('/state')).at(-1)[1].body.selected_model).toEqual(c.choice.value)
   })
 })

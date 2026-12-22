@@ -29,6 +29,8 @@ SCHEMA_SQL = """
     CREATE INDEX IF NOT EXISTS records_account ON records(kind,account,updated);
     CREATE INDEX IF NOT EXISTS records_status ON records(kind,json_extract(body,'$.status'),updated);
     CREATE INDEX IF NOT EXISTS records_task_usage ON records(kind,account,json_extract(body,'$.task_id'));
+    CREATE INDEX IF NOT EXISTS records_session_updated ON records(kind,account,json_extract(body,'$.session_id'),updated);
+    CREATE INDEX IF NOT EXISTS records_started_at ON records(kind,account,json_extract(body,'$.started_at'),id);
     CREATE TABLE IF NOT EXISTS events (
         id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,
         kind TEXT NOT NULL, body TEXT NOT NULL, unique_key TEXT UNIQUE,
@@ -45,6 +47,8 @@ class AIStore:
         self.path = self.root / "ai.sqlite3"
         self.lock = threading.RLock()
         self.revoked_accounts = set()
+        self.plan_requests = {}
+        self._transaction = threading.local()
         # SSE 订阅者通过条件变量等待新事件；SQLite 仍是断线重放的权威来源。
         # 使用按账号修订号，避免其他账号的高频事件无谓唤醒当前连接。
         self._event_condition = threading.Condition()
@@ -53,7 +57,22 @@ class AIStore:
             db.executescript(SCHEMA_SQL)
 
     @contextmanager
+    def transaction(self):
+        """Share a short synchronous write transaction with store operations on this thread."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._transaction.db = db
+            try:
+                yield db
+            finally:
+                del self._transaction.db
+
+    @contextmanager
     def connection(self):
+        active = getattr(self._transaction, "db", None)
+        if active is not None:
+            yield active
+            return
         with self.lock:
             db = sqlite3.connect(self.path, timeout=30)
             db.row_factory = sqlite3.Row
@@ -68,21 +87,31 @@ class AIStore:
                 db.close()
 
     def put(self, kind, body, id=None, account=""):
+        from ..credential_vault import seal_ai_profile_record
+
         id = id or body.get("id") or uuid.uuid4().hex
         body = {**body, "id": id}
+        stored_body = seal_ai_profile_record(body, output_dir=self.root.parent) if kind == "profile" else body
         with self.connection() as db:
             if (account or body.get("account", "")) in self.revoked_accounts:
                 return body
             db.execute("INSERT INTO records VALUES(?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body, account=excluded.account, updated=excluded.updated",
-                       (kind, id, account or body.get("account", ""), json.dumps(body, ensure_ascii=False), time.time()))
+                       (kind, id, account or body.get("account", ""), json.dumps(stored_body, ensure_ascii=False), time.time()))
         return body
 
     def get(self, kind, id):
+        from ..credential_vault import unseal_ai_profile_record
+
         with self.connection() as db:
             row = db.execute("SELECT body FROM records WHERE kind=? AND id=?", (kind, id)).fetchone()
-        return json.loads(row[0]) if row else None
+        if not row:
+            return None
+        parsed = json.loads(row[0])
+        return unseal_ai_profile_record(parsed, output_dir=self.root.parent) if kind == "profile" else parsed
 
     def list(self, kind, account=None, limit=None, offset=0, compact=False):
+        from ..credential_vault import unseal_ai_profile_record
+
         column = "json_remove(body,'$.results','$.overview','$.models','$.cursors')" if compact else "body"
         args = [kind] if account is None else [kind, account]
         sql = f"SELECT {column} FROM records WHERE kind=?" + (" AND account=?" if account is not None else "") + " ORDER BY updated DESC"
@@ -91,7 +120,10 @@ class AIStore:
             args.extend([limit, offset])
         with self.connection() as db:
             rows = db.execute(sql, args).fetchall()
-        return [json.loads(row[0]) for row in rows]
+        items = [json.loads(row[0]) for row in rows]
+        if kind == "profile":
+            return [unseal_ai_profile_record(item, output_dir=self.root.parent) for item in items]
+        return items
 
     def list_usage_records(self, limit=50, offset=0):
         with self.connection() as db:
@@ -192,9 +224,12 @@ class AIStore:
         return [{**dict(row), "body": json.loads(row["body"])} for row in rows]
 
     @observed('storage.acknowledge')
-    def acknowledge(self, id):
+    def acknowledge(self, id: int, account: str, unique_key: str) -> bool:
         with self.connection() as db:
-            db.execute("UPDATE events SET delivered=1 WHERE id=?", (id,))
+            return db.execute(
+                "UPDATE events SET delivered=1 WHERE id=? AND account=? AND unique_key=? AND kind='notification'",
+                (id, account, unique_key),
+            ).rowcount == 1
 
     @observed('storage.prune_duplicates')
     def prune_duplicate_events(self, batch=2000):

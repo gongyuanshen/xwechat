@@ -1,52 +1,40 @@
 // Actual Vue components in an isolated Chrome profile; fixture API only.
-const { spawn } = require('node:child_process')
+const launch = require('./fixture-browser.cjs')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const assert = require('node:assert/strict')
 const { parseArgs } = require('node:util')
-const { values } = parseArgs({ options: { browser: { type: 'string' }, output: { type: 'string' }, fixture: { type: 'string', default: 'http://127.0.0.1:3078/tests/fixtures/auto-reply.html' } } })
+const { values } = parseArgs({ options: { playwright: { type: 'string' }, browser: { type: 'string' }, output: { type: 'string' },
+  'review-only': { type: 'boolean' }, fixture: { type: 'string', default: 'http://127.0.0.1:3078/tests/fixtures/auto-reply.html' } } })
 if (!values.browser || !values.output) throw new Error('Require --browser and --output')
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 async function main() {
   const output = path.resolve(values.output)
   await fs.mkdir(output, { recursive: true })
-  const profile = await fs.mkdtemp(path.join(output, 'isolated-profile-'))
-  const browser = spawn(values.browser, ['--headless', '--disable-gpu', '--no-first-run', '--disable-background-networking', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=3079', `--user-data-dir=${profile}`, 'about:blank'], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })
   const result = { synthetic_only: true, model_calls: 0, wechat_sends: 0, checks: [], errors: [] }
-  let socket, counter = 0, evaluate, acceptHistoryConfirm = false
-  const pending = new Map()
-  const send = (method, params = {}) => new Promise((resolve, reject) => { const id = ++counter; const timer = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)) }, 12000); pending.set(id, { resolve, reject, timer }); socket.send(JSON.stringify({ id, method, params })) })
+  let session, acceptHistoryConfirm = false
   try {
-    let pages
-    for (let attempt = 0; attempt < 80; attempt++) {
-      try { pages = await (await fetch('http://127.0.0.1:3079/json/list')).json(); if (pages.some(page => page.type === 'page')) break } catch (error) { if (attempt === 79) throw error }
-      await pause(100)
-    }
-    socket = new WebSocket(pages.find(page => page.type === 'page').webSocketDebuggerUrl)
-    await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject })
-    socket.onmessage = event => {
-      const message = JSON.parse(event.data)
-      if (message.id) { const call = pending.get(message.id); if (!call) return; pending.delete(message.id); clearTimeout(call.timer); message.error ? call.reject(new Error(JSON.stringify(message.error))) : call.resolve(message.result) }
-      if (message.method === 'Runtime.exceptionThrown') result.errors.push(message.params.exceptionDetails.exception?.description || message.params.exceptionDetails.text)
-      if (message.method === 'Page.javascriptDialogOpening') {
-        result.dialogs = [...(result.dialogs || []), message.params.message]
-        send('Page.handleJavaScriptDialog', { accept: acceptHistoryConfirm }).catch(error => result.errors.push(error.message))
-      }
-    }
-    await send('Page.enable'); await send('Runtime.enable')
-    evaluate = async expression => { const response = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }); if (response.exceptionDetails) throw new Error(JSON.stringify(response.exceptionDetails)); return response.result.value }
-    const wait = async expression => { for (let attempt = 0; attempt < 100; attempt++) { if (await evaluate(expression)) return; await pause(100) } throw new Error(`Condition failed: ${expression}`) }
+    session = await launch(values, output, result, message => {
+      result.dialogs = [...(result.dialogs || []), message]
+      return acceptHistoryConfirm
+    })
+    const { send, evaluate, wait } = session
     const shot = async name => { const metrics = await send('Page.getLayoutMetrics'); const capture = await send('Page.captureScreenshot', name.endsWith('-dropdown') ? { format: 'png', captureBeyondViewport: false } : { format: 'png', captureBeyondViewport: true, clip: { x: 0, y: 0, width: Math.max(metrics.cssContentSize.width, metrics.cssLayoutViewport.clientWidth), height: Math.max(metrics.cssContentSize.height, metrics.cssLayoutViewport.clientHeight), scale: 1 } }); await fs.writeFile(path.join(output, `${name}.png`), Buffer.from(capture.data, 'base64')) }
-    for (const [name, width, mode, unselected, zoom = 1, running = false, historyCase = false] of [
+    const historyCases = [
+      ['history-desktop', 1100, 'review-dialog', false, 1, false, true], ['history-narrow', 540, 'review-dialog', false, 1, false, true],
+    ]
+    const cases = values['review-only'] ? historyCases : [
       ['model-unselected-desktop', 1280, 'settings-dialog', true], ['model-selected-desktop', 1280, 'settings-dialog'],
       ['model-narrow', 560, 'settings-dialog', true], ['model-zoomed', 1200, 'settings-dialog', true, 1.5],
       ['settings-desktop', 1280, 'settings'], ['settings-narrow', 560, 'settings'], ['toolbar-desktop', 1100, 'chat'], ['toolbar-narrow', 390, 'chat'],
+      ['toolbar-plan-desktop', 1100, 'chat-plan'], ['toolbar-plan-narrow', 390, 'chat-plan'],
       ['scope-running-desktop', 1280, 'settings-dialog', false, 1, true], ['scope-running-narrow', 560, 'settings-dialog', false, 1, true],
-      ['history-desktop', 1100, 'settings-dialog', false, 1, false, true], ['history-narrow', 540, 'settings-dialog', false, 1, false, true],
-    ]) {
+      ...historyCases,
+    ]
+    for (const [name, width, mode, unselected, zoom = 1, running = false, historyCase = false] of cases) {
       await send('Emulation.setDeviceMetricsOverride', { width, height: zoom > 1 ? 800 : 980, deviceScaleFactor: zoom, mobile: false })
       await send('Page.navigate', { url: `${values.fixture}?mode=${mode}${unselected ? '&unselected' : ''}${running ? '&running&many' : ''}${historyCase ? '&history' : ''}` })
-      await wait(mode !== 'chat' ? 'document.querySelector(".ar-content")' : 'document.querySelector(".auto-reply-control [role=status]")?.textContent.includes("待核对")')
+      await wait(!mode.startsWith('chat') ? 'document.querySelector(".ar-content")' : 'document.querySelector(".auto-reply-control [role=status]")?.textContent.includes("待核实")')
       if (name.startsWith('model-')) {
         await evaluate('document.querySelector(".ar-model summary").scrollIntoView({block:"center"})')
         await evaluate('document.querySelector(".ar-model summary").click()')
@@ -94,6 +82,17 @@ async function main() {
         await wait('document.querySelector(".ar-pagination").textContent.includes("共 6 条 · 第 1 页")')
         assert.equal(await evaluate('document.querySelectorAll(".ar-records > li").length'), 5)
         assert.equal(await evaluate('[...document.querySelector(".ar-records > li").querySelectorAll("button")].some(button=>button.textContent.trim()==="删除记录")'), false)
+        await evaluate('document.querySelector(".ar-records > li details summary").click()')
+        const receipts = await evaluate(`(() => {
+          const row = document.querySelector('.ar-records > li');
+          return { batch: row.querySelector('[data-testid="auto-reply-batch-evidence"]').innerText,
+            segments: [...row.querySelectorAll('[data-testid="auto-reply-segment-evidence"] div')].map(e => e.innerText),
+            partialWarning: row.querySelector('.ar-review').innerText.includes('分段回执不能证明整批已发出'),
+            identifierExposed: row.innerHTML.includes('fixture-private-segment-server-id') }
+        })()`)
+        assert.deepEqual(receipts, { batch: '无批次级回执，见下方分段回执。',
+          segments: ['第 1 段：服务端已受理', '第 2 段：本地已观测发出'], partialWarning: true, identifierExposed: false })
+        result.checks.push({ name: `${name}-partial-receipts`, receipts })
         await evaluate('document.querySelector(".ar-history").scrollIntoView({block:"start"})')
         await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
         await shot(`${name}-page-one`)
@@ -108,7 +107,7 @@ async function main() {
         assert.equal(await evaluate('document.querySelectorAll(".ar-records > li").length'), 5)
         assert.equal(await evaluate('[...document.querySelectorAll(".ar-pagination button")].every(button=>button.disabled)'), true)
         await evaluate('document.querySelector("[aria-label=记录状态筛选]").click()')
-        await evaluate('[...document.querySelectorAll(".ui-select-menu [role=option]")].find(option=>option.textContent.trim()==="待核对").click()')
+        await evaluate('[...document.querySelectorAll(".ui-select-menu [role=option]")].find(option=>option.textContent.trim()==="待核实").click()')
         await wait('document.querySelector(".ar-pagination")?.textContent.includes("共 1 条 · 第 1 页")')
         const bulkButton = '[...document.querySelectorAll(".ar-history > .ar-heading button")].find(button=>button.textContent.trim()==="一键删除")'
         await evaluate(`${bulkButton}.click()`)
@@ -119,7 +118,7 @@ async function main() {
         acceptHistoryConfirm = false
         await wait('document.querySelector(".ar-history > [role=status]")?.textContent === "已删除 4 条回复记录。"')
         await wait('document.querySelector(".ar-pagination")?.textContent.includes("共 1 条 · 第 1 页")')
-        assert.equal(await evaluate('document.querySelector("[aria-label=记录状态筛选]").textContent.trim()'), '待核对')
+        assert.equal(await evaluate('document.querySelector("[aria-label=记录状态筛选]").textContent.trim()'), '待核实')
         assert.equal(await evaluate('document.querySelectorAll(".ar-records > li").length'), 1)
         assert.equal(await evaluate('document.querySelector(".ar-records > li strong").textContent'), '产品测试群')
         assert.equal(await evaluate('[...document.querySelectorAll(".ar-records button")].some(button=>button.textContent.trim()==="删除记录")'), false)
@@ -135,22 +134,75 @@ async function main() {
         const widthCheck = await evaluate('({scroll:document.querySelector(".qa-dialog-scroll").scrollWidth,client:document.querySelector(".qa-dialog-scroll").clientWidth})')
         assert.ok(widthCheck.scroll <= widthCheck.client, JSON.stringify(widthCheck))
         result.checks.push({ name: `${name}-pagination-delete-bulk`, widthCheck, headingButtons, historyRequests })
+        const refresh = '[...document.querySelectorAll(".ar-history > .ar-heading button")].find(button=>button.textContent.trim()==="刷新状态")'
+        const review = 'document.querySelector(".ar-review button")'
+        await evaluate(`window.autoReplyAcceptance.failNextHistory(); ${refresh}.click()`)
+        await wait(`document.querySelector('.ar-history [role="alert"]')?.textContent.includes('合成历史读取故障') && ${review}?.disabled`)
+        await evaluate(`${review}.click()`)
+        const reviewWrites = 'window.autoReplyAcceptance.requests.filter(request=>request.method==="POST")'
+        assert.deepEqual(await evaluate(reviewWrites), [])
+        await evaluate(`${refresh}.click()`)
+        await wait(`!${review}?.disabled && ${review} !== null`)
+        await evaluate(`window.autoReplyAcceptance.loseNextReviewReceipt(); ${review}.click()`)
+        await wait(`document.querySelector('.ar-history [role="alert"]')?.textContent.includes('无法确认操作结果') && ${review}?.disabled`)
+        assert.equal(await evaluate(`${bulkButton}.disabled`), true)
+        await evaluate(`${review}.click()`)
+        const post = [{ path: '/auto-reply/review', method: 'POST', retry: 0 }]
+        assert.deepEqual(await evaluate(reviewWrites), post)
+        await shot(`${name}-unknown-review`)
+        await evaluate(`${refresh}.click()`)
+        await wait('!document.querySelector(".ar-history [role=alert]") && document.querySelector(".ar-empty")')
+        await evaluate('document.querySelector("[aria-label=记录状态筛选]").click()')
+        await evaluate('[...document.querySelectorAll(".ui-select-menu [role=option]")].find(option=>option.textContent.trim()==="全部状态").click()')
+        await wait('document.querySelector(".ar-records").textContent.includes("人工核对已发出") && !document.querySelector(".ar-review")')
+        assert.deepEqual(await evaluate(reviewWrites), post)
+        result.checks.push({ name: `${name}-review-reconciliation`, staleHistoryWrites: 0, reviewWrites: post, terminalFoundByRead: true })
       }
-      const layout = await evaluate(`({ width: innerWidth, documentWidth: document.documentElement.scrollWidth, toolbar: (()=>{const e=document.querySelector('.chat-input-tools');if(!e)return null;return {flexWrap:getComputedStyle(e).flexWrap,whiteSpace:getComputedStyle(e).whiteSpace,children:[...e.children].map(x=>({top:x.getBoundingClientRect().top,height:x.getBoundingClientRect().height})),controlWhiteSpace:getComputedStyle(document.querySelector('.auto-reply-control')).whiteSpace}})(),requests:window.autoReplyAcceptance.requests })`)
+      const layout = await evaluate(`(() => {
+        const tools = document.querySelector('.chat-input-tools')
+        const rect = selector => document.querySelector(selector).getBoundingClientRect()
+        const toolbar = tools && {
+          flexWrap: getComputedStyle(tools).flexWrap,
+          controlWhiteSpace: getComputedStyle(document.querySelector('.auto-reply-control')).whiteSpace,
+          tops: [...tools.children].map(child => child.getBoundingClientRect().top),
+          overflow: tools.parentElement.scrollWidth - tools.parentElement.clientWidth,
+          editor: rect('.chat-input-textarea').height,
+          footerFits: rect('.chat-input-footer').bottom <= rect('.message-input-workspace').bottom,
+        }
+        return { width: innerWidth, documentWidth: document.documentElement.scrollWidth, toolbar, requests: window.autoReplyAcceptance.requests }
+      })()`)
       assert.ok(layout.documentWidth <= width, JSON.stringify(layout))
-      assert.ok(layout.requests.every(request => request.method === 'GET' || (historyCase && request.method === 'DELETE' && (request.path.startsWith('/auto-reply/history/') || request.path.startsWith('/auto-reply/history?')))))
+      assert.ok(layout.requests.every(request => request.method === 'GET' || (historyCase && (
+        (request.method === 'DELETE' && (request.path.startsWith('/auto-reply/history/') || request.path.startsWith('/auto-reply/history?'))) ||
+        (request.method === 'POST' && request.path === '/auto-reply/review' && request.retry === 0)))))
       assert.deepEqual(await evaluate('({synthetic_only:window.autoReplyAcceptance.synthetic_only,model_calls:window.autoReplyAcceptance.model_calls,wechat_sends:window.autoReplyAcceptance.wechat_sends})'), { synthetic_only: true, model_calls: 0, wechat_sends: 0 })
-      if (layout.toolbar) { assert.equal(layout.toolbar.flexWrap, 'nowrap'); assert.equal(layout.toolbar.controlWhiteSpace, 'nowrap'); assert.ok(Math.max(...layout.toolbar.children.map(item => item.top)) - Math.min(...layout.toolbar.children.map(item => item.top)) < 3) }
+      if (layout.toolbar) {
+        assert.equal(await evaluate("document.querySelectorAll('.chat-input-footer .plan-usage').length"), mode === 'chat-plan' ? 1 : 0)
+        const { flexWrap, controlWhiteSpace, tops, overflow, editor, footerFits } = layout.toolbar
+        assert.equal(controlWhiteSpace, 'nowrap')
+        assert.equal(flexWrap, width <= 900 ? 'wrap' : 'nowrap')
+        if (width > 900) assert.ok(Math.max(...tops) - Math.min(...tops) < 3)
+        assert.equal(overflow, 0)
+        assert.ok(editor >= 23 && footerFits, JSON.stringify(layout.toolbar))
+      }
       result.checks.push({ name, ...layout }); await shot(name)
     }
+    assert.deepEqual(result.blocked_requests, [])
     assert.deepEqual(result.errors, []); result.passed = true
   } catch (error) {
     result.passed = false; result.failure = error.stack; process.exitCode = 1
-    if (evaluate) { try { result.debug = await evaluate('({body:document.body.textContent,requests:window.autoReplyAcceptance?.requests})') } catch (debugError) { result.debug_error = debugError.message } }
+    if (session) {
+      try {
+        result.debug = await session.evaluate('({body:document.body.innerText,requests:window.autoReplyAcceptance?.requests})')
+        const screenshot = await session.send('Page.captureScreenshot', { format: 'png' })
+        await fs.writeFile(path.join(output, 'failure.png'), Buffer.from(screenshot.data, 'base64'))
+      } catch (captureError) { result.capture_error = captureError.message }
+    }
   } finally {
-    if (socket?.readyState === 1) { try { await send('Browser.close') } catch (error) { result.cleanup_error = error.message }; socket.close() }
-    if (browser.exitCode === null && browser.signalCode === null) browser.kill()
-    for (const call of pending.values()) clearTimeout(call.timer)
+    if (session) {
+      await session.close()
+      result.browser_closed = true
+    }
     await fs.writeFile(path.join(output, 'result.json'), JSON.stringify(result, null, 2))
     console.log(JSON.stringify({ passed: result.passed, checks: result.checks.map(check => check.name), errors: result.errors, failure: result.failure, output }, null, 2))
   }

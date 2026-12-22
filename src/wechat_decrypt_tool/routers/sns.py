@@ -1,32 +1,53 @@
+from ..sqlite_diagnostics import open_sqlite_readonly
 from bisect import bisect_left, bisect_right
 from ..account_workers import account_to_thread
+from contextlib import closing
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 import base64
 import hashlib
 import json
 import re
-import httpx
 import html # 修复&amp;转义的问题！！！
 import sqlite3
 import threading
 import time
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 from typing import Any, Optional
 from urllib.parse import urlparse
 
 from starlette.background import BackgroundTask
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response, FileResponse
+from pydantic import BaseModel, StrictBool
 
+from ..access_control import local_only
 from ..account_identity import resolve_account_self_username
-from ..chat_helpers import _load_contact_rows, _pick_display_name, _resolve_account_dir
+from ..chat_helpers import _load_contact_rows, _local_month_range_epoch_seconds, _pick_display_name, _resolve_account_dir
 from ..logging_config import get_logger
 from ..data_source import normalize_data_source
-from ..snapshot_registry import resolve_account_database_dir
+from ..runtime_caches import register_lru_cache
+from ..snapshot_registry import account_work, resolve_account_database_dir, snapshot_read_scope
+from ..sns_archive import (
+    RETAINED_POST_BADGE_TEXT,
+    SnsRetentionError,
+    build_sns_snapshot_status,
+    clear_sns_retention_archive,
+    get_disappeared_author_counts,
+    get_retained_posts_by_tids,
+    get_sns_retention_cache_fingerprint,
+    get_sns_retention_db_path,
+    get_sns_retention_status,
+    open_sns_retention_readonly,
+    parse_unsigned_post_id,
+    set_sns_retention_enabled,
+    sync_sns_retention_for_snapshot,
+    to_unsigned_i64_str,
+)
 from ..media_helpers import _read_and_maybe_decrypt_media, _resolve_account_wxid_dir
-from ..path_fix import PathFixRoute
 from ..perf_trace import create_perf_trace
 from .. import sns_media as _sns_media
 
@@ -37,21 +58,21 @@ except Exception:
 
 logger = get_logger(__name__)
 
-router = APIRouter(route_class=PathFixRoute)
+router = APIRouter()
 
 _SNS_VIDEO_KEY_RE = re.compile(r'<enc\s+key="(\d+)"', flags=re.IGNORECASE)
 _MP_BIZ_RE = re.compile(r"__biz=([A-Za-z0-9_=+-]+)")
 _ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 _SNS_APP_NAME_RE = re.compile(r"<appname[^>]*>([\s\S]*?)</appname>", flags=re.IGNORECASE)
 _SNS_XML_CDATA_BLOCK_RE = re.compile(r"<!\[CDATA\[[\s\S]*?\]\]>", flags=re.IGNORECASE)
-_SNS_XML_BARE_AMP_RE = re.compile(r"&(?!(?:[a-zA-Z]+|#\d+|#x[0-9a-fA-F]+);)")
+_SNS_XML_NONSTANDARD_AMP_RE = re.compile(
+    r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)(?:[a-zA-Z][a-zA-Z0-9]*;)?"
+)
 _SNS_XML_INVALID_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
 # Key: (account_dir.name, sorted(usernames), keyword) -> (expires_at_ts, force_sqlite)
 _SNS_MEDIA_SLOW_LOOKUP_LIMITER = threading.BoundedSemaphore(4)
-_SNS_INDEX_SCHEDULE_LOCK = threading.Lock()
-_SNS_INDEX_SCHEDULED: set[str] = set()
 
 
 
@@ -72,11 +93,7 @@ def _parse_csv_list(raw: Optional[str]) -> list[str]:
     return [p.strip() for p in s.split(",") if p.strip()]
 
 
-def _safe_int(v: Any) -> int:
-    try:
-        return int(v)
-    except Exception:
-        return 0
+from ..shared_utils import safe_int as _safe_int
 
 
 
@@ -89,10 +106,9 @@ def _to_unsigned_i64_str(v: Any) -> str:
     Frontend cache-key formulas expect the *unsigned* decimal string.
     """
     try:
-        x = int(v)
+        return to_unsigned_i64_str(v)
     except Exception:
         return str(v or "").strip()
-    return str(x & 0xFFFFFFFFFFFFFFFF)
 
 
 
@@ -122,7 +138,7 @@ def _build_biz_to_official_index(contact_db_path: str, mtime_ns: int, size: int)
     if not contact_db_path:
         return out
 
-    conn = sqlite3.connect(str(contact_db_path))
+    conn = open_sqlite_readonly(contact_db_path)
     conn.row_factory = sqlite3.Row
     try:
         try:
@@ -210,7 +226,7 @@ def _sanitize_wechat_xml_for_et(xml_text: str) -> str:
     WeChat Moments "XML" is sometimes not well-formed XML (commonly: raw `&` inside URLs),
     which breaks `xml.etree.ElementTree.fromstring`. We keep CDATA blocks intact and:
     - strip invalid control chars
-    - escape bare `&` outside CDATA blocks
+    - escape bare `&` and normalize HTML-only entities outside CDATA blocks
     """
 
     s = str(xml_text or "")
@@ -219,18 +235,21 @@ def _sanitize_wechat_xml_for_et(xml_text: str) -> str:
 
     s = _SNS_XML_INVALID_CHARS_RE.sub("", s)
 
+    def xml_entity(match: re.Match) -> str:
+        return html.escape(html.unescape(match.group()))
+
     parts: list[str] = []
     last = 0
     for m in _SNS_XML_CDATA_BLOCK_RE.finditer(s):
         head = s[last : m.start()]
         if head:
-            parts.append(_SNS_XML_BARE_AMP_RE.sub("&amp;", head))
+            parts.append(_SNS_XML_NONSTANDARD_AMP_RE.sub(xml_entity, head))
         parts.append(m.group(0))
         last = m.end()
 
     tail = s[last:]
     if tail:
-        parts.append(_SNS_XML_BARE_AMP_RE.sub("&amp;", tail))
+        parts.append(_SNS_XML_NONSTANDARD_AMP_RE.sub(xml_entity, tail))
 
     return "".join(parts)
 
@@ -247,21 +266,12 @@ def _decode_sns_text_blob(value: Any) -> str:
     if value is None:
         return ""
 
-    if isinstance(value, memoryview):
-        raw = bytes(value)
-        if raw and zstd is not None and raw.startswith(_ZSTD_MAGIC):
-            try:
-                raw = zstd.decompress(raw)
-            except Exception:
-                pass
-        try:
-            s = raw.decode("utf-8", errors="ignore")
-        except Exception:
-            s = ""
-        s = html.unescape(str(s or "").strip())
-        return s if _looks_like_xml_text(s) else (str(s or "").strip())
+    def unwrap_xml(text: str) -> str:
+        # Leave entities inside XML to ElementTree; only the entire document may need unescaping.
+        text = text.strip().removeprefix("\ufeff")
+        return text if _looks_like_xml_text(text) else html.unescape(text)
 
-    if isinstance(value, (bytes, bytearray)):
+    if isinstance(value, (bytes, bytearray, memoryview)):
         raw = bytes(value)
         if raw and zstd is not None and raw.startswith(_ZSTD_MAGIC):
             try:
@@ -272,15 +282,14 @@ def _decode_sns_text_blob(value: Any) -> str:
             s = raw.decode("utf-8", errors="ignore")
         except Exception:
             s = ""
-        s = html.unescape(str(s or "").strip())
-        return s if _looks_like_xml_text(s) else (str(s or "").strip())
+        return unwrap_xml(s)
 
     try:
         text = str(value or "")
     except Exception:
         return ""
 
-    text = html.unescape(text.strip())
+    text = unwrap_xml(text)
     if not text:
         return ""
 
@@ -288,7 +297,7 @@ def _decode_sns_text_blob(value: Any) -> str:
         return text
 
     def _accept_xml(decoded: str) -> str:
-        s2 = html.unescape(str(decoded or "").strip())
+        s2 = unwrap_xml(decoded)
         return s2 if _looks_like_xml_text(s2) else ""
 
     # Hex string (optionally prefixed with 0x)
@@ -365,6 +374,30 @@ def _build_location_text(node: Optional[ET.Element]) -> str:
     return ""
 
 
+def _timeline_xml_root(xml_text: str) -> Optional[ET.Element]:
+    if not xml_text:
+        return None
+    try:
+        return ET.fromstring(xml_text)
+    except ET.ParseError:
+        pass
+    try:
+        return ET.fromstring(_sanitize_wechat_xml_for_et(xml_text))
+    except ET.ParseError:
+        return None
+
+
+def _timeline_create_time(root: ET.Element) -> int:
+    post = root if root.tag == "TimelineObject" else root.find(".//TimelineObject")
+    # A comment timestamp does not make a post with missing time eligible.
+    return _safe_int((post if post is not None else root).findtext("createTime"))
+
+
+def _timeline_type(root: ET.Element) -> int:
+    value = (root.findtext(".//ContentObject/type") or "").strip()
+    return _safe_int(value or root.findtext(".//type"))
+
+
 def _parse_timeline_xml(xml_text: str, fallback_username: str) -> dict[str, Any]:
     out: dict[str, Any] = {
         "username": fallback_username,
@@ -382,14 +415,8 @@ def _parse_timeline_xml(xml_text: str, fallback_username: str) -> dict[str, Any]
         "finderLive": {},
     }
 
-    xml_str = _decode_sns_text_blob(xml_text)
-    if not xml_str:
-        return out
-
-
-    try:
-        root = ET.fromstring(_sanitize_wechat_xml_for_et(xml_str))
-    except Exception:
+    root = _timeline_xml_root(_decode_sns_text_blob(xml_text))
+    if root is None:
         return out
 
     # External share source label (e.g. QQ音乐 / 哔哩哔哩) is usually stored in `<appInfo><appName>...`.
@@ -439,12 +466,12 @@ def _parse_timeline_xml(xml_text: str, fallback_username: str) -> dict[str, Any]
 
     out["username"] = _find_text(".//TimelineObject/username", ".//TimelineObject/user_name",
                                  ".//username") or fallback_username
-    out["createTime"] = _safe_int(_find_text(".//TimelineObject/createTime", ".//createTime"))
+    out["createTime"] = _timeline_create_time(root)
     out["contentDesc"] = _find_text(".//TimelineObject/contentDesc", ".//contentDesc")
     out["location"] = _build_location_text(root.find(".//location"))
 
     # --- 提取内容类型 ---
-    post_type = _safe_int(_find_text(".//ContentObject/type", ".//type"))
+    post_type = _timeline_type(root)
     out["type"] = post_type
 
     # --- 如果是公众号文章 (Type 3) ---
@@ -1091,56 +1118,34 @@ def _resolve_sns_cached_video_path(
 
     return None
 
-def _get_sns_covers(account_dir: Path, target_wxid: str, limit: int=20) -> list[dict[str, Any]]:
-    """无论多古老，强行揪出用户的朋友圈封面历史 (type=7)。
+@lru_cache(maxsize=64)
+def _load_sns_covers_cached(
+    sns_db_path_str: str,
+    _sns_mtime_ns: int,
+    _sns_size: int,
+    _sns_wal_mtime_ns: int,
+    _sns_wal_size: int,
+    _sns_hdr_token: bytes,
+    wxid: str,
+    lim: int,
+) -> tuple[dict[str, Any], ...]:
+    sns_db_path = Path(sns_db_path_str)
+    if not sns_db_path.exists():
+        return ()
 
-    返回倒序（最新在前）的列表，包含 createTime 便于前端叠加显示。
-    """
-    wxid = str(target_wxid or "").strip()
-    if not wxid:
-        return []
-
-    try:
-        lim = int(limit or 20)
-    except Exception:
-        lim = 20
-    if lim <= 0:
-        lim = 1
-    # Keep payload bounded; cover history isn't worth huge queries.
-    if lim > 50:
-        lim = 50
-
-    wxid_esc = wxid.replace("'", "''")
-    cover_sql = (
-        "SELECT tid, content FROM SnsTimeLine "
-        f"WHERE user_name = '{wxid_esc}' AND content LIKE '%<type>7</type>%' "
-        "ORDER BY tid DESC "
-        f"LIMIT {lim}"
-    )
-
-    rows: list[dict[str, Any]] = []
-
-    # 1) Prefer real-time WCDB if available (reads db_storage/sns/sns.db).
-
-    # 2) Fallback to local decrypted snapshot sns.db.
-    if not rows:
-        sns_db_path = resolve_account_database_dir(account_dir) / "sns.db"
-        if sns_db_path.exists():
-            try:
-                # 只读模式防止锁死
-                conn_sq = sqlite3.connect(f"file:{sns_db_path}?mode=ro", uri=True)
-                conn_sq.row_factory = sqlite3.Row
-                rows_sq = conn_sq.execute(cover_sql).fetchall()
-                conn_sq.close()
-                rows = [{"tid": r["tid"], "content": r["content"]} for r in (rows_sq or [])]
-            except Exception as e:
-                logger.warning("[sns] SQLite cover fetch failed: %s", e)
+    with closing(open_sqlite_readonly(sns_db_path)) as conn_sq:
+        conn_sq.row_factory = sqlite3.Row
+        rows_sq = conn_sq.execute(
+            "SELECT tid, content FROM SnsTimeLine "
+            "WHERE user_name = ? AND content LIKE '%<type>7</type>%' "
+            "ORDER BY tid DESC LIMIT ?",
+            (wxid, lim),
+        ).fetchall()
+        rows = [{"tid": r["tid"], "content": r["content"]} for r in (rows_sq or [])]
 
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for rr in rows:
-        if not isinstance(rr, dict):
-            continue
         cover_xml = rr.get("content")
         if not cover_xml:
             continue
@@ -1170,7 +1175,41 @@ def _get_sns_covers(account_dir: Path, target_wxid: str, limit: int=20) -> list[
                 "type": 7,
             }
         )
-    return out
+    return tuple(out)
+
+
+register_lru_cache("sns._load_sns_covers_cached", _load_sns_covers_cached)
+
+
+def _get_sns_covers(account_dir: Path, target_wxid: str, limit: int=20) -> list[dict[str, Any]]:
+    """无论多古老，强行揪出用户的朋友圈封面历史 (type=7)。
+
+    返回倒序（最新在前）的列表，包含 createTime 便于前端叠加显示。
+    """
+    wxid = str(target_wxid or "").strip()
+    if not wxid:
+        return []
+
+    try:
+        lim = int(limit or 20)
+    except Exception:
+        lim = 20
+    if lim <= 0:
+        lim = 1
+    # Keep payload bounded; cover history isn't worth huge queries.
+    if lim > 50:
+        lim = 50
+
+    sns_db_path = resolve_account_database_dir(account_dir) / "sns.db"
+    if not sns_db_path.exists():
+        return []
+    sns_ver = _sns_file_version(sns_db_path)
+    try:
+        cached = _load_sns_covers_cached(str(sns_db_path), *sns_ver, wxid, lim)
+    except Exception as e:
+        logger.warning("[sns] SQLite cover fetch failed: %s", e)
+        return []
+    return [dict(item) for item in cached]
 
 
 @router.get("/api/sns/self_info", summary="获取个人信息（wxid和nickname）")
@@ -1240,50 +1279,688 @@ def api_sns_self_info(account: Optional[str] = None, source: str = "auto"):
     }
 
 
-def _build_sns_snapshot_status(account_dir: Path) -> dict[str, Any]:
-    account_dir = Path(account_dir)
-    sns_db_path = resolve_account_database_dir(account_dir) / "sns.db"
-    candidates = [sns_db_path, Path(f"{sns_db_path}-wal")]
-    file_stats: list[tuple[str, int, int]] = []
-    for candidate in candidates:
+def _build_sns_snapshot_status(sns_db_path: Path) -> dict[str, Any]:
+    return build_sns_snapshot_status(sns_db_path)
+
+
+def _sns_generation_name(account_dir: Path, sns_db_path: Path) -> str:
+    return sns_db_path.parent.parents[1].name if sns_db_path.parent != account_dir else "legacy"
+
+
+def _clear_sns_retention_dependent_caches() -> None:
+    clear_sns_calendar_cache()
+    _load_sns_users_cached.cache_clear()
+
+
+class SnsRetentionSettingsRequest(BaseModel):
+    account: Optional[str] = None
+    enabled: StrictBool
+
+
+@router.get("/api/sns/retention", dependencies=[Depends(local_only)], summary="获取朋友圈本地只读留存状态")
+def api_get_sns_retention(account: Optional[str] = None):
+    account_dir = _resolve_account_dir(account)
+    with account_work(account_dir):
+        database_dir = resolve_account_database_dir(account_dir)
+        sns_db_path = database_dir / "sns.db"
+        generation_name = _sns_generation_name(account_dir, sns_db_path)
         try:
-            stat = candidate.stat()
-        except FileNotFoundError:
-            continue
-        file_stats.append((candidate.name, int(stat.st_mtime_ns), int(stat.st_size)))
+            return get_sns_retention_status(
+                account_dir,
+                sns_db_path=sns_db_path,
+                generation_name=generation_name,
+            )
+        except SnsRetentionError as exc:
+            logger.error("[sns] retention status read failed: %s", exc)
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except (OSError, sqlite3.Error) as exc:
+            logger.exception("[sns] retention status unexpected read failure")
+            raise HTTPException(status_code=500, detail="读取朋友圈本地留存状态失败，请检查本地数据库。") from exc
 
-    db_available = any(name == "sns.db" for name, _mtime, _size in file_stats)
-    if not db_available:
-        return {"status": "ok", "available": False, "version": "", "mtimeNs": 0, "size": 0}
 
-    version_payload = json.dumps([str(sns_db_path), file_stats], ensure_ascii=True, separators=(",", ":"))
-    version = hashlib.sha256(version_payload.encode("utf-8")).hexdigest()[:24]
-    return {
-        "status": "ok",
-        "available": True,
-        "version": version,
-        "mtimeNs": max((mtime for _name, mtime, _size in file_stats), default=0),
-        "size": sum(size for _name, _mtime, size in file_stats),
-    }
+@router.put("/api/sns/retention", dependencies=[Depends(local_only)], summary="设置朋友圈本地只读留存开关")
+def api_update_sns_retention(payload: SnsRetentionSettingsRequest):
+    account_dir = _resolve_account_dir(payload.account)
+    with account_work(account_dir):
+        database_dir = resolve_account_database_dir(account_dir)
+        sns_db_path = database_dir / "sns.db"
+        generation_name = _sns_generation_name(account_dir, sns_db_path)
+        try:
+            result = set_sns_retention_enabled(
+                account_dir,
+                bool(payload.enabled),
+                sns_db_path=sns_db_path,
+                generation_name=generation_name,
+            )
+        except SnsRetentionError as exc:
+            logger.error("[sns] retention update failed: %s", exc)
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except (OSError, sqlite3.Error) as exc:
+            logger.exception("[sns] retention update unexpected failure")
+            raise HTTPException(status_code=500, detail="更新朋友圈本地留存设置失败，请检查本地数据库。") from exc
+    _clear_sns_retention_dependent_caches()
+    return result
+
+
+@router.delete("/api/sns/retention", dependencies=[Depends(local_only)], summary="清除当前账号朋友圈本地留存库")
+def api_clear_sns_retention(account: Optional[str] = None):
+    account_dir = _resolve_account_dir(account)
+    with account_work(account_dir):
+        database_dir = resolve_account_database_dir(account_dir)
+        sns_db_path = database_dir / "sns.db"
+        generation_name = _sns_generation_name(account_dir, sns_db_path)
+        try:
+            result = clear_sns_retention_archive(
+                account_dir,
+                sns_db_path=sns_db_path,
+                generation_name=generation_name,
+            )
+        except SnsRetentionError as exc:
+            logger.error("[sns] retention clear failed: %s", exc)
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except (OSError, sqlite3.Error) as exc:
+            logger.exception("[sns] retention clear unexpected failure")
+            raise HTTPException(status_code=500, detail="清除朋友圈本地留存库失败，请检查本地数据库。") from exc
+    _clear_sns_retention_dependent_caches()
+    return result
+
+
+def _current_sns_snapshot_version(account_dir: Path) -> str:
+    # Clear pinned scope entries so cross-generation atomic switches are observed
+    # even while account_work or SnapshotReadMiddleware pins the read generation.
+    with snapshot_read_scope(independent=True) as pins:
+        pins.clear()
+        return _build_sns_snapshot_status(resolve_account_database_dir(account_dir) / "sns.db")["version"]
 
 
 @router.get("/api/sns/snapshot/status", summary="获取朋友圈本地快照版本")
 def get_sns_snapshot_status(account: Optional[str] = None):
     """Return the local snapshot version."""
     account_dir = _resolve_account_dir(account)
-    return _build_sns_snapshot_status(account_dir)
+    return _build_sns_snapshot_status(resolve_account_database_dir(account_dir) / "sns.db")
 
 
+def _validate_timeline_range(start_time: Optional[int], end_time: Optional[int]) -> None:
+    if (start_time is not None and start_time < 0) or (end_time is not None and end_time < 0):
+        raise HTTPException(status_code=400, detail="朋友圈日期不能早于 Unix 时间起点。")
+    if start_time is not None and end_time is not None and start_time > end_time:
+        raise HTTPException(status_code=400, detail="朋友圈开始日期不能晚于结束日期。")
 
 
+def _timeline_authors(users: list[str]) -> tuple[list[str], list[Any]]:
+    if not users:
+        return [], []
+    placeholders = ",".join(["?"] * len(users))
+    return [f"user_name IN ({placeholders})"], list(users)
 
 
+def _matches_timeline_keyword(root: ET.Element, kw: str) -> bool:
+    # Locations and other post details may be attributes rather than element text.
+    return (not kw or any(kw in value.casefold() for value in root.itertext())
+            or any(kw in value.casefold() for node in root.iter() for value in node.attrib.values()))
 
 
+def _matches_timeline_date(timestamp: int, start: Optional[int], end: Optional[int]) -> bool:
+    return timestamp > 0 and (start is None or timestamp >= start) and (end is None or timestamp <= end)
 
 
+# Bounded in-memory daily calendar cache keyed by account, snapshot version,
+# normalized author filter, and normalized keyword. Cleared on lock / account switch.
+_SNS_CALENDAR_MIN_EPOCH = 1
+_SNS_CALENDAR_MAX_EPOCH = 253402300799  # 9999-12-31T23:59:59Z
+_SNS_CALENDAR_EXPAT_BATCH_SIZE = 64
 
 
+def _can_prereject_timeline_keyword(xml_text: str, kw: str, kw_has_space: bool) -> bool:
+    """Return True only when XML parsing/sanitization cannot possibly synthesize a match for kw."""
+    if not kw:
+        return False
+    # Entities (&...), CDATA/comments (<!...), processing instructions (<?...), and stripped control chars can join/decode text.
+    if "&" in xml_text or "<!" in xml_text or "<?" in xml_text:
+        return False
+    if _SNS_XML_INVALID_CHARS_RE.search(xml_text):
+        return False
+    # XML 1.0 normalizes CRLF -> LF and attribute \t/\r/\n -> space.
+    if kw_has_space and ("\r" in xml_text or "\t" in xml_text or "\n" in xml_text):
+        return False
+    return kw not in xml_text.casefold()
+
+
+def _is_batchable_timeline_xml(xml_text: str) -> bool:
+    if not xml_text or "<?" in xml_text or "<!" in xml_text or "xmlns" in xml_text:
+        return False
+    stripped = xml_text.strip()
+    if not stripped.startswith("<TimelineObject") or not stripped.endswith("</TimelineObject>"):
+        return False
+    if len(stripped) <= 32 or stripped[15] not in (">", " ", "\t", "\r", "\n"):
+        return False
+    first_open = stripped.find("<TimelineObject")
+    if stripped.find("<TimelineObject", first_open + 15) >= 0:
+        return False
+    first_close = stripped.find("</TimelineObject>")
+    return first_close == len(stripped) - 17
+
+
+def _iter_calendar_xml_records(
+    raw_rows: Any,
+    keyword: str,
+):
+    """Yield ('unreadable', 0) or ('ok', timestamp) for every matching non-cover post.
+
+    Uses batched C expat streaming parsing to avoid allocating tens of thousands of
+    ElementTree nodes on valid XML while preserving exact unreadable, missingTime,
+    cover-exclusion, first-element Element.text, and keyword semantics.
+    """
+    kw = keyword
+    kw_has_space = any(ch.isspace() for ch in kw) if kw else False
+
+    def _eval_single_via_et(xml_text: str):
+        root = _timeline_xml_root(xml_text)
+        if root is None:
+            return ("unreadable", 0)
+        if _timeline_type(root) == 7 or not _matches_timeline_keyword(root, kw):
+            return None
+        return ("ok", _timeline_create_time(root))
+
+    batch: list[str] = []
+
+    def _flush_batch():
+        if not batch:
+            return
+        if all(_is_batchable_timeline_xml(text) for text in batch):
+            if not kw:
+                records: list[tuple[str, int]] = []
+                stack: list[str] = []
+                ct_seen = False
+                ct_capturing = False
+                co_type_seen = False
+                co_type_capturing = False
+                any_type_seen = False
+                any_type_capturing = False
+                cur_ct = ""
+                cur_co_type = ""
+                cur_any_type = ""
+
+                def _start(name: str, _attrs: dict[str, str]) -> None:
+                    nonlocal ct_seen, ct_capturing, co_type_seen, co_type_capturing
+                    nonlocal any_type_seen, any_type_capturing, cur_ct, cur_co_type, cur_any_type
+                    # Opening any child stops direct-text capture (matching ET Element.text).
+                    if ct_capturing:
+                        ct_capturing = False
+                    if co_type_capturing:
+                        co_type_capturing = False
+                    if any_type_capturing:
+                        any_type_capturing = False
+                    d = len(stack) + 1
+                    if d == 2 and name == "TimelineObject":
+                        ct_seen = False
+                        co_type_seen = False
+                        any_type_seen = False
+                        cur_ct = ""
+                        cur_co_type = ""
+                        cur_any_type = ""
+                    elif d == 3 and name == "createTime" and not ct_seen:
+                        ct_seen = True
+                        ct_capturing = True
+                    elif name == "type":
+                        if d >= 3 and stack[-1] == "ContentObject" and not co_type_seen:
+                            co_type_seen = True
+                            co_type_capturing = True
+                        if not any_type_seen:
+                            any_type_seen = True
+                            any_type_capturing = True
+                    stack.append(name)
+
+                def _char_data(data: str) -> None:
+                    nonlocal cur_ct, cur_co_type, cur_any_type
+                    if ct_capturing:
+                        cur_ct += data
+                    if co_type_capturing:
+                        cur_co_type += data
+                    if any_type_capturing:
+                        cur_any_type += data
+
+                def _end(name: str) -> None:
+                    nonlocal ct_capturing, co_type_capturing, any_type_capturing
+                    d = len(stack)
+                    if ct_capturing and d == 3 and name == "createTime":
+                        ct_capturing = False
+                    if co_type_capturing and name == "type":
+                        co_type_capturing = False
+                    if any_type_capturing and name == "type":
+                        any_type_capturing = False
+                    if d == 2 and name == "TimelineObject":
+                        tval = cur_co_type.strip()
+                        post_type = _safe_int(tval or cur_any_type)
+                        if post_type != 7:
+                            records.append(("ok", _safe_int(cur_ct)))
+                    stack.pop()
+
+                parser = expat.ParserCreate()
+                parser.buffer_text = True
+                parser.StartElementHandler = _start
+                parser.EndElementHandler = _end
+                parser.CharacterDataHandler = _char_data
+                try:
+                    parser.Parse("<_r>" + "".join(batch) + "</_r>", True)
+                    yield from records
+                    batch.clear()
+                    return
+                except expat.ExpatError:
+                    pass
+            else:
+                parser = expat.ParserCreate()
+                try:
+                    parser.Parse("<_r>" + "".join(batch) + "</_r>", True)
+                    for text in batch:
+                        if _can_prereject_timeline_keyword(text, kw, kw_has_space):
+                            continue
+                        item = _eval_single_via_et(text)
+                        if item is not None:
+                            yield item
+                    batch.clear()
+                    return
+                except expat.ExpatError:
+                    pass
+        for text in batch:
+            item = _eval_single_via_et(text)
+            if item is not None:
+                yield item
+        batch.clear()
+
+    for (content,) in raw_rows:
+        batch.append(_decode_sns_text_blob(content))
+        if len(batch) >= _SNS_CALENDAR_EXPAT_BATCH_SIZE:
+            yield from _flush_batch()
+    yield from _flush_batch()
+
+
+@lru_cache(maxsize=256)
+def _sns_calendar_daily_counts_cached(
+    account: str,
+    snapshot_version: str,
+    usernames: tuple[str, ...],
+    keyword: str,
+    sns_db_path_str: str,
+    account_dir_str: str,
+    retention_fingerprint: str = "",
+    retained_only: bool = False,
+) -> tuple[dict[tuple[int, int], tuple[tuple[str, int], ...]], dict[tuple[int, int], tuple[int, ...]], int, int]:
+    path = Path(sns_db_path_str)
+    account_dir = Path(account_dir_str)
+    filters, params = _timeline_authors(list(usernames))
+    where = "WHERE " + filters[0] if filters else ""
+
+    month_day_counts: dict[tuple[int, int], dict[str, int]] = {}
+    month_timestamps: dict[tuple[int, int], list[int]] = {}
+    unreadable = missing_time = 0
+    # Stream XML only: cover metadata, media and contact enrichment belong to page reads.
+    if retention_fingerprint:
+        # Validate archive DB schema/header before attaching so corruption surfaces cleanly.
+        with closing(open_sns_retention_readonly(account_dir)):
+            pass
+        ret_db_path = get_sns_retention_db_path(account_dir)
+        ret_filters = ["r.account = ?", "r.post_type != 7", "cur.tid IS NULL"]
+        ret_params: list[Any] = [account]
+        if usernames:
+            marks = ",".join(["?"] * len(usernames))
+            ret_filters.append(f"r.user_name IN ({marks})")
+            ret_params.extend(usernames)
+        ret_where = " AND ".join(ret_filters)
+        if retained_only:
+            sql = (
+                "SELECT r.content "
+                "FROM ret.sns_retained_posts r "
+                "LEFT JOIN main.SnsTimeLine cur ON cur.tid = r.tid "
+                f"WHERE {ret_where}"
+            )
+            query_params: list[Any] = ret_params
+        else:
+            sql = (
+                f"SELECT content FROM main.SnsTimeLine {where} "
+                "UNION ALL "
+                "SELECT r.content "
+                "FROM ret.sns_retained_posts r "
+                "LEFT JOIN main.SnsTimeLine cur ON cur.tid = r.tid "
+                f"WHERE {ret_where}"
+            )
+            query_params = list(params) + ret_params
+    else:
+        ret_db_path = None
+        sql = f"SELECT content FROM SnsTimeLine {where}"
+        query_params = list(params)
+
+    with closing(open_sqlite_readonly(path)) as db:
+        if ret_db_path is not None:
+            db.execute("ATTACH DATABASE ? AS ret", (ret_db_path.resolve().as_uri() + "?mode=ro",))
+        for status, timestamp in _iter_calendar_xml_records(db.execute(sql, query_params), keyword):
+            if status == "unreadable":
+                unreadable += 1
+                continue
+            if timestamp <= 0:
+                missing_time += 1
+                continue
+            if not (_SNS_CALENDAR_MIN_EPOCH <= timestamp <= _SNS_CALENDAR_MAX_EPOCH):
+                continue
+            try:
+                dt = datetime.fromtimestamp(timestamp)
+            except (OSError, OverflowError, ValueError):
+                continue
+            ym = (dt.year, dt.month)
+            day = dt.date().isoformat()
+            bucket = month_day_counts.setdefault(ym, {})
+            bucket[day] = bucket.get(day, 0) + 1
+            month_timestamps.setdefault(ym, []).append(timestamp)
+
+    # Verify cross-generation snapshot stability BEFORE caching so torn reads are never cached.
+    if snapshot_version != _current_sns_snapshot_version(account_dir):
+        raise HTTPException(status_code=409, detail="朋友圈统计期间快照已变更，请刷新时间线。")
+
+    frozen_counts = {ym: tuple(sorted(days.items())) for ym, days in month_day_counts.items()}
+    frozen_timestamps = {ym: tuple(sorted(ts_list)) for ym, ts_list in month_timestamps.items()}
+    return frozen_counts, frozen_timestamps, unreadable, missing_time
+
+
+def clear_sns_calendar_cache() -> None:
+    """Clear the bounded in-memory SNS calendar daily count cache (e.g. on lock/account switch)."""
+    _sns_calendar_daily_counts_cached.cache_clear()
+
+
+@router.get("/api/sns/calendar", summary="按本地发帖日期统计朋友圈动态")
+def sns_calendar(
+    year: int = Query(ge=1971, le=9998),
+    month: int = Query(ge=1, le=12),
+    account: Optional[str] = None,
+    usernames: Optional[str] = None,
+    keyword: Optional[str] = None,
+    source: str = "auto",
+    start_time: Optional[int] = None,
+    end_time: Optional[int] = None,
+    snapshot_version: Optional[str] = None,
+    retained_only: bool = False,
+):
+    normalize_data_source(source)
+    _validate_timeline_range(start_time, end_time)
+    account_dir = _resolve_account_dir(account)
+    with account_work(account_dir):
+        path = resolve_account_database_dir(account_dir) / "sns.db"
+        try:
+            version = _build_sns_snapshot_status(path)["version"]
+            if not version:
+                raise HTTPException(status_code=404, detail="sns.db not found for this account.")
+            if snapshot_version is not None and snapshot_version != version:
+                raise HTTPException(status_code=409, detail="朋友圈快照已变更，请刷新时间线。")
+
+            retention_enabled = sync_sns_retention_for_snapshot(
+                account_dir,
+                sns_db_path=path,
+                snapshot_version=version,
+                generation_name=_sns_generation_name(account_dir, path),
+            )
+            if retained_only and not retention_enabled:
+                if version != _current_sns_snapshot_version(account_dir):
+                    raise HTTPException(status_code=409, detail="朋友圈统计期间快照已变更，请刷新时间线。")
+                return {
+                    "account": account_dir.name,
+                    "snapshotVersion": version,
+                    "year": year,
+                    "month": month,
+                    "counts": {},
+                    "total": 0,
+                    "activeDays": 0,
+                    "unreadable": 0,
+                    "missingTime": 0,
+                }
+
+            users_key = tuple(sorted(set(_parse_csv_list(usernames))))
+            kw = str(keyword or "").strip().casefold()
+            retention_fp = get_sns_retention_cache_fingerprint(account_dir) if retention_enabled else ""
+            if retention_fp or retained_only:
+                frozen_counts, frozen_timestamps, unreadable, missing_time = _sns_calendar_daily_counts_cached(
+                    account_dir.name,
+                    version,
+                    users_key,
+                    kw,
+                    str(path),
+                    str(account_dir),
+                    retention_fp,
+                    bool(retained_only),
+                )
+            else:
+                frozen_counts, frozen_timestamps, unreadable, missing_time = _sns_calendar_daily_counts_cached(
+                    account_dir.name,
+                    version,
+                    users_key,
+                    kw,
+                    str(path),
+                    str(account_dir),
+                )
+            if version != _current_sns_snapshot_version(account_dir):
+                raise HTTPException(status_code=409, detail="朋友圈统计期间快照已变更，请刷新时间线。")
+
+            ym = (year, month)
+            if start_time is None and end_time is None:
+                counts = dict(frozen_counts.get(ym, ()))
+            else:
+                start, end = _local_month_range_epoch_seconds(year=year, month=month)
+                lo_bound = max(start, start_time) if start_time is not None else start
+                hi_bound = min(end - 1, end_time) if end_time is not None else (end - 1)
+                counts = {}
+                if lo_bound <= hi_bound:
+                    month_ts = frozen_timestamps.get(ym, ())
+                    left = bisect_left(month_ts, lo_bound)
+                    right = bisect_right(month_ts, hi_bound)
+                    for timestamp in month_ts[left:right]:
+                        day = datetime.fromtimestamp(timestamp).date().isoformat()
+                        counts[day] = counts.get(day, 0) + 1
+        except SnsRetentionError as exc:
+            logger.error("[sns] calendar retention read failed: %s", exc)
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except (OSError, sqlite3.Error) as exc:
+            logger.exception("[sns] calendar read failed")
+            raise HTTPException(status_code=500, detail="读取朋友圈日历失败，请检查本地数据库。") from exc
+    return {"account": account_dir.name, "snapshotVersion": version, "year": year, "month": month,
+            "counts": counts, "total": sum(counts.values()), "activeDays": len(counts),
+            "unreadable": unreadable, "missingTime": missing_time}
+
+
+# Only SnsMessage_tmp3 records have verified event timestamps and recipients.
+# Neither SnsTimeLine's like list nor its XML creation date is an event source.
+_EVENT_COLUMNS = {"local_id", "client_id", "create_time", "type", "from_username",
+                  "to_username", "feed_id", "del_status"}
+# A visibility-only post has no interaction. Type 4 is an addressed reminder,
+# even when the record has no comment ID, text or sender nickname.
+_EVENT_KINDS = {1: "like", 2: "comment", 4: "mention"}
+_EVENT_TYPES = {"all": 0, **{name: code for code, name in _EVENT_KINDS.items()}}
+
+
+def _interaction_key(*parts: Any) -> str:
+    # Preserve the storage type of client_id. Never send raw identifiers or
+    # lose precision by serializing a 64-bit number as a JS number.
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def _interaction_page(
+    db: sqlite3.Connection, recipient: str, kind: str, offset: int, limit: int,
+) -> tuple[list[sqlite3.Row], int]:
+    columns = {row[1] for row in db.execute("PRAGMA table_info(SnsMessage_tmp3)")}
+    missing = _EVENT_COLUMNS - columns
+    if missing:
+        raise HTTPException(status_code=422, detail="互动来源不完整：缺少 " + "、".join(sorted(missing)) + "。")
+
+    # A feed/comment pair is shared by a confirmed like and comment. Group by
+    # client_id before filtering and paging. Conflicting identities are not
+    # resolved by choosing whichever row happens to come first.
+    name = "from_nickname" if "from_nickname" in columns else "NULL"
+    content = "content" if "content" in columns else "NULL"
+    rows = db.execute(f"""
+        WITH candidates AS (
+            SELECT local_id, client_id COLLATE BINARY AS event_key, type, create_time, from_username, feed_id,
+                   CASE WHEN typeof({name}) = 'text' THEN {name} END AS nickname,
+                   CASE WHEN type = 2 AND typeof({content}) = 'text' THEN {content} END AS body,
+                   CASE WHEN del_status = 0 AND to_username COLLATE BINARY = :recipient
+                        AND typeof(local_id) = 'integer' AND typeof(from_username) = 'text'
+                        AND trim(from_username) <> '' AND type IN ({','.join(map(str, _EVENT_KINDS))})
+                        AND typeof(create_time) = 'integer' AND create_time BETWEEN 1 AND 253402300799
+                        AND typeof(feed_id) = 'integer' AND feed_id <> 0
+                        AND typeof(client_id) IN ('integer','text') AND trim(client_id) NOT IN ('','0')
+                   THEN 1 ELSE 0 END AS complete
+            FROM SnsMessage_tmp3
+            WHERE (del_status = 0 OR del_status IS NULL)
+              AND (to_username COLLATE BINARY = :recipient OR to_username IS NULL OR trim(to_username) = '')
+              AND (from_username IS NULL OR from_username COLLATE BINARY <> :recipient)
+        ), events AS (
+            SELECT event_key, MAX(local_id) AS local_id, MIN(create_time) AS created, MIN(type) AS kind,
+                   MIN(feed_id) AS feed_id, MIN(from_username) AS sender,
+                   MAX(nickname) AS nickname, MAX(body) AS content, COUNT(*) AS copies,
+                   MIN(complete) = 1 AND MIN(type) = MAX(type) AND MIN(create_time) = MAX(create_time)
+                   AND MIN(feed_id) = MAX(feed_id) AND MIN(body) IS MAX(body)
+                   AND MIN(from_username COLLATE BINARY) = MAX(from_username COLLATE BINARY) AS valid
+            FROM candidates GROUP BY event_key
+        ), page AS (
+            SELECT * FROM events WHERE valid AND (:kind = 0 OR kind = :kind)
+            ORDER BY created DESC, local_id DESC, event_key DESC LIMIT :take OFFSET :skip
+        )
+        SELECT stats.incomplete, page.event_key, page.created, page.kind,
+               page.feed_id, page.sender, page.nickname, page.content
+        FROM (SELECT COALESCE(SUM(copies), 0) AS incomplete FROM events WHERE NOT valid) AS stats
+        LEFT JOIN page ON 1
+        ORDER BY page.created DESC, page.local_id DESC, page.event_key DESC
+    """, {"recipient": recipient, "kind": _EVENT_TYPES[kind], "take": limit + 1, "skip": offset}).fetchall()
+    return [row for row in rows if row["event_key"] is not None], rows[0]["incomplete"]
+
+
+def _interaction_posts(
+    db: sqlite3.Connection, rows: list[sqlite3.Row],
+) -> tuple[dict[int, str], dict[tuple[int, str], str]]:
+    ids = {row["feed_id"] for row in rows}
+    if not ids:
+        return {}, {}
+    columns = {row[1] for row in db.execute("PRAGMA table_info(SnsTimeLine)")}
+    if not {"tid", "content", "user_name"}.issubset(columns):
+        return {tid: "unavailable" for tid in ids}, {}
+    states = {tid: "missing" for tid in ids}
+    authors = {}
+    marks = ",".join("?" for _ in ids)
+    for tid, author, content in db.execute(f"SELECT tid, user_name, content FROM SnsTimeLine WHERE tid IN ({marks})", tuple(ids)):
+        root = _timeline_xml_root(_decode_sns_text_blob(content))
+        states[tid] = "available" if root is not None and _timeline_type(root) != 7 else "unreadable"
+        # A cached author label is display-only; it never establishes the sender or recipient.
+        if root is not None and root.findtext("./TimelineObject/username") == author:
+            authors[tid, author] = root.findtext("./LocalExtraInfo/nickname", "").strip()
+    return states, authors
+
+
+@router.get("/api/sns/interactions", summary="查看明确发给当前账号的朋友圈互动")
+def list_sns_interactions(
+    account: str, kind: str = "all", limit: int = 20,
+    snapshot_version: Optional[str] = None, cursor: Optional[str] = None,
+):
+    if not account.strip() or kind not in _EVENT_TYPES or not 1 <= limit <= 100:
+        raise HTTPException(status_code=422, detail="互动账号、类型或分页大小无效。")
+    account_dir = _resolve_account_dir(account)
+    with account_work(account_dir):
+        recipient = resolve_account_self_username(account_dir)
+        database_dir = resolve_account_database_dir(account_dir)
+        path = database_dir / "sns.db"
+        contact_db_path = database_dir / "contact.db"
+        try:
+            version = _build_sns_snapshot_status(path)["version"]
+            if not version:
+                raise HTTPException(status_code=404, detail="互动来源不完整：当前账号缺少朋友圈数据库。")
+            if snapshot_version is not None and snapshot_version != version:
+                raise HTTPException(status_code=409, detail="朋友圈快照已变更，请刷新时间线。")
+
+            # Offset applies only to this immutable, totally ordered result set.
+            def token(index: int) -> str:
+                return f"{index}." + _interaction_key(account_dir.name, recipient, version, kind, index)
+
+            offset = 0
+            if cursor is not None:
+                match = re.fullmatch(r"([1-9][0-9]{0,17})\.[0-9a-f]{64}", cursor)
+                if not match or token(int(match[1])) != cursor:
+                    raise HTTPException(status_code=409, detail="互动分页与当前账号、快照或筛选不一致，请重新打开。")
+                offset = int(match[1])
+
+            retention_enabled = sync_sns_retention_for_snapshot(
+                account_dir,
+                sns_db_path=path,
+                snapshot_version=version,
+                generation_name=_sns_generation_name(account_dir, path),
+            )
+
+            with closing(open_sqlite_readonly(path)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("BEGIN")
+                rows, incomplete = _interaction_page(db, recipient, kind, offset, limit)
+                page_rows = rows[:limit]
+                posts, authors = _interaction_posts(db, page_rows)
+
+            post_retained_only: dict[int, bool] = {}
+            if retention_enabled:
+                missing_tids = [tid for tid, state in posts.items() if state == "missing"]
+                if missing_tids:
+                    retained_map = get_retained_posts_by_tids(account_dir, missing_tids)
+                    for tid, rec in retained_map.items():
+                        root = _timeline_xml_root(_decode_sns_text_blob(rec["content"]))
+                        if root is not None and _timeline_type(root) != 7:
+                            posts[tid] = "available"
+                            post_retained_only[tid] = True
+                            author = str(rec.get("user_name") or "").strip()
+                            if root.findtext("./TimelineObject/username") == author:
+                                authors[tid, author] = root.findtext("./LocalExtraInfo/nickname", "").strip()
+
+            unresolved_senders: list[str] = []
+            for row in page_rows:
+                sender = row["sender"]
+                raw_name = str(row["nickname"] or "").strip()
+                if not raw_name or raw_name == sender:
+                    event_kind = _EVENT_KINDS[row["kind"]]
+                    cached_author = authors.get((row["feed_id"], sender)) if event_kind == "mention" else ""
+                    if not cached_author or cached_author == sender:
+                        unresolved_senders.append(sender)
+            contact_rows = (
+                _load_contact_rows(contact_db_path, unresolved_senders)
+                if unresolved_senders and contact_db_path.exists()
+                else {}
+            )
+            if version != _current_sns_snapshot_version(account_dir):
+                raise HTTPException(status_code=409, detail="读取互动期间快照已变更，请刷新时间线。")
+        except SnsRetentionError as exc:
+            logger.error("[sns] interaction retention read failed: %s", exc)
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except (OSError, sqlite3.Error) as exc:
+            logger.exception("[sns] interaction read failed")
+            raise HTTPException(status_code=500, detail="读取朋友圈互动失败，请检查本地数据库。") from exc
+
+    items = []
+    for row in page_rows:
+        event_kind = _EVENT_KINDS[row["kind"]]
+        sender = row["sender"]
+        nickname = str(row["nickname"] or "").strip()
+        if nickname == sender:
+            nickname = ""
+        if event_kind == "mention" and not nickname:
+            nickname = authors.get((row["feed_id"], sender)) or ""
+            if nickname == sender:
+                nickname = ""
+        if not nickname:
+            display = _pick_display_name(contact_rows.get(sender), "").replace("\xa0", " ").strip()
+            if display and display != sender:
+                nickname = display
+        items.append({
+            "id": _interaction_key(account_dir.name, row["event_key"]),
+            "kind": event_kind,
+            "actor": sender,
+            "actorName": nickname or None,
+            "content": row["content"],
+            "createTime": row["created"],
+            "postId": _to_unsigned_i64_str(row["feed_id"]),
+            "postState": posts[row["feed_id"]],
+            "postRetainedOnly": bool(post_retained_only.get(row["feed_id"], False)),
+        })
+    return {"account": account_dir.name, "snapshotVersion": version, "kind": kind,
+            "items": items, "incomplete": incomplete, "nextCursor": token(offset + limit) if len(rows) > limit else None}
 
 
 @router.get("/api/sns/timeline", summary="获取朋友圈时间线")
@@ -1294,84 +1971,201 @@ def list_sns_timeline(
     usernames: Optional[str] = None,
     keyword: Optional[str] = None,
     source: str = "auto",
+    start_time: Optional[int] = None,
+    end_time: Optional[int] = None,
+    post_id: Optional[str] = None,
+    retained_only: bool = False,
 ):
+    post_id_u64: Optional[str] = None
+    tid: Optional[int] = None
+    if post_id is not None:
+        try:
+            post_id_u64, tid = parse_unsigned_post_id(post_id)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="朋友圈动态标识无效。")
     if limit <= 0:
         raise HTTPException(status_code=400, detail="Invalid limit.")
     if limit > 200:
         limit = 200
     if offset < 0:
         offset = 0
-
+    _validate_timeline_range(start_time, end_time)
     account_dir = _resolve_account_dir(account)
-    contact_db_path = resolve_account_database_dir(account_dir) / "contact.db"
 
     normalize_data_source(source)
 
     users = _parse_csv_list(usernames)
-    kw = str(keyword or "").strip()
+    kw = str(keyword or "").strip().casefold()
+    kw_has_space = any(ch.isspace() for ch in kw) if kw else False
+    date_filter = start_time is not None or end_time is not None
 
-    cover_data = None
-    covers_data: list[dict[str, Any]] = []
-    if offset == 0:
-        target_wxid = users[0] if users else resolve_account_self_username(account_dir)
-        covers_data = _get_sns_covers(
-            account_dir,
-            target_wxid,
-            limit=20,
+    def matches(content: Any) -> int:
+        xml_text = _decode_sns_text_blob(content)
+        if not xml_text:
+            return 0
+        if _can_prereject_timeline_keyword(xml_text, kw, kw_has_space):
+            return 0
+        root = _timeline_xml_root(xml_text)
+        if root is None or _timeline_type(root) == 7 or not _matches_timeline_keyword(root, kw):
+            return 0
+        return int(not date_filter or _matches_timeline_date(_timeline_create_time(root), start_time, end_time))
 
-        )
-        cover_data = covers_data[0] if covers_data else None
-
-    def _list_from_decrypted_sqlite() -> dict[str, Any]:
-        """Legacy path: query the decrypted sns.db under output/databases/{account}.
-
-        Note: This path may contain historical timeline items that are no longer
-        visible in WeChat due to privacy settings (e.g. "only last 3 days").
-        """
-        sns_db_path = resolve_account_database_dir(account_dir) / "sns.db"
+    with account_work(account_dir):
+        database_dir = resolve_account_database_dir(account_dir)
+        sns_db_path = database_dir / "sns.db"
+        contact_db_path = database_dir / "contact.db"
         if not sns_db_path.exists():
             raise HTTPException(status_code=404, detail="sns.db not found for this account.")
 
-        filters: list[str] = []
-        params: list[Any] = []
+        cover_data = None
+        covers_data: list[dict[str, Any]] = []
+        if offset == 0:
+            target_wxid = users[0] if users else resolve_account_self_username(account_dir)
+            covers_data = _get_sns_covers(
+                account_dir,
+                target_wxid,
+                limit=20,
+            )
+            cover_data = covers_data[0] if covers_data else None
 
-        if users:
-            placeholders = ",".join(["?"] * len(users))
-            filters.append(f"user_name IN ({placeholders})")
-            params.extend(users)
+        version = _build_sns_snapshot_status(sns_db_path)["version"]
+        snapshot_generation = _sns_generation_name(account_dir, sns_db_path)
 
-        if kw:
-            filters.append("content LIKE ?")
-            params.append(f"%{kw}%")
+        try:
+            retention_enabled = sync_sns_retention_for_snapshot(
+                account_dir,
+                sns_db_path=sns_db_path,
+                snapshot_version=version,
+                generation_name=snapshot_generation,
+            )
+        except SnsRetentionError as exc:
+            logger.error("[sns] timeline retention sync failed: %s", exc)
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except (OSError, sqlite3.Error) as exc:
+            logger.exception("[sns] timeline retention unexpected failure")
+            raise HTTPException(status_code=500, detail="读取朋友圈本地留存失败，请检查本地数据库。") from exc
 
+        if retained_only and not retention_enabled:
+            if version != _current_sns_snapshot_version(account_dir):
+                raise HTTPException(status_code=409, detail="朋友圈读取期间快照已变更，请刷新时间线。")
+            return {
+                "timeline": [],
+                "account": account_dir.name,
+                "snapshotVersion": version,
+                "snapshotGeneration": snapshot_generation,
+                "hasMore": False,
+                "limit": limit,
+                "offset": offset,
+                "source": "decrypted",
+                "cover": cover_data,
+                "covers": covers_data,
+                "retentionEnabled": False,
+                "retainedOnlyFilter": True,
+            }
+
+        filters, params = _timeline_authors(users)
+        if post_id is not None:
+            filters.append("tid = ?")
+            params.append(tid)
+        if kw or date_filter:
+            filters.append("xwechat_sns_matches(content) = 1")
         where_sql = f"WHERE {' AND '.join(filters)}" if filters else ""
 
-        sql = f"""
-            SELECT tid, user_name, content
-            FROM SnsTimeLine
-            {where_sql}
-            ORDER BY tid DESC
-            LIMIT ? OFFSET ?
-        """
-        # Fetch 1 extra row to determine hasMore.
-        params_with_page = params + [limit + 1, offset]
+        ret_db_path: Optional[Path] = None
+        if retention_enabled:
+            try:
+                with closing(open_sns_retention_readonly(account_dir)):
+                    pass
+            except SnsRetentionError as exc:
+                logger.error("[sns] timeline retention validation failed: %s", exc)
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+            ret_db_path = get_sns_retention_db_path(account_dir)
 
-        conn2 = sqlite3.connect(f"{sns_db_path.as_uri()}?mode=ro", uri=True)
+            ret_filters = [
+                "r.account = ?",
+                "r.post_type != 7",
+                "NOT EXISTS (SELECT 1 FROM main.SnsTimeLine cur WHERE cur.tid = r.tid)",
+            ]
+            ret_params: list[Any] = [account_dir.name]
+            if users:
+                placeholders = ",".join(["?"] * len(users))
+                ret_filters.append(f"r.user_name IN ({placeholders})")
+                ret_params.extend(users)
+            if post_id_u64 is not None and tid is not None:
+                ret_filters.append("r.post_id = ?")
+                ret_filters.append("r.tid = ?")
+                ret_params.extend([post_id_u64, tid])
+            if kw or date_filter:
+                ret_filters.append("xwechat_sns_matches(r.content) = 1")
+            ret_where_sql = " AND ".join(ret_filters)
+
+            if retained_only:
+                sql = f"""
+                    SELECT r.tid, r.user_name, r.content, 1 AS retained_only,
+                           r.last_seen_generation, r.last_seen_at
+                    FROM ret.sns_retained_posts r
+                    WHERE {ret_where_sql}
+                    ORDER BY r.tid DESC
+                    LIMIT ? OFFSET ?
+                """
+                params_with_page = ret_params + [limit + 1, offset]
+            else:
+                sql = f"""
+                    WITH combined AS (
+                        SELECT tid, user_name, content, 0 AS retained_only,
+                               '' AS last_seen_generation, '' AS last_seen_at
+                        FROM main.SnsTimeLine
+                        {where_sql}
+                        UNION ALL
+                        SELECT r.tid, r.user_name, r.content, 1 AS retained_only,
+                               r.last_seen_generation, r.last_seen_at
+                        FROM ret.sns_retained_posts r
+                        WHERE {ret_where_sql}
+                    )
+                    SELECT tid, user_name, content, retained_only,
+                           last_seen_generation, last_seen_at
+                    FROM combined
+                    ORDER BY tid DESC
+                    LIMIT ? OFFSET ?
+                """
+                params_with_page = params + ret_params + [limit + 1, offset]
+        else:
+            sql = f"""
+                SELECT tid, user_name, content, 0 AS retained_only,
+                       '' AS last_seen_generation, '' AS last_seen_at
+                FROM SnsTimeLine
+                {where_sql}
+                ORDER BY tid DESC
+                LIMIT ? OFFSET ?
+            """
+            # Fetch 1 extra row to determine hasMore.
+            params_with_page = params + [limit + 1, offset]
+
+        conn2 = open_sqlite_readonly(sns_db_path)
         conn2.row_factory = sqlite3.Row
         try:
+            if ret_db_path is not None:
+                conn2.execute("ATTACH DATABASE ? AS ret", (ret_db_path.resolve().as_uri() + "?mode=ro",))
+            if kw or date_filter:
+                # Filter local XML before LIMIT/OFFSET. A sparse date window can
+                # otherwise look empty even when older matches remain.
+                conn2.create_function("xwechat_sns_matches", 1, matches, deterministic=True)
             rows2 = conn2.execute(sql, params_with_page).fetchall()
-        except sqlite3.OperationalError as e:
+        except sqlite3.Error as e:
             logger.warning("[sns] query failed: %s", e)
-            raise HTTPException(status_code=500, detail=f"sns.db query failed: {e}")
+            detail = f"读取朋友圈本地留存或时间线失败：{e}" if retention_enabled else f"sns.db query failed: {e}"
+            raise HTTPException(status_code=500, detail=detail) from e
         finally:
             conn2.close()
 
+        if version != _current_sns_snapshot_version(account_dir):
+            raise HTTPException(status_code=409, detail="朋友圈读取期间快照已变更，请刷新时间线。")
         has_more2 = len(rows2) > limit
         rows2 = rows2[:limit]
 
         post_usernames2 = [str(r["user_name"] or "").strip() for r in rows2 if str(r["user_name"] or "").strip()]
         contact_rows2 = _load_contact_rows(contact_db_path, post_usernames2) if contact_db_path.exists() else {}
-        biz_index2 = _get_biz_to_official_index(contact_db_path) if contact_db_path.exists() else {}
+        biz_index2: Optional[dict[str, dict[str, Any]]] = None
         official_usernames2: set[str] = set()
 
         timeline2: list[dict[str, Any]] = []
@@ -1381,12 +2175,13 @@ def list_sns_timeline(
             except Exception:
                 tid2 = None
             uname2 = str(r["user_name"] or "").strip()
+            is_retained_only = bool(r["retained_only"])
 
-            content_xml = str(r["content"] or "")
-            parsed2 = _parse_timeline_xml(content_xml, uname2)
+            raw_content = r["content"]
+            parsed2 = _parse_timeline_xml(raw_content, uname2)
 
             # Best-effort: attach ISAAC64 video key for SNS videos/live-photos (WeFlow compatible).
-            video_key2 = _extract_sns_video_key(content_xml)
+            video_key2 = _extract_sns_video_key(_decode_sns_text_blob(raw_content))
             if video_key2:
                 pmedia2 = parsed2.get("media")
                 if isinstance(pmedia2, list):
@@ -1405,6 +2200,8 @@ def list_sns_timeline(
 
             official2: dict[str, Any] = {}
             if post_type2 == 3:
+                if biz_index2 is None:
+                    biz_index2 = _get_biz_to_official_index(contact_db_path) if contact_db_path.exists() else {}
                 content_url2 = str(parsed2.get("contentUrl") or "")
                 biz2 = _extract_mp_biz_from_url(content_url2)
                 info2 = biz_index2.get(biz2) if biz2 else None
@@ -1419,27 +2216,31 @@ def list_sns_timeline(
                 if off_username2:
                     official_usernames2.add(off_username2)
 
-            timeline2.append(
-                {
-                    "id": _to_unsigned_i64_str(tid2) if tid2 is not None else (str(parsed2.get("createTime") or "") or uname2),
-                    "tid": tid2,
-                    "username": uname2 or parsed2.get("username") or "",
-                    "displayName": display2,
-                    "createTime": int(parsed2.get("createTime") or 0),
-                    "contentDesc": str(parsed2.get("contentDesc") or ""),
-                    "location": str(parsed2.get("location") or ""),
-                    "sourceName": str(parsed2.get("sourceName") or ""),
-                    "media": parsed2.get("media") or [],
-                    "likes": parsed2.get("likes") or [],
-                    "comments": parsed2.get("comments") or [],
-                    "type": post_type2,
-                    "title": parsed2.get("title", ""),
-                    "contentUrl": parsed2.get("contentUrl", ""),
-                    "finderFeed": parsed2.get("finderFeed", {}),
-                    "finderLive": parsed2.get("finderLive", {}),
-                    "official": official2,
-                }
-            )
+            item_dict: dict[str, Any] = {
+                "id": _to_unsigned_i64_str(tid2) if tid2 is not None else (str(parsed2.get("createTime") or "") or uname2),
+                "tid": tid2,
+                "username": uname2 or parsed2.get("username") or "",
+                "displayName": display2,
+                "createTime": int(parsed2.get("createTime") or 0),
+                "contentDesc": str(parsed2.get("contentDesc") or ""),
+                "location": str(parsed2.get("location") or ""),
+                "sourceName": str(parsed2.get("sourceName") or ""),
+                "media": parsed2.get("media") or [],
+                "likes": parsed2.get("likes") or [],
+                "comments": parsed2.get("comments") or [],
+                "type": post_type2,
+                "title": parsed2.get("title", ""),
+                "contentUrl": parsed2.get("contentUrl", ""),
+                "finderFeed": parsed2.get("finderFeed", {}),
+                "finderLive": parsed2.get("finderLive", {}),
+                "official": official2,
+                "retainedOnly": is_retained_only,
+                "retainedLabel": RETAINED_POST_BADGE_TEXT if is_retained_only else "",
+            }
+            if is_retained_only:
+                item_dict["retainedLastSeenGeneration"] = str(r["last_seen_generation"] or "")
+                item_dict["retainedLastSeenAt"] = str(r["last_seen_at"] or "")
+            timeline2.append(item_dict)
 
         if official_usernames2 and contact_db_path.exists():
             official_rows2 = _load_contact_rows(contact_db_path, list(official_usernames2))
@@ -1457,66 +2258,56 @@ def list_sns_timeline(
 
         return {
             "timeline": timeline2,
-            "snapshotGeneration": sns_db_path.parent.parents[1].name if sns_db_path.parent != account_dir else "legacy",
+            "account": account_dir.name,
+            "snapshotVersion": version,
+            "snapshotGeneration": snapshot_generation,
             "hasMore": has_more2,
             "limit": limit,
             "offset": offset,
-            "source": "sqlite",
+            "source": "decrypted",
             "cover": cover_data,
             "covers": covers_data,
+            "retentionEnabled": bool(retention_enabled),
+            "retainedOnlyFilter": bool(retained_only),
         }
 
-    decrypted = _list_from_decrypted_sqlite()
-    decrypted["source"] = "decrypted"
-    return decrypted
 
 
-
-def _sns_file_version(path: Path) -> tuple[int, int, int, int]:
-    """返回主文件和 WAL 的轻量版本，用于联系人统计缓存失效。"""
+def _sns_file_version(path: Path) -> tuple[int, int, int, int, bytes]:
+    """返回主文件和 WAL/SHM 的轻量版本，用于联系人统计与封面缓存失效。"""
+    p = Path(path)
+    wal_p = Path(f"{p}-wal")
     values: list[int] = []
-    for candidate in (Path(path), Path(f"{path}-wal")):
+    for candidate in (p, wal_p):
         try:
             stat = candidate.stat()
             values.extend((int(stat.st_mtime_ns), int(stat.st_size)))
         except Exception:
             values.extend((0, 0))
-    return values[0], values[1], values[2], values[3]
-
-
-def _schedule_sns_user_tid_index(sns_db_path: Path) -> None:
-    """在后台补齐联系人时间线索引，不让首次页面查询等待建索引。"""
-    from ..snapshot_registry import start_snapshot_thread, legacy_database_write
-    key = str(Path(sns_db_path).resolve())
-    with _SNS_INDEX_SCHEDULE_LOCK:
-        if key in _SNS_INDEX_SCHEDULED:
-            return
-        _SNS_INDEX_SCHEDULED.add(key)
-
-    def worker() -> None:
-        try:
-            with legacy_database_write(sns_db_path.parent):
-                conn = sqlite3.connect(str(sns_db_path), timeout=2)
-                try:
-                    conn.execute(
-                        "CREATE INDEX IF NOT EXISTS idx_sns_timeline_user_tid "
-                        "ON SnsTimeLine(user_name, tid DESC)"
-                    )
-                    conn.commit()
-                finally:
-                    conn.close()
-        except Exception as exc:
-            logger.info("[sns] background index creation deferred: %s", exc)
-            with _SNS_INDEX_SCHEDULE_LOCK:
-                _SNS_INDEX_SCHEDULED.discard(key)
-
+    hdr_parts: list[bytes] = []
     try:
-        start_snapshot_thread(sns_db_path.parent, worker,
-                              name=f"sns-index-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:8]}")
-    except BaseException:
-        with _SNS_INDEX_SCHEDULE_LOCK:
-            _SNS_INDEX_SCHEDULED.discard(key)
-        raise
+        with p.open("rb") as fh:
+            hdr = fh.read(28)
+        if len(hdr) >= 28:
+            hdr_parts.append(hdr[24:28])
+    except OSError:
+        pass
+    if values[3] > 0:
+        try:
+            with wal_p.open("rb") as fh:
+                wh = fh.read(24)
+            if len(wh) >= 24:
+                hdr_parts.append(wh[8:24])
+        except OSError:
+            pass
+        try:
+            with Path(f"{p}-shm").open("rb") as fh:
+                sh = fh.read(32)
+            if len(sh) >= 32:
+                hdr_parts.append(sh[16:32])
+        except OSError:
+            pass
+    return values[0], values[1], values[2], values[3], b"".join(hdr_parts)
 
 
 @lru_cache(maxsize=16)
@@ -1526,14 +2317,16 @@ def _load_sns_users_cached(
     _sns_size: int,
     _sns_wal_mtime_ns: int,
     _sns_wal_size: int,
+    _sns_hdr_token: bytes,
     contact_db_path: str,
     _contact_mtime_ns: int,
     _contact_size: int,
     _contact_wal_mtime_ns: int,
     _contact_wal_size: int,
+    _contact_hdr_token: bytes,
 ) -> tuple[tuple[str, str, int], ...]:
     """按数据库版本缓存完整联系人统计，搜索和 limit 在外层处理。"""
-    conn = sqlite3.connect(str(sns_db_path))
+    conn = open_sqlite_readonly(sns_db_path)
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
@@ -1584,37 +2377,82 @@ def list_sns_users(
     limit: int = 5000,
 ):
     account_dir = _resolve_account_dir(account)
-    database_dir = resolve_account_database_dir(account_dir)
-    sns_db_path = database_dir / "sns.db"
-    if not sns_db_path.exists():
-        raise HTTPException(status_code=404, detail="sns.db not found for this account.")
-    # Published generations remain immutable, including read-side CREATE INDEX.
-    if database_dir == account_dir:
-        _schedule_sns_user_tid_index(sns_db_path)
+    with account_work(account_dir):
+        database_dir = resolve_account_database_dir(account_dir)
+        sns_db_path = database_dir / "sns.db"
+        if not sns_db_path.exists():
+            raise HTTPException(status_code=404, detail="sns.db not found for this account.")
+        # GET must not build indexes even on legacy databases: it would invalidate
+        # the snapshot version of concurrent timeline, calendar and interaction reads.
 
-    contact_db_path = database_dir / "contact.db"
+        contact_db_path = database_dir / "contact.db"
 
-    try:
-        lim = int(limit or 5000)
-    except Exception:
-        lim = 5000
-    if lim <= 0:
-        lim = 5000
-    if lim > 5000:
-        lim = 5000
+        try:
+            lim = int(limit or 5000)
+        except Exception:
+            lim = 5000
+        if lim <= 0:
+            lim = 5000
+        if lim > 5000:
+            lim = 5000
 
-    kw = str(keyword or "").strip().lower()
-    sns_version = _sns_file_version(sns_db_path)
-    contact_version = _sns_file_version(contact_db_path)
-    cached_items = _load_sns_users_cached(
-        str(sns_db_path),
-        *sns_version,
-        str(contact_db_path),
-        *contact_version,
-    )
+        kw = str(keyword or "").strip().lower()
+        version = _build_sns_snapshot_status(sns_db_path)["version"]
+        try:
+            retention_enabled = sync_sns_retention_for_snapshot(
+                account_dir,
+                sns_db_path=sns_db_path,
+                snapshot_version=version,
+                generation_name=_sns_generation_name(account_dir, sns_db_path),
+            )
+            disappeared_counts = (
+                get_disappeared_author_counts(account_dir, sns_db_path)
+                if retention_enabled
+                else {}
+            )
+        except SnsRetentionError as exc:
+            logger.error("[sns] users retention read failed: %s", exc)
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except (OSError, sqlite3.Error) as exc:
+            logger.exception("[sns] users retention unexpected failure")
+            raise HTTPException(status_code=500, detail="读取朋友圈联系人留存统计失败，请检查本地数据库。") from exc
+
+        sns_version = _sns_file_version(sns_db_path)
+        contact_version = _sns_file_version(contact_db_path)
+        cached_items = _load_sns_users_cached(
+            str(sns_db_path),
+            *sns_version,
+            str(contact_db_path),
+            *contact_version,
+        )
+
+        if disappeared_counts:
+            merged_by_user: dict[str, tuple[str, int]] = {
+                uname: (display, post_count) for uname, display, post_count in cached_items
+            }
+            missing_users = [uname for uname in disappeared_counts if uname not in merged_by_user]
+            extra_contacts = (
+                _load_contact_rows(contact_db_path, missing_users)
+                if missing_users and contact_db_path.exists()
+                else {}
+            )
+            for uname, extra_cnt in disappeared_counts.items():
+                if uname in merged_by_user:
+                    display, cur_cnt = merged_by_user[uname]
+                    merged_by_user[uname] = (display, cur_cnt + extra_cnt)
+                else:
+                    display = str(_pick_display_name(extra_contacts.get(uname), uname) or "")
+                    display = display.replace("\xa0", " ").strip() or uname
+                    merged_by_user[uname] = (display, extra_cnt)
+            effective_items = sorted(
+                ((uname, display, cnt) for uname, (display, cnt) in merged_by_user.items()),
+                key=lambda item: (-item[2], item[0]),
+            )
+        else:
+            effective_items = cached_items
 
     items: list[dict[str, Any]] = []
-    for uname, display, post_count in cached_items:
+    for uname, display, post_count in effective_items:
         if kw and kw not in uname.lower() and kw not in display.lower():
             continue
         items.append({"username": uname, "displayName": display, "postCount": post_count})
@@ -1703,6 +2541,8 @@ async def _download_sns_remote_to_file(url: str, dest_path: Path, *, max_bytes: 
         {"Referer": "https://wx.qq.com/", "Origin": "https://wx.qq.com"},
         {"Referer": "https://mp.weixin.qq.com/", "Origin": "https://mp.weixin.qq.com"},
     ]
+
+    import httpx
 
     last_err: Exception | None = None
     async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
@@ -1868,6 +2708,8 @@ async def _download_sns_remote_bytes(url: str) -> tuple[bytes, str, str]:
         {"Referer": "https://wx.qq.com/", "Origin": "https://wx.qq.com"},
         {"Referer": "https://mp.weixin.qq.com/", "Origin": "https://mp.weixin.qq.com"},
     ]
+
+    import httpx
 
     last_err: Exception | None = None
     async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
@@ -2354,6 +3196,8 @@ async def proxy_article_thumb(url: str):
     if not u.startswith("http"):
         raise HTTPException(status_code=400, detail="Invalid URL")
 
+    import httpx
+
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
@@ -2438,7 +3282,7 @@ async def get_sns_video_remote(
 
 
 @router.get("/api/sns/video", summary="获取朋友圈本地缓存视频")
-async def get_sns_video(
+def get_sns_video(
         account: Optional[str] = None,
         post_id: Optional[str] = None,
         media_id: Optional[str] = None,

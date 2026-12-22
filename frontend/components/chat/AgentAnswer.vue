@@ -1,6 +1,12 @@
 <template>
   <div ref="answer" class="agent-answer">
-    <div class="agent-markdown" v-html="rendered" @error.capture="hideMissingAvatar" @click="onReference" @pointerover="hoverReference" @pointerout="leaveReference" @focusin="hoverReference" @focusout="leaveReference" />
+    <div class="agent-answer-body" @error.capture="hideMissingAvatar" @click="onReference" @pointerover="hoverReference" @pointerout="leaveReference" @focusin="hoverReference" @focusout="leaveReference">
+      <template v-for="segment in segments" :key="segment.key">
+        <div v-if="segment.kind === 'markdown'" class="agent-markdown" :class="{ 'agent-card-fallback': segment.fallback }" v-html="segment.html" />
+        <AgentVisualCard v-else-if="segment.kind === 'card'" :card="segment.card" :privacy-mode="privacyMode" />
+        <div v-else-if="segment.kind === 'streaming_card'" class="agent-visual-card-pending" role="status">正在生成结构化卡片…</div>
+      </template>
+    </div>
     <div v-if="selected" :key="selected.source" :id="previewId" ref="preview" popover="manual" class="agent-citation-preview" role="dialog" aria-label="消息来源预览" @pointerenter="cancelClose" @pointerleave="leaveReference" @keydown.esc.stop.prevent="closePreview(true)">
       <header><AgentAvatar v-if="selected.kind !== 'library'" :class="{ 'privacy-blur': privacyMode }" :path="selected.sender_avatar_path" :name="selected.sender" /><div :class="{ 'privacy-blur': privacyMode }"><template v-if="selected.kind === 'library'"><strong>{{ selected.title }}</strong></template><template v-else><strong>{{ selected.sender }}</strong><small>{{ selected.name || selected.username }} · {{ selected.time ? new Date(selected.time * 1000).toLocaleString() : '未知时间' }}</small></template></div><button type="button" aria-label="关闭来源预览" @click="closePreview(true)"><X :size="16" :stroke-width="1.8" aria-hidden="true" /></button></header>
       <AgentLibraryScopeNotice v-if="selected.kind === 'library'" :scope="selected.library_scope" />
@@ -27,23 +33,41 @@ import { computed, inject, nextTick, onBeforeUnmount, onDeactivated, ref, unref,
 import { storeToRefs } from 'pinia'
 import { usePrivacyStore } from '~/stores/privacy'
 import { renderAgentMarkdown, referenceUrl } from '~/utils/agentMarkdown'
+import { parseVisualCardSegments } from '~/utils/agentVisualCards'
 import { useApiBase } from '~/composables/useApiBase'
+import { defineNamedAsyncComponent } from '~/utils/asyncComponent'
 import { Check, ExternalLink, LoaderCircle, X } from '@lucide/vue'
 import AgentImageViewer from './AgentImageViewer.vue'
 import AgentAvatar from './AgentAvatar.vue'
 import AgentLibraryScopeNotice from './AgentLibraryScopeNotice.vue'
 import AgentLibraryMaterial from './AgentLibraryMaterial.vue'
-import ContactProfileCard from './ContactProfileCard.vue'
-const props = defineProps({ text: { type: String, default: '' }, citations: { type: Array, default: () => [] }, streaming: Boolean, references: { type: Array, default: () => [] } })
+import AgentVisualCard from './AgentVisualCard.vue'
+
+const ContactProfileCard = defineNamedAsyncComponent('ContactProfileCard', () => import('./ContactProfileCard.vue'))
+const props = defineProps({ text: { type: String, default: '' }, citations: { type: Array, default: () => [] }, streaming: Boolean, references: { type: Array, default: () => [] }, privacyMode: Boolean, suspended: Boolean })
 const emit = defineEmits(['locate'])
-const { privacyMode } = storeToRefs(usePrivacyStore())
+const { privacyMode: storePrivacyMode } = storeToRefs(usePrivacyStore())
+const answerGuard = inject('agentAnswerGuard', null)
+const privacyMode = computed(() => Boolean(props.privacyMode || unref(answerGuard?.privacyMode) || storePrivacyMode.value))
+const effectiveSuspended = computed(() => Boolean(props.suspended || unref(answerGuard?.suspended)))
 const apiBase = useApiBase(), selectedImage = ref(null)
 const profileState = inject('chatContactProfileState', null)
 const componentId = useId()
 const personCardPrefix = `mention:${componentId}:`
 const answerReferences = computed(() => {
   const references = (props.references || []).map(item => ({ ...item }))
-  const people = new Map(references.filter(item => item.kind === 'person' && item.username).map(item => [item.username, item]))
+  const people = new Map()
+  const personSourceSets = new Map()
+  const personMentionSets = new Map()
+  for (const item of references) {
+    if (item.kind === 'person' && item.username) {
+      item.sources = Array.isArray(item.sources) ? [...item.sources] : []
+      item.mentioned_sources = Array.isArray(item.mentioned_sources) ? [...item.mentioned_sources] : []
+      people.set(item.username, item)
+      personSourceSets.set(item.username, new Set(item.sources))
+      personMentionSets.set(item.username, new Set(item.mentioned_sources))
+    }
+  }
   for (const source of (props.citations || [])) {
     const username = String(source?.sender_id || '').trim()
     const name = String(source?.sender || '').trim()
@@ -51,14 +75,24 @@ const answerReferences = computed(() => {
     if (!username || name.length < 2 || !/^[a-f0-9]{24}$/.test(id)) continue
     const current = people.get(username)
     if (current) {
-      current.sources = [...new Set([...(current.sources || []), id])]
-      current.mentioned_sources = [...new Set([...(current.mentioned_sources || []), id])]
+      const srcSet = personSourceSets.get(username)
+      const mentionSet = personMentionSets.get(username)
+      if (!srcSet.has(id)) {
+        srcSet.add(id)
+        current.sources.push(id)
+      }
+      if (!mentionSet.has(id)) {
+        mentionSet.add(id)
+        current.mentioned_sources.push(id)
+      }
       if (!current.avatar_path && source.sender_avatar_path) current.avatar_path = source.sender_avatar_path
       continue
     }
     const person = { id, kind: 'person', username, name, avatar_path: source.sender_avatar_path || '', sources: [id], mentioned_sources: [id] }
     references.push(person)
     people.set(username, person)
+    personSourceSets.set(username, new Set([id]))
+    personMentionSets.set(username, new Set([id]))
   }
   return references
 })
@@ -102,6 +136,7 @@ const leaveReference = event => {
   if (!pinned.value && !preview.value?.contains(event.relatedTarget)) { cancelClose(); closeTimer = setTimeout(() => closePreview(), 180) }
 }
 const hoverReference = event => {
+  if (effectiveSuspended.value) return
   const person = event.target.closest('button[data-person]')
   if (person) {
     if (!person.contains(event.relatedTarget)) openPersonProfile(person)
@@ -110,6 +145,7 @@ const hoverReference = event => {
   cancelClose(); if (!pinned.value && event.target.closest('button[data-source]') !== trigger) void onCitation(event, false)
 }
 const onReference = event => {
+  if (effectiveSuspended.value) return
   const image = event.target.closest('button[data-image]')
   if (image && answerImages.value.some(r => r.id === image.dataset.image)) { imageLocateError.value = ''; selectedImage.value = image.dataset.image; return }
   const person = event.target.closest('button[data-person]')
@@ -117,10 +153,10 @@ const onReference = event => {
     closePersonProfile()
     const ref = answerReferences.value.find(r => r.kind === 'person' && r.id === person.dataset.person)
     const mentioned = ref?.mentioned_sources || [], related = ref?.sources || []
-    const cited = [...props.text.matchAll(/\[\[([a-f0-9]{24})\]\]/gi)].map(m => m[1].toLowerCase())
+    const cited = [...props.text.matchAll(/\[\[(?:source:)?([a-f0-9]{24})\]\]/gi)].map(m => m[1].toLowerCase())
     // 先用这条回答实际引用的证据，避免任务里的无关旧消息抢在当前出处前面。
     const source = [...cited.filter(id => mentioned.includes(id)), ...cited.filter(id => related.includes(id)),
-      ...mentioned, ...related].map(id => (props.citations || []).find(c => c.source === id)).find(Boolean)
+      ...mentioned, ...related].map(id => (props.citations || []).find(c => String(c?.source || '').toLowerCase() === id)).find(Boolean)
     if (source) void onCitation({ target: person }, true, source)
     return
   }
@@ -165,13 +201,54 @@ watch(personProfileHost, element => {
     personProfileObserver = new ResizeObserver(positionPersonProfile)
     personProfileObserver.observe(element)
   }
-  window.addEventListener('scroll', positionPersonProfile, true)
+  window.addEventListener('scroll', positionPersonProfile, { capture: true, passive: true })
   window.addEventListener('resize', positionPersonProfile)
 })
 const selectedNumber = ref(0), locating = ref(false), located = ref(false), locateError = ref('')
 let trigger = null, observer = null, revision = 0
-// 原始 HTML、远程图片和自动链接均禁用；只渲染本地已核验的来源按钮。
-const rendered = computed(() => renderAgentMarkdown(props.text, props.citations || [], props.streaming, answerReferences.value, apiBase))
+// 原始 HTML、远程图片和自动链接均禁用；视觉卡片走严格白名单组件（零 v-html），其余渲染本地已核验来源按钮。
+const segments = computed(() => {
+  const safeCitations = props.citations || []
+  const parsed = parseVisualCardSegments(props.text || '', safeCitations, { streaming: props.streaming })
+  if (!parsed.length) return [{ key: 'md-0', kind: 'markdown', fallback: false, html: '' }]
+  const ids = []
+  const citationById = new Map()
+  for (const item of safeCitations) {
+    if (item && typeof item === 'object' && typeof item.source === 'string') {
+      citationById.set(item.source.toLowerCase(), item)
+    }
+  }
+  const buildChips = sources => sources.map(id => {
+    if (!ids.includes(id)) ids.push(id)
+    const number = ids.indexOf(id) + 1
+    const source = citationById.get(id)
+    return { id, number, avatar: referenceUrl(source?.sender_avatar_path, apiBase) }
+  })
+  return parsed.map((segment, index) => {
+    if (segment.kind === 'markdown') {
+      return {
+        key: `md-${index}`,
+        kind: 'markdown',
+        fallback: Boolean(segment.fallback),
+        html: renderAgentMarkdown(segment.text, safeCitations, props.streaming, answerReferences.value, apiBase, ids),
+      }
+    }
+    if (segment.kind === 'streaming_card') {
+      return { key: `stream-${index}`, kind: 'streaming_card' }
+    }
+    const card = segment.card
+    const enriched = { ...card }
+    if (card.type === 'metrics' || card.type === 'breakdown') {
+      enriched.items = card.items.map(item => ({ ...item, chips: buildChips(item.sources) }))
+    } else if (card.type === 'comparison_table') {
+      enriched.rows = card.rows.map(row => ({ ...row, chips: buildChips(row.sources) }))
+    } else if (card.type === 'timeline') {
+      enriched.events = card.events.map(ev => ({ ...ev, chips: buildChips(ev.sources) }))
+    }
+    enriched.conclusions = (card.conclusions || []).map(point => ({ ...point, chips: buildChips(point.sources) }))
+    return { key: `card-${index}-${card.type}`, kind: 'card', card: enriched }
+  })
+})
 const closePreview = (restoreFocus = false) => {
   ++revision; cancelClose(); pinned.value = false
   observer?.disconnect(); observer = null
@@ -208,12 +285,13 @@ const positionPreview = () => {
 const dismissOutside = event => { if (!preview.value?.contains(event.target) && !trigger?.contains(event.target)) closePreview() }
 const dismissEscape = event => { if (event.key === 'Escape') { event.preventDefault(); closePreview(true) } }
 const onCitation = async (event, pin = true, personSource = null) => {
+  if (effectiveSuspended.value) return
   const button = event.target.closest('button[data-source], button[data-person]')
-  const source = personSource || (props.citations || []).find(c => c.source === button?.dataset.source)
+  const source = personSource || (props.citations || []).find(c => String(c?.source || '').toLowerCase() === button?.dataset.source)
   if (!source) return
   // 人物文字不是来源序号；按实际渲染的编号查找，未编号的关联原文用 0 表示。
   const numbered = [...new Set([...answer.value.querySelectorAll('button[data-source]')].map(el => el.dataset.source))]
-  const sourceNumber = personSource ? numbered.indexOf(source.source) + 1 : Number(button.textContent)
+  const sourceNumber = personSource ? numbered.indexOf(String(source.source || '').toLowerCase()) + 1 : Number(button.textContent)
   // 大视图使用统一的出处栏，窄侧栏继续使用编号旁的浮层。
   if (pin && navigation?.inspect?.(source, sourceNumber, button)) {
     closePreview()
@@ -240,7 +318,7 @@ const onCitation = async (event, pin = true, personSource = null) => {
   preview.value.showPopover?.()
   positionPreview()
   if (!selected.value) return
-  window.addEventListener('scroll', positionPreview, true)
+  window.addEventListener('scroll', positionPreview, { capture: true, passive: true })
   window.addEventListener('resize', positionPreview)
   window.addEventListener('pointerdown', dismissOutside, true)
   window.addEventListener('keydown', dismissEscape)
@@ -251,7 +329,7 @@ const onCitation = async (event, pin = true, personSource = null) => {
   if (pin) preview.value.querySelector('button')?.focus({ preventScroll: true })
 }
 const locateSelected = async () => {
-  if (locating.value || !selected.value) return
+  if (locating.value || !selected.value || effectiveSuspended.value) return
   const current = revision, source = selected.value
   locating.value = true; locateError.value = ''
   try {
@@ -274,6 +352,13 @@ watch(() => props.text, async () => {
   if (!trigger) closePreview(); else { trigger.setAttribute('aria-expanded', 'true'); trigger.setAttribute('aria-controls', previewId); positionPreview() }
 })
 const closeTransientViews = () => { closePreview(); closePersonProfile(); stopPersonProfilePositioning(); selectedImage.value = null }
+watch(effectiveSuspended, blocked => { if (blocked) closeTransientViews() }, { flush: 'sync' })
+watch(() => unref(answerGuard?.account), () => closeTransientViews(), { flush: 'sync' })
+watch(() => props.citations, list => {
+  if (!selected.value) return
+  const currentId = String(selected.value.source || '').toLowerCase()
+  if (!currentId || !(list || []).some(c => String(c?.source || '').toLowerCase() === currentId)) closePreview()
+})
 onDeactivated(closeTransientViews)
 onBeforeUnmount(closeTransientViews)
 </script>

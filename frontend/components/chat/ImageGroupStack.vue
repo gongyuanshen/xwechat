@@ -485,7 +485,7 @@ const onLostPointerCapture = (event) => {
 const previewItem = (item) => {
   const url = String(item?.imageUrl || '').trim()
   if (!url || typeof props.state?.openImagePreview !== 'function') return
-  props.state.openImagePreview(url, items.value)
+  props.state.openImagePreview(url, items.value, 'image', item.id)
 }
 
 const onCardClick = (event, index) => {
@@ -568,7 +568,7 @@ onBeforeUnmount(() => clearSettlementTimer())
   max-width: 100%;
 }
 
-:global(html[data-theme='dark']) .image-group-shell {
+html[data-theme='dark'] .image-group-shell {
   --image-group-expand-bg: var(--app-surface-muted);
   --image-group-expand-text: var(--app-text-muted);
 }
@@ -612,7 +612,6 @@ onBeforeUnmount(() => clearSettlementTimer())
   background: var(--app-surface-muted);
   box-shadow: 0 1px 2px rgba(20, 24, 31, 0.08);
   transform-origin: 50% 50%;
-  will-change: transform;
 }
 
 .image-group-stack--transitioning .image-group-card {

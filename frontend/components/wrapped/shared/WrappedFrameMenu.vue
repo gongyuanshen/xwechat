@@ -258,9 +258,7 @@ defineExpose({ close })
   padding: 14px 14px 12px;
   border-radius: 18px;
   border: 1px solid rgba(7, 193, 96, 0.18);
-  background: rgba(255, 255, 255, 0.94);
-  backdrop-filter: blur(18px) saturate(1.4);
-  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+  background: rgba(255, 255, 255, 0.96);
   box-shadow:
     0 1px 0 rgba(255, 255, 255, 0.9) inset,
     0 24px 60px -18px rgba(6, 46, 28, 0.32),

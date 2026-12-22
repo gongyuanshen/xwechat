@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, quote, urlparse
 from .account_identity import resolve_account_self_username
 from .chat_accounts import list_chat_account_names, resolve_chat_account_context
 from .logging_config import get_logger
-from .sqlite_diagnostics import is_usable_sqlite_db
+from .sqlite_diagnostics import is_usable_sqlite_db, open_sqlite_readonly
 from .snapshot_registry import resolve_account_database_dir
 
 try:
@@ -70,8 +70,16 @@ _SESSION_PREVIEW_LABELS_ZH: dict[str, str] = {
 }
 
 
+_PREVIEW_CANONICAL_SEP_RE = re.compile(r"[\s_-]+")
+_PREVIEW_BRACKET_LABEL_RE = re.compile(r"\[([A-Za-z][A-Za-z0-9 _-]{0,40}|聊天记录)\]")
+_PREVIEW_SENDER_LABEL_RE = re.compile(r"^(.{1,128}?:\s*)([A-Za-z][A-Za-z0-9 _-]{0,40})$")
+_PREVIEW_WS_RE = re.compile(r"\s+")
+_PREVIEW_LOCATION_RE = re.compile(r"\[location\]", flags=re.IGNORECASE)
+_PREVIEW_GROUP_PREFIX_RE = re.compile(r"^([^:\s]{1,128}):\s*(.+)$")
+
+
 def _canonical_preview_label_key(label: str) -> str:
-    return re.sub(r"[\s_-]+", " ", str(label or "").strip().lower()).strip()
+    return _PREVIEW_CANONICAL_SEP_RE.sub(" ", str(label or "").strip().lower()).strip()
 
 
 def _preview_label_to_zh(label: str) -> str:
@@ -86,29 +94,33 @@ def _format_preview_label(label: str) -> str:
     return f"[{zh}]" if zh else ""
 
 
+def _bracket_label_repl(match: re.Match[str]) -> str:
+    raw = str(match.group(1) or "").strip()
+    mapped = _format_preview_label(raw)
+    return mapped or match.group(0)
+
+
 def _localize_session_preview_labels(text: str) -> str:
     value = str(text or "")
     if not value:
         return ""
 
-    def bracket_repl(match: re.Match[str]) -> str:
-        raw = str(match.group(1) or "").strip()
-        mapped = _format_preview_label(raw)
-        return mapped or match.group(0)
-
-    value = re.sub(r"\[([A-Za-z][A-Za-z0-9 _-]{0,40}|聊天记录)\]", bracket_repl, value)
+    if "[" in value:
+        value = _PREVIEW_BRACKET_LABEL_RE.sub(_bracket_label_repl, value)
 
     stripped = value.strip()
-    mapped = _format_preview_label(stripped)
-    if mapped:
-        return mapped
+    if stripped and (stripped[-1].isascii() or stripped == "聊天记录"):
+        mapped = _format_preview_label(stripped)
+        if mapped:
+            return mapped
 
-    # Common realtime summaries can be `sender: image` instead of `sender: [image]`.
-    m = re.match(r"^(.{1,128}?:\s*)([A-Za-z][A-Za-z0-9 _-]{0,40})$", stripped)
-    if m:
-        body_mapped = _format_preview_label(m.group(2))
-        if body_mapped:
-            return f"{m.group(1)}{body_mapped}"
+        # Common realtime summaries can be `sender: image` instead of `sender: [image]`.
+        if ":" in stripped:
+            m = _PREVIEW_SENDER_LABEL_RE.match(stripped)
+            if m:
+                body_mapped = _format_preview_label(m.group(2))
+                if body_mapped:
+                    return f"{m.group(1)}{body_mapped}"
 
     return value
 
@@ -123,6 +135,23 @@ def _list_decrypted_accounts() -> list[str]:
 
 def _resolve_account_dir(account: Optional[str]) -> Path:
     return resolve_chat_account_context(account).account_dir
+
+
+REPLY_SYSTEM_TYPES = (10000, 266287972401)
+
+
+class ReplyTurns:
+    """First message after a speaker change, measured from the preceding turn's last message."""
+
+    def __init__(self) -> None:
+        self.previous: tuple[int, bool] | None = None
+
+    def observe(self, timestamp: int, is_me: bool | None) -> int | None:
+        previous = self.previous
+        self.previous = None if is_me is None else (timestamp, is_me)
+        if previous is None or is_me is None or previous[1] == is_me:
+            return None
+        return timestamp - previous[0]
 
 
 def _should_keep_session(username: str, include_official: bool) -> bool:
@@ -277,8 +306,7 @@ def _infer_message_brief_by_local_type(local_type: Optional[int]) -> str:
     return "[消息]"
 
 
-def _quote_ident(ident: str) -> str:
-    return '"' + ident.replace('"', '""') + '"'
+from .shared_utils import quote_sql_ident as _quote_ident
 
 
 def _resolve_msg_table_name(conn: sqlite3.Connection, username: str) -> Optional[str]:
@@ -288,7 +316,11 @@ def _resolve_msg_table_name(conn: sqlite3.Connection, username: str) -> Optional
     expected = f"msg_{md5_hex}".lower()
     expected_chat = f"chat_{md5_hex}".lower()
 
-    rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    # All supported table names contain at least the legacy 24-character digest.
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND instr(lower(name), ?) > 0",
+        (md5_hex[:24],),
+    ).fetchall()
     names = [_decode_sqlite_text(r[0]) for r in rows if r and r[0]]
 
     for name in names:
@@ -325,7 +357,7 @@ def _query_head_image_usernames(head_image_db_path: Path, usernames: list[str]) 
     if not head_image_db_path.exists():
         return set()
 
-    conn = sqlite3.connect(str(head_image_db_path))
+    conn = open_sqlite_readonly(head_image_db_path)
     try:
         placeholders = ",".join(["?"] * len(uniq))
         rows = conn.execute(
@@ -872,6 +904,22 @@ def _classify_link_share(*, app_type: int, url: str, source_username: str, desc:
     return link_type, link_style
 
 
+def _local_month_range_epoch_seconds(*, year: int, month: int) -> tuple[int, int]:
+    """Return [start, end) range as epoch seconds for local time month boundaries.
+
+    Notes:
+    - Uses local midnight boundaries (not +86400 * days) to stay DST-safe.
+    - Returned timestamps are integers (seconds).
+    """
+
+    start = datetime(int(year), int(month), 1)
+    if int(month) == 12:
+        end = datetime(int(year) + 1, 1, 1)
+    else:
+        end = datetime(int(year), int(month) + 1, 1)
+    return int(start.timestamp()), int(end.timestamp())
+
+
 def _extract_xml_tag_text(xml_text: str, tag: str) -> str:
     if not xml_text or not tag:
         return ""
@@ -892,6 +940,27 @@ def _extract_xml_tag_text(xml_text: str, tag: str) -> str:
         part[9:-3] if index % 2 else html.unescape(part)
         for index, part in enumerate(parts)
     ).strip()
+
+
+def _extract_at_usernames_from_source(value: Any, *, require_structure: bool = False) -> list[str] | None:
+    """Read source XML (including zstd). Unknown coverage differs from a known empty list."""
+    source = _decode_message_content(None, value).strip()
+    if require_structure:
+        if not source:
+            return None
+        try:
+            root = ET.fromstring(source)
+        except ET.ParseError:
+            return None
+        if root.tag != "msgsource":
+            return None
+        nodes = root.findall("atuserlist")
+        if len(nodes) > 1 or (nodes and len(nodes[0])):
+            return None
+        targets = root.findtext("atuserlist") or ""
+    else:
+        targets = _extract_xml_tag_text(source, "atuserlist")
+    return list(dict.fromkeys(name for name in re.split(r"[,;\s]+", targets) if name))
 
 
 class _RecordItemFieldParser(HTMLParser):
@@ -1485,6 +1554,12 @@ def _parse_app_message(text: str) -> dict[str, Any]:
             return 0
 
     app_type = _extract_appmsg_type(text)
+    parsed = _parse_app_message_content(text, app_type)
+    parsed["subType"] = app_type
+    return parsed
+
+
+def _parse_app_message_content(text: str, app_type: int) -> dict[str, Any]:
     title = _extract_xml_tag_text(text, "title")
     des = _extract_xml_tag_text(text, "des")
     url = _normalize_xml_url(_extract_xml_tag_text(text, "url"))
@@ -1929,6 +2004,17 @@ def _resolve_msg_table_name_by_map(lower_to_actual: dict[str, str], username: st
     return None
 
 
+def _resolve_snapshot_tables(lower_to_actual: dict[str, str], usernames: set[str]):
+    # Even the shortest legacy match contains the first 24 digest characters.
+    prefixes = {name[i:i + 24] for name in lower_to_actual for i in range(len(name) - 23)}
+    for username in sorted(usernames):
+        if hashlib.md5(username.encode("utf-8")).hexdigest()[:24] not in prefixes:
+            continue
+        table = _resolve_msg_table_name_by_map(lower_to_actual, username)
+        if table is not None:
+            yield table, username
+
+
 def _build_latest_message_preview(
     username: str,
     local_type: int,
@@ -2029,17 +2115,22 @@ def _normalize_session_preview_text(
     is_group: bool,
     sender_display_names: Optional[dict[str, str]] = None,
 ) -> str:
-    text = re.sub(r"\s+", " ", str(preview_text or "").strip()).strip()
+    raw = str(preview_text or "").strip()
+    if not raw:
+        return ""
+    text = _PREVIEW_WS_RE.sub(" ", raw).strip() if ("\n" in raw or "\r" in raw or "\t" in raw or "  " in raw) else raw
     if not text:
         return ""
 
-    text = text.replace("[表情]", "[动画表情]")
-    text = re.sub(r"\[location\]", "[位置]", text, flags=re.IGNORECASE)
+    if "[表情]" in text:
+        text = text.replace("[表情]", "[动画表情]")
+    if "[" in text and "location" in text.lower():
+        text = _PREVIEW_LOCATION_RE.sub("[位置]", text)
     text = _localize_session_preview_labels(text)
-    if (not is_group) or text.startswith("[草稿]"):
+    if (not is_group) or text.startswith("[草稿]") or (":" not in text):
         return text
 
-    match = re.match(r"^([^:\s]{1,128}):\s*(.+)$", text)
+    match = _PREVIEW_GROUP_PREFIX_RE.match(text)
     if not match:
         return text
 
@@ -2054,9 +2145,43 @@ def _normalize_session_preview_text(
     return text
 
 
+_STANDARD_MSG_TABLE_RE = re.compile(r"^(?:msg|chat)_[0-9a-f]{32}$")
+
+
+def _resolve_msg_table_name_fast(
+    lower_to_actual: dict[str, str],
+    non_standard_tables: list[tuple[str, str]],
+    md5_hex: str,
+) -> Optional[str]:
+    expected = f"msg_{md5_hex}"
+    actual = lower_to_actual.get(expected)
+    if actual is not None:
+        return actual
+    expected_chat = f"chat_{md5_hex}"
+    actual = lower_to_actual.get(expected_chat)
+    if actual is not None:
+        return actual
+    if not non_standard_tables:
+        return None
+    for ln, actual in non_standard_tables:
+        if (ln.startswith("msg_") or ln.startswith("chat_")) and md5_hex in ln:
+            return actual
+    for ln, actual in non_standard_tables:
+        if md5_hex in ln:
+            return actual
+    partial = md5_hex[:24]
+    for ln, actual in non_standard_tables:
+        if partial in ln:
+            return actual
+    return None
+
+
 def _build_group_sender_display_name_map(
     contact_db_path: Path,
     previews: dict[str, str],
+    *,
+    conn: Optional[sqlite3.Connection] = None,
+    known_contact_rows: Optional[dict[str, dict[str, Any]]] = None,
 ) -> dict[str, str]:
     group_sender_usernames: set[str] = set()
     for conv_username, preview_text in previews.items():
@@ -2070,18 +2195,37 @@ def _build_group_sender_display_name_map(
         return {}
 
     display_names: dict[str, str] = {}
-    sender_contact_rows = _load_contact_rows(contact_db_path, list(group_sender_usernames))
-    for sender_username in group_sender_usernames:
-        row = sender_contact_rows.get(sender_username)
-        if row is None:
-            continue
-        display_name = _pick_display_name(row, sender_username)
-        if display_name and display_name != sender_username:
-            display_names[sender_username] = display_name
+    missing_senders: list[str] = []
+    if known_contact_rows:
+        for sender_username in group_sender_usernames:
+            row = known_contact_rows.get(sender_username)
+            if row is not None:
+                display_name = _pick_display_name(row, sender_username)
+                if display_name and display_name != sender_username:
+                    display_names[sender_username] = display_name
+            else:
+                missing_senders.append(sender_username)
+    else:
+        missing_senders = list(group_sender_usernames)
+
+    if missing_senders:
+        sender_contact_rows = _load_contact_rows(contact_db_path, missing_senders, conn=conn)
+        for sender_username in missing_senders:
+            row = sender_contact_rows.get(sender_username)
+            if row is None:
+                continue
+            display_name = _pick_display_name(row, sender_username)
+            if display_name and display_name != sender_username:
+                display_names[sender_username] = display_name
     return display_names
 
 
-def _load_latest_message_previews(account_dir: Path, usernames: list[str]) -> dict[str, str]:
+def _load_latest_message_previews(
+    account_dir: Path,
+    usernames: list[str],
+    *,
+    expected_ts_by_user: Optional[dict[str, int]] = None,
+) -> dict[str, str]:
     if not usernames:
         return {}
 
@@ -2091,49 +2235,51 @@ def _load_latest_message_previews(account_dir: Path, usernames: list[str]) -> di
 
     remaining = {u for u in usernames if u}
     best: dict[str, tuple[tuple[int, int, int], str]] = {}
-    expected_ts_by_user: dict[str, int] = {}
+    if expected_ts_by_user is None:
+        expected_ts_by_user = {}
+        session_db_path = resolve_account_database_dir(account_dir) / "session.db"
+        if session_db_path.exists() and remaining:
+            sconn: Optional[sqlite3.Connection] = None
+            try:
+                sconn = open_sqlite_readonly(session_db_path)
+                sconn.row_factory = sqlite3.Row
+                uniq = list(dict.fromkeys([u for u in remaining if u]))
+                chunk_size = 900
+                for i in range(0, len(uniq), chunk_size):
+                    chunk = uniq[i : i + chunk_size]
+                    placeholders = ",".join(["?"] * len(chunk))
+                    try:
+                        rows = sconn.execute(
+                            f"SELECT username, sort_timestamp, last_timestamp FROM SessionTable WHERE username IN ({placeholders})",
+                            chunk,
+                        ).fetchall()
+                        for r in rows:
+                            u = str(r["username"] or "").strip()
+                            if not u:
+                                continue
+                            ts = int(r["sort_timestamp"] or 0)
+                            if ts <= 0:
+                                ts = int(r["last_timestamp"] or 0)
+                            expected_ts_by_user[u] = int(ts or 0)
+                    except sqlite3.OperationalError:
+                        rows = sconn.execute(
+                            f"SELECT username, last_timestamp FROM SessionTable WHERE username IN ({placeholders})",
+                            chunk,
+                        ).fetchall()
+                        for r in rows:
+                            u = str(r["username"] or "").strip()
+                            if not u:
+                                continue
+                            expected_ts_by_user[u] = int(r["last_timestamp"] or 0)
+            except sqlite3.DatabaseError as e:
+                raise sqlite3.DatabaseError(f"Cannot read offline session database {session_db_path}: {e}") from e
+            except Exception:
+                raise
+            finally:
+                if sconn is not None:
+                    sconn.close()
 
-    session_db_path = resolve_account_database_dir(account_dir) / "session.db"
-    if session_db_path.exists() and remaining:
-        sconn: Optional[sqlite3.Connection] = None
-        try:
-            sconn = sqlite3.connect(str(session_db_path))
-            sconn.row_factory = sqlite3.Row
-            uniq = list(dict.fromkeys([u for u in remaining if u]))
-            chunk_size = 900
-            for i in range(0, len(uniq), chunk_size):
-                chunk = uniq[i : i + chunk_size]
-                placeholders = ",".join(["?"] * len(chunk))
-                try:
-                    rows = sconn.execute(
-                        f"SELECT username, sort_timestamp, last_timestamp FROM SessionTable WHERE username IN ({placeholders})",
-                        chunk,
-                    ).fetchall()
-                    for r in rows:
-                        u = str(r["username"] or "").strip()
-                        if not u:
-                            continue
-                        ts = int(r["sort_timestamp"] or 0)
-                        if ts <= 0:
-                            ts = int(r["last_timestamp"] or 0)
-                        expected_ts_by_user[u] = int(ts or 0)
-                except sqlite3.OperationalError:
-                    rows = sconn.execute(
-                        f"SELECT username, last_timestamp FROM SessionTable WHERE username IN ({placeholders})",
-                        chunk,
-                    ).fetchall()
-                    for r in rows:
-                        u = str(r["username"] or "").strip()
-                        if not u:
-                            continue
-                        expected_ts_by_user[u] = int(r["last_timestamp"] or 0)
-        except sqlite3.DatabaseError as e:
-            raise sqlite3.DatabaseError(f"Cannot read offline session database {session_db_path}: {e}") from e
-        except Exception:
-            raise
-        finally:
-            if sconn is not None:
-                sconn.close()
+    md5_by_user = {u: hashlib.md5(u.encode("utf-8")).hexdigest() for u in remaining}
 
     if _DEBUG_SESSIONS:
         logger.info(
@@ -2143,106 +2289,113 @@ def _load_latest_message_previews(account_dir: Path, usernames: list[str]) -> di
             f"[sessions.preview] db_paths={', '.join([p.name for p in db_paths[:8]])}{'...' if len(db_paths) > 8 else ''}"
         )
 
-    for db_path in db_paths:
+    candidates_by_user: dict[str, list[tuple[tuple[int, int, int], int, int, Any, Any, Optional[str], str]]] = {}
+    max_ct_by_user: dict[str, int] = {}
+    fallback_tables_by_shard: list[tuple[int, Path, list[tuple[str, str]]]] = []
+
+    def _validate_and_pack(
+        r: tuple[Any, ...],
+        name2id_by_rowid: dict[int, Any],
+    ) -> tuple[tuple[int, int, int], int, Any, Any, Optional[str], str]:
+        local_type = int(r[0] or 0)
+        create_time = int(r[3] or 0)
+        sort_seq = int(r[4] or 0) if r[4] is not None else 0
+        local_id = int(r[5] or 0)
+        sort_key = (create_time, sort_seq, local_id)
+        real_sender_id = r[6]
+        sender_raw = None
+        if real_sender_id is not None:
+            try:
+                sender_raw = name2id_by_rowid.get(int(real_sender_id))
+            except (TypeError, ValueError):
+                sender_raw = None
+        sender_username = _decode_sqlite_text(sender_raw).strip()
+
+        decoded_text: Optional[str] = None
+        # Native pat/video records may store their actor in XML rather than Name2Id.
+        if local_type in (266287972401, 43) and not sender_username:
+            decoded_text = _decode_message_content(r[2], r[1]).strip()
+            sender_username = _extract_sender_from_group_xml(decoded_text, local_type=local_type)
+        if local_type != 10000 and (not sender_username):
+            raise sqlite3.DatabaseError(f"Missing Name2Id sender mapping for local_id={local_id}.")
+        return sort_key, local_type, r[2], r[1], decoded_text, sender_username
+
+    # Pass 1: fast indexed sort_seq lookup across every shard directly from disk,
+    # batching up to 25 tables per compound SELECT to cut Python<->SQLite overhead.
+    _UNION_BATCH_SIZE = 25
+    for shard_idx, db_path in enumerate(db_paths):
         conn: Optional[sqlite3.Connection] = None
-        stage = "connect"
-        stage_username = ""
-        stage_table = ""
         try:
-            stage = "connect"
-            conn = sqlite3.connect(str(db_path))
-            conn.row_factory = sqlite3.Row
+            conn = open_sqlite_readonly(db_path)
 
-            stage = "sqlite_master"
             rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-            names = [str(r[0]) for r in rows if r and r[0]]
-            lower_to_actual = {n.lower(): n for n in names}
+            lower_to_actual: dict[str, str] = {}
+            non_standard_tables: list[tuple[str, str]] = []
+            for row in rows:
+                if not row or not row[0]:
+                    continue
+                actual = str(row[0])
+                ln = actual.lower()
+                lower_to_actual[ln] = actual
+                if not _STANDARD_MSG_TABLE_RE.match(ln):
+                    non_standard_tables.append((ln, actual))
 
-            found: dict[str, str] = {}
-            for u in list(remaining):
-                tn = _resolve_msg_table_name_by_map(lower_to_actual, u)
+            found_items: list[tuple[str, str]] = []
+            for u, md5_hex in md5_by_user.items():
+                tn = _resolve_msg_table_name_fast(lower_to_actual, non_standard_tables, md5_hex)
                 if tn:
-                    found[u] = tn
+                    found_items.append((u, tn))
 
-            if not found:
+            if not found_items:
                 continue
 
             conn.text_factory = bytes
-            for u, tn in found.items():
-                stage_username = str(u)
-                stage_table = str(tn)
-                quoted = _quote_ident(tn)
-                try:
-                    try:
-                        stage = "latest_row_with_name2id"
-                        r = conn.execute(
-                            "SELECT "
-                            "m.local_type, m.message_content, m.compress_content, m.create_time, m.sort_seq, m.local_id, "
-                            "n.user_name AS sender_username "
-                            f"FROM {quoted} m "
-                            "LEFT JOIN Name2Id n ON m.real_sender_id = n.rowid "
-                            "ORDER BY m.sort_seq DESC, m.local_id DESC "
-                            "LIMIT 1"
-                        ).fetchone()
-                    except Exception:
-                        raise
-                except sqlite3.DatabaseError as e:
-                    raise
-                except Exception as e:
-                    raise
-                if r is None:
-                    continue
+            name2id_by_rowid: dict[int, Any] = {}
+            for rowid_val, user_name_val in conn.execute("SELECT rowid, user_name FROM Name2Id").fetchall():
+                if rowid_val is not None:
+                    name2id_by_rowid[int(rowid_val)] = user_name_val
 
-                local_type = int(r["local_type"] or 0)
-                create_time = int(r["create_time"] or 0)
-                sort_seq = int(r["sort_seq"] or 0) if r["sort_seq"] is not None else 0
-                local_id = int(r["local_id"] or 0)
+            shard_fallbacks: list[tuple[str, str]] = []
+            for batch_start in range(0, len(found_items), _UNION_BATCH_SIZE):
+                batch = found_items[batch_start : batch_start + _UNION_BATCH_SIZE]
+                if len(batch) == 1:
+                    u0, tn0 = batch[0]
+                    quoted0 = _quote_ident(tn0)
+                    r0 = conn.execute(
+                        "SELECT "
+                        "local_type, message_content, compress_content, create_time, sort_seq, local_id, real_sender_id "
+                        f"FROM {quoted0} "
+                        "ORDER BY sort_seq DESC, local_id DESC "
+                        "LIMIT 1"
+                    ).fetchone()
+                    fetched_pairs = [(0, r0)] if r0 is not None else []
+                else:
+                    parts = [
+                        f"SELECT * FROM (SELECT {j} AS _i, "
+                        "local_type, message_content, compress_content, create_time, sort_seq, local_id, real_sender_id "
+                        f"FROM {_quote_ident(tn)} ORDER BY sort_seq DESC, local_id DESC LIMIT 1)"
+                        for j, (_u, tn) in enumerate(batch)
+                    ]
+                    fetched_pairs = [
+                        (int(raw_row[0]), raw_row[1:])
+                        for raw_row in conn.execute(" UNION ALL ".join(parts)).fetchall()
+                    ]
 
-                expected_ts = int(expected_ts_by_user.get(u) or 0)
-                if expected_ts > 0 and create_time > 0 and create_time < expected_ts:
-                    try:
-                        stage = "latest_row_by_create_time_with_name2id"
-                        r2 = conn.execute(
-                            "SELECT "
-                            "m.local_type, m.message_content, m.compress_content, m.create_time, m.sort_seq, m.local_id, "
-                            "n.user_name AS sender_username "
-                            f"FROM {quoted} m "
-                            "LEFT JOIN Name2Id n ON m.real_sender_id = n.rowid "
-                            "ORDER BY COALESCE(m.create_time, 0) DESC, COALESCE(m.sort_seq, 0) DESC, m.local_id DESC "
-                            "LIMIT 1"
-                        ).fetchone()
-                    except Exception:
-                        raise
+                for j, r in fetched_pairs:
+                    u, tn = batch[j]
+                    packed = _validate_and_pack(r, name2id_by_rowid)
+                    sort_key = packed[0]
+                    create_time = sort_key[0]
+                    if u not in max_ct_by_user or create_time > max_ct_by_user[u]:
+                        max_ct_by_user[u] = create_time
+                    expected_ts = int(expected_ts_by_user.get(u) or 0)
+                    if expected_ts > 0 and create_time < expected_ts:
+                        shard_fallbacks.append((u, tn))
 
-                    if r2 is not None:
-                        r = r2
-                        local_type = int(r["local_type"] or 0)
-                        create_time = int(r["create_time"] or 0)
-                        sort_seq = int(r["sort_seq"] or 0) if r["sort_seq"] is not None else 0
-                        local_id = int(r["local_id"] or 0)
+                    candidates_by_user.setdefault(u, []).append((sort_key, shard_idx, *packed[1:]))
 
-                sort_key = (create_time, sort_seq, local_id)
-
-                raw_text = _decode_message_content(r["compress_content"], r["message_content"]).strip()
-                sender_username = _decode_sqlite_text(r["sender_username"]).strip()
-                # Native pat/video records may store their actor in XML rather than Name2Id.
-                if local_type in (266287972401, 43) and not sender_username:
-                    sender_username = _extract_sender_from_group_xml(raw_text, local_type=local_type)
-                if local_type != 10000 and (not sender_username):
-                    raise sqlite3.DatabaseError(f"Missing Name2Id sender mapping for local_id={local_id}.")
-                preview = _build_latest_message_preview(
-                    username=u,
-                    local_type=local_type,
-                    raw_text=raw_text,
-                    is_group=bool(u.endswith("@chatroom")),
-                    sender_username=sender_username,
-                )
-                if not preview:
-                    continue
-
-                prev = best.get(u)
-                if prev is None or sort_key > prev[0]:
-                    best[u] = (sort_key, preview)
+            if shard_fallbacks:
+                fallback_tables_by_shard.append((shard_idx, db_path, shard_fallbacks))
         except sqlite3.DatabaseError as e:
             raise sqlite3.DatabaseError(f"Cannot read offline message database {db_path}: {e}") from e
         finally:
@@ -2252,7 +2405,72 @@ def _load_latest_message_previews(account_dir: Path, usernames: list[str]) -> di
                 except Exception:
                     pass
 
-    previews = {u: v[1] for u, v in best.items() if v and v[1]}
+    # Pass 2: only for sessions whose best timestamp across ALL shards is still behind SessionTable,
+    # re-check by indexed MAX(create_time) to handle out-of-order sort_seq or zero/NULL create_time rows.
+    users_needing_ct_fallback = {
+        u
+        for u, expected_ts in expected_ts_by_user.items()
+        if expected_ts > 0 and u in max_ct_by_user and max_ct_by_user[u] < expected_ts
+    }
+    if users_needing_ct_fallback and fallback_tables_by_shard:
+        for shard_idx, db_path, shard_fallbacks in fallback_tables_by_shard:
+            targets_in_shard = [(u, tn) for u, tn in shard_fallbacks if u in users_needing_ct_fallback]
+            if not targets_in_shard:
+                continue
+            conn = None
+            try:
+                conn = open_sqlite_readonly(db_path)
+                conn.text_factory = bytes
+                name2id_by_rowid = {}
+                for rowid_val, user_name_val in conn.execute("SELECT rowid, user_name FROM Name2Id").fetchall():
+                    if rowid_val is not None:
+                        name2id_by_rowid[int(rowid_val)] = user_name_val
+
+                for u, tn in targets_in_shard:
+                    quoted = _quote_ident(tn)
+                    r2 = conn.execute(
+                        "SELECT "
+                        "local_type, message_content, compress_content, create_time, sort_seq, local_id, real_sender_id "
+                        f"FROM {quoted} "
+                        f"WHERE create_time = (SELECT MAX(create_time) FROM {quoted}) "
+                        "ORDER BY sort_seq DESC, local_id DESC "
+                        "LIMIT 1"
+                    ).fetchone()
+                    if r2 is None:
+                        continue
+                    packed = _validate_and_pack(r2, name2id_by_rowid)
+                    candidates_by_user.setdefault(u, []).append((packed[0], shard_idx, *packed[1:]))
+            except sqlite3.DatabaseError as e:
+                raise sqlite3.DatabaseError(f"Cannot read offline message database {db_path}: {e}") from e
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+    previews: dict[str, str] = {}
+    for u, candidates in candidates_by_user.items():
+        if len(candidates) > 1:
+            candidates.sort(key=lambda c: (-c[0][0], -c[0][1], -c[0][2], c[1]))
+        is_group = bool(u.endswith("@chatroom"))
+        for _sort_key, _shard_idx, local_type, compress_content, msg_content, decoded_text, sender_username in candidates:
+            raw_text = (
+                decoded_text
+                if decoded_text is not None
+                else _decode_message_content(compress_content, msg_content).strip()
+            )
+            preview = _build_latest_message_preview(
+                username=u,
+                local_type=local_type,
+                raw_text=raw_text,
+                is_group=is_group,
+                sender_username=sender_username,
+            )
+            if preview:
+                previews[u] = preview
+                break
+
     if _DEBUG_SESSIONS:
         logger.info(
             f"[sessions.preview] built_previews={len(previews)} remaining_without_preview={len(remaining - set(previews.keys()))}"
@@ -2337,49 +2555,67 @@ def _pick_avatar_url(contact_row: Optional[Any]) -> Optional[str]:
     return None
 
 
-def _load_contact_rows(contact_db_path: Path, usernames: list[str]) -> dict[str, dict[str, Any]]:
+def _load_contact_rows(
+    contact_db_path: Path,
+    usernames: list[str],
+    *,
+    conn: Optional[sqlite3.Connection] = None,
+) -> dict[str, dict[str, Any]]:
     uniq = list(dict.fromkeys([u for u in usernames if u]))
     if not uniq:
         return {}
 
     result: dict[str, dict[str, Any]] = {}
 
-    if not contact_db_path.exists():
+    if conn is None and (not contact_db_path.exists()):
         return result
 
-    conn = sqlite3.connect(str(contact_db_path))
-    conn.row_factory = sqlite3.Row
-    conn.text_factory = bytes
+    owned_conn: Optional[sqlite3.Connection] = None
+    active_conn = conn
+    prev_row_factory = None
+    prev_text_factory = None
     try:
+        if active_conn is None:
+            owned_conn = open_sqlite_readonly(contact_db_path)
+            active_conn = owned_conn
+        prev_row_factory = active_conn.row_factory
+        prev_text_factory = active_conn.text_factory
+        active_conn.row_factory = None
+        active_conn.text_factory = bytes
+
         def query_table(table: str, targets: list[str]) -> None:
             if not targets:
                 return
-            try:
-                exists = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
-                    (table,),
-                ).fetchone()
-            except Exception:
-                raise
+            exists = active_conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+                (table,),
+            ).fetchone()
             if not exists:
-                if table == 'contact':
+                if table == "contact":
                     raise sqlite3.OperationalError("Required contact table is missing.")
                 return
-            placeholders = ",".join(["?"] * len(targets))
-            sql = f"""
-                SELECT username, remark, nick_name, alias, big_head_url, small_head_url
-                FROM {table}
-                WHERE username IN ({placeholders})
-            """
-            try:
-                rows = conn.execute(sql, targets).fetchall()
-            except Exception:
-                raise
-            for r in rows:
-                item = _contact_row_to_dict(r)
-                username = str(item.get("username") or "").strip()
-                if username:
-                    result[username] = item
+            chunk_size = 900
+            for i in range(0, len(targets), chunk_size):
+                chunk = targets[i : i + chunk_size]
+                placeholders = ",".join(["?"] * len(chunk))
+                sql = f"""
+                    SELECT username, remark, nick_name, alias, big_head_url, small_head_url
+                    FROM {table}
+                    WHERE username IN ({placeholders})
+                """
+                rows = active_conn.execute(sql, chunk).fetchall()
+                for r in rows:
+                    username = _normalize_contact_text(r[0])
+                    if not username:
+                        continue
+                    result[username] = {
+                        "username": username,
+                        "remark": _normalize_contact_text(r[1]),
+                        "nick_name": _normalize_contact_text(r[2]),
+                        "alias": _normalize_contact_text(r[3]),
+                        "big_head_url": _normalize_avatar_url(r[4]),
+                        "small_head_url": _normalize_avatar_url(r[5]),
+                    }
 
         query_table("contact", uniq)
         missing = [u for u in uniq if u not in result]
@@ -2388,13 +2624,19 @@ def _load_contact_rows(contact_db_path: Path, usernames: list[str]) -> dict[str,
     except sqlite3.DatabaseError as exc:
         raise sqlite3.DatabaseError(f"Cannot read contact database {contact_db_path}: {exc}") from exc
     finally:
-        conn.close()
+        if owned_conn is not None:
+            owned_conn.close()
+        elif active_conn is not None:
+            active_conn.row_factory = prev_row_factory
+            active_conn.text_factory = prev_text_factory
 
 
 def _load_group_nickname_map_from_contact_db(
     contact_db_path: Path,
     chatroom_id: str,
     sender_usernames: list[str],
+    *,
+    conn: Optional[sqlite3.Connection] = None,
 ) -> dict[str, str]:
     """Best-effort mapping for group member nickname (aka group card) from contact.db.
 
@@ -2525,13 +2767,24 @@ def _load_group_nickname_map_from_contact_db(
                 best = v
         return best
 
-    try:
-        conn = sqlite3.connect(Path(contact_db_path).resolve().as_uri() + '?mode=ro', uri=True)
-    except Exception:
-        return {}
+    owned_conn: Optional[sqlite3.Connection] = None
+    active_conn = conn
+    prev_row_factory = None
+    prev_text_factory = None
+    if active_conn is None:
+        try:
+            owned_conn = open_sqlite_readonly(contact_db_path)
+            active_conn = owned_conn
+        except Exception:
+            return {}
+    else:
+        prev_row_factory = active_conn.row_factory
+        prev_text_factory = active_conn.text_factory
+        active_conn.row_factory = None
+        active_conn.text_factory = str
 
     try:
-        row = conn.execute(
+        row = active_conn.execute(
             "SELECT ext_buffer FROM chat_room WHERE username = ? LIMIT 1",
             (chatroom,),
         ).fetchone()
@@ -2645,10 +2898,14 @@ def _load_group_nickname_map_from_contact_db(
     except Exception:
         return {}
     finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
+        if owned_conn is not None:
+            try:
+                owned_conn.close()
+            except Exception:
+                pass
+        elif active_conn is not None:
+            active_conn.row_factory = prev_row_factory
+            active_conn.text_factory = prev_text_factory
 
 
 def _load_usernames_by_display_names(contact_db_path: Path, names: list[str]) -> dict[str, str]:
@@ -2666,7 +2923,7 @@ def _load_usernames_by_display_names(contact_db_path: Path, names: list[str]) ->
     placeholders = ",".join(["?"] * len(uniq))
     hits: dict[str, set[str]] = {}
 
-    conn = sqlite3.connect(str(contact_db_path))
+    conn = open_sqlite_readonly(contact_db_path)
     conn.row_factory = sqlite3.Row
     try:
         def query_table(table: str) -> None:

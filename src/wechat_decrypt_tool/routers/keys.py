@@ -140,7 +140,7 @@ def _evaluate_db_key_candidate(
 
 
 @router.get("/api/keys", summary="获取账号已保存的密钥")
-async def get_saved_keys(
+def get_saved_keys(
     account: Optional[str] = None,
     db_storage_path: Optional[str] = None,
     wxid_dir: Optional[str] = None,
@@ -160,15 +160,7 @@ async def get_saved_keys(
     request_wxid_dir = _resolve_requested_wxid_dir(db_storage_path=db_storage_path, wxid_dir=wxid_dir)
     candidate_accounts = _build_saved_key_candidates(account_name, account, request_wxid_dir)
 
-    logger.info(
-        "[keys] get_saved_keys start: request_account=%s resolved_account=%s account_dir=%s db_storage_path=%s wxid_dir=%s candidates=%s",
-        str(account or "").strip(),
-        str(account_name or ""),
-        str(account_dir) if account_dir else "",
-        request_db_storage_path,
-        request_wxid_dir,
-        candidate_accounts,
-    )
+    logger.info("[keys] get_saved_keys start: candidate_count=%d", len(candidate_accounts))
 
     keys: dict = {}
     selected_image_keys: dict = {}
@@ -264,8 +256,8 @@ async def get_saved_keys(
                     "image_key_code": media.get("code"),
                     "image_key_store_account": account_dir.name,
                 })
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to load legacy media keys for account=%s: %s", account_dir.name, exc)
 
     # 仅返回需要的字段
     result = {
@@ -285,16 +277,11 @@ async def get_saved_keys(
         "db_key_blocked_reason": db_key_blocked_reason,
     }
     logger.info(
-        "[keys] get_saved_keys done: account=%s db_key_present=%s db_key_store_account=%s db_key_source_wxid_dir=%s blocked_reason=%s image_keys=%s image_verified=%s image_source=%s updated_at=%s",
-        str(account_name or ""),
+        "[keys] get_saved_keys done: db_key_present=%s binding_blocked=%s image_keys=%s image_verified=%s",
         bool(result["db_key"]),
-        result["db_key_store_account"],
-        result["db_key_source_wxid_dir"],
-        result["db_key_blocked_reason"],
+        bool(result["db_key_blocked_reason"]),
         _image_key_log_metadata(result["image_xor_key"], result["image_aes_key"]),
-        result["image_key_verified"],
-        result["image_key_source"],
-        result["updated_at"],
+        result["image_key_verified"] is True,
     )
 
     return {
@@ -315,12 +302,7 @@ async def get_wechat_db_key(
     Windows 使用独立内存扫描并验证数据库密钥。
     """
     try:
-        logger.info(
-            "[keys] get_wechat_db_key start: wechat_install_path=%s db_storage_path=%s key_mode=%s",
-            str(wechat_install_path or "").strip(),
-            str(db_storage_path or "").strip(),
-            str(key_mode or "auto").strip(),
-        )
+        logger.info("[keys] get_wechat_db_key start: directory_supplied=%s", bool(db_storage_path))
         cancel_event = threading.Event()
         scan_task = asyncio.create_task(asyncio.to_thread(
             get_db_key_workflow,
@@ -347,14 +329,12 @@ async def get_wechat_db_key(
         }
 
     except TimeoutError as e:
-        mode = str(key_mode or "auto").strip().lower()
         return {
             "status": -1,
             "errmsg": str(e).strip() or "获取超时，请确保微信没有开启自动登录并且在弹窗中完成了登录",
             "data": {"platform": current_platform()}
         }
     except Exception as e:
-        mode = str(key_mode or "auto").strip().lower()
         return {
             "status": -1,
             "errmsg": f"获取失败: {str(e)}",
@@ -377,24 +357,16 @@ async def get_image_key(
     4. 本地未命中时才请求远端，并在可用模板存在时再次本地验真
     """
     try:
-        logger.info(
-            "[keys] get_image_key start: request_account=%s db_storage_path=%s wxid_dir=%s",
-            str(account or "").strip(),
-            str(db_storage_path or "").strip(),
-            str(wxid_dir or "").strip(),
-        )
+        logger.info("[keys] get_image_key start: directory_supplied=%s", bool(db_storage_path or wxid_dir))
         result = await get_image_key_integrated_workflow(
             account,
             db_storage_path=db_storage_path,
             wxid_dir=wxid_dir,
         )
         logger.info(
-            "[keys] get_image_key done: request_account=%s response_account=%s image_keys=%s verified=%s source=%s",
-            str(account or "").strip(),
-            str(result.get("wxid") or "").strip(),
+            "[keys] get_image_key done: image_keys=%s verified=%s",
             _image_key_log_metadata(result.get("xor_key"), result.get("aes_key")),
             result.get("verified") is True,
-            str(result.get("source") or "").strip(),
         )
 
         verified = result.get("verified") is True
@@ -413,12 +385,7 @@ async def get_image_key(
             }
         }
     except FileNotFoundError as e:
-        logger.exception(
-            "[keys] get_image_key file missing: request_account=%s db_storage_path=%s wxid_dir=%s",
-            str(account or "").strip(),
-            str(db_storage_path or "").strip(),
-            str(wxid_dir or "").strip(),
-        )
+        logger.error("[keys] get_image_key file missing: errno=%s", e.errno)
         return {
             "status": -1,
             "errmsg": f"文件缺失: {str(e)}",
@@ -427,12 +394,7 @@ async def get_image_key(
     except Exception as e:
         import traceback
         traceback.print_exc()
-        logger.exception(
-            "[keys] get_image_key failed: request_account=%s db_storage_path=%s wxid_dir=%s",
-            str(account or "").strip(),
-            str(db_storage_path or "").strip(),
-            str(wxid_dir or "").strip(),
-        )
+        logger.error("[keys] get_image_key failed: error_type=%s", type(e).__name__)
         return {
             "status": -1,
             "errmsg": f"获取失败: {str(e)}",
@@ -444,23 +406,16 @@ async def get_image_key(
 async def get_image_key_memory(request: ImageKeyMemoryRequest):
     """Explicitly scan WeChat process memory and accept only V2-verified keys."""
     try:
-        logger.info(
-            "[keys] get_image_key_memory start: request_account=%s db_storage_path=%s wxid_dir=%s",
-            str(request.account or "").strip(),
-            str(request.db_storage_path or "").strip(),
-            str(request.wxid_dir or "").strip(),
-        )
+        logger.info("[keys] get_image_key_memory start: directory_supplied=%s", bool(request.db_storage_path or request.wxid_dir))
         result = await get_image_key_memory_workflow(
             request.account,
             db_storage_path=request.db_storage_path,
             wxid_dir=request.wxid_dir,
         )
         logger.info(
-            "[keys] get_image_key_memory done: request_account=%s response_account=%s pid=%s image_keys=%s",
-            str(request.account or "").strip(),
-            str(result.get("wxid") or "").strip(),
-            result.get("pid"),
+            "[keys] get_image_key_memory done: image_keys=%s verified=%s",
             _image_key_log_metadata(result.get("xor_key"), result.get("aes_key")),
+            result.get("verified") is True,
         )
         return {
             "status": 0,
@@ -477,14 +432,8 @@ async def get_image_key_memory(request: ImageKeyMemoryRequest):
             },
         }
     except FileNotFoundError as error:
-        logger.exception(
-            "[keys] get_image_key_memory account directory missing: request_account=%s",
-            str(request.account or "").strip(),
-        )
+        logger.error("[keys] get_image_key_memory account directory missing: errno=%s", error.errno)
         return {"status": -1, "errmsg": f"文件缺失: {str(error)}", "data": {}}
     except Exception as error:
-        logger.exception(
-            "[keys] get_image_key_memory failed: request_account=%s",
-            str(request.account or "").strip(),
-        )
+        logger.error("[keys] get_image_key_memory failed: error_type=%s", type(error).__name__)
         return {"status": -1, "errmsg": f"内存扫描失败: {str(error)}", "data": {}}

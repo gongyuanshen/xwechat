@@ -16,9 +16,19 @@ Databases, media and attachments, search and media indexes, retained snapshots, 
 
 Expand "View Storage Locations" under each category or shared data to see the absolute paths of the main storage folders and click "Copy Path". Entries for the same main directory are combined; individual files, snapshot generations, and candidate subdirectories are not expanded. For example, snapshots show only `verified_snapshots`. Multiple main directories are shown separately, and categories with no saved files display an empty state. A main directory may also contain files for other accounts or categories; usage is still counted only for the selected account and corresponding category. Paths follow the currently configured output location and are blurred in privacy mode.
 
-"Clear Search Index…" first displays an explanation, then requires the user to click "Confirm Cleanup". Currently, cleanup removes only the rebuildable chat full-text index and its temporary files; the next search rebuilds the index. Local semantic indexes, media path indexes, chat databases, anti-revoke original text, all snapshots, exports, original media, and folder copies are retained.
+### Snapshot history
 
-Cleanup is unavailable while the account is being read, synchronized, or used by a task. If automatic synchronization is using the account, click "Pause Automatic Synchronization" in this section, wait for the task to exit safely, refresh usage, and then confirm cleanup. After cleanup, the user clicks "Resume Automatic Synchronization". Ordinary status polling and late automatic-start requests do not revoke the pause. The pause lasts for the current application run; restarting the application restores default synchronization behavior.
+Expand the snapshot history to see each completed generation, its observation time when available, file count and logical size. Current generations come first, then the newest observations. The list marks non-current generations without publication records and shows their count next to the cleanup control. Storage totals exclude directories being built. Files left behind by an interrupted build still count toward usage. On NTFS, several generations can share one read-only database file. Adding their sizes overstates the disk space that deletion would free.
+
+Automatic cleanup keeps the latest three tracked publications in the account family, every current pointer and all generations held by readers. It also preserves untracked legacy directories and standalone candidates. Busy files are deferred. Files awaiting final removal still count toward usage. Cleanup also removes the retired generation's rebuildable chat search index, not unrelated files in its cache.
+
+To run the same checks now, select the account, choose **Clean up historical snapshots** and confirm. The app reports removed and deferred generations separately. It never accepts a directory name from the client as permission to delete it. A generation without a publication record is not eligible just because it appears in this list.
+
+### Search index cleanup
+
+"Clear Search Index…" first displays an explanation, then requires the user to click "Confirm Cleanup". This action removes only the rebuildable chat full-text index and its temporary files; the next search rebuilds the index. Local semantic indexes, media path indexes, chat databases, anti-revoke original text, snapshots, exports, original media, and folder copies are retained.
+
+Clearing search indexes requires an idle account. If automatic synchronization is using the account, click "Pause Automatic Synchronization" in this section, wait for the task to exit safely, refresh usage, and then confirm cleanup. After cleanup, click "Resume Automatic Synchronization". Ordinary status polling and late automatic-start requests do not revoke the pause. The pause lasts for the current application run; restarting the application restores default synchronization behavior.
 
 New tasks for that account are rejected during cleanup. Directory links, overlapping sources, or corrupted metadata produce an immediate error. Partial deletion failures display the number deleted. A disconnected connection produces an unconfirmed-result message without automatic retry.
 

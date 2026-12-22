@@ -2,44 +2,22 @@
 import argparse
 import asyncio
 import json
-import os
-import sqlite3
+from ai_validation import agent_model, agent_options, synthetic_data
 import time
 from pathlib import Path
 
 
 async def main(args):
-    data = args.data.resolve()
-    os.environ['WECHAT_TOOL_DATA_DIR'] = str(data)
-    os.environ['WECHAT_TOOL_OUTPUT_DIR'] = str(data / 'output')
+    synthetic_data(args.data, args.account)
     from wechat_decrypt_tool.ai.storage import AIStore
     from wechat_decrypt_tool.ai.service import AIService
-    from wechat_decrypt_tool.ai.providers import ModelService, public_profile
+    from wechat_decrypt_tool.ai.model_access import check, guarded_http
     from wechat_decrypt_tool.ai.agent_service import AgentService
-    with sqlite3.connect((data / 'output/ai/ai.sqlite3').as_uri() + '?mode=ro', uri=True) as db:
-        defaults = json.loads(db.execute("SELECT body FROM records WHERE kind='defaults' AND id='global'").fetchone()[0])
-        profile = json.loads(db.execute("SELECT body FROM records WHERE kind='profile' AND id=?", (args.profile or defaults['text'],)).fetchone()[0])
-        accounts = [r[0] for r in db.execute("SELECT DISTINCT account FROM records WHERE kind='agent_thread' AND account<>''")]
-    if getattr(args, 'api_key_env', ''):
-        key = os.environ.get(args.api_key_env, '').strip()
-        if not key:
-            raise ValueError('指定的测试密钥环境变量为空')
-        profile['api_key'] = key
-    account = args.account or accounts[0]
+    account = args.account
     args.output.mkdir(parents=True, exist_ok=True)
     store = AIStore(args.output / 'state')
-    store.put('profile', public_profile(profile), id=profile['id'])
-    store.put('defaults', {'text': profile['id']}, id='global')
-    models = ModelService(store)
-    resolve = models.resolve
-    def configured(*values, **kwargs):
-        result = resolve(*values, **kwargs)
-        if result['id'] == profile['id']:
-            result['api_key'] = profile.get('api_key', '')
-        if args.compatible:
-            result['model_metadata'] = {**result.get('model_metadata', {}), 'tool_call': False}
-        return result
-    models.resolve = configured
+    models, profile, selection = agent_model(args, store, account,
+        existing=bool(args.resume_run or args.followup_run), compatible=args.compatible)
     service = AgentService(AIService(store, models))
     previous_results = args.output / 'results.json'
     results = json.loads(previous_results.read_text(encoding='utf-8')) if (args.resume_run or args.followup_run) and previous_results.exists() else []
@@ -52,13 +30,14 @@ async def main(args):
             from wechat_decrypt_tool.ai.model_execution import model_policy
             from langsmith import tracing_context
             response, first = None, None
-            async with models.semaphore:
+            async with models.semaphore, guarded_http(store, profile) as http:
                 with model_policy(auxiliary=False), tracing_context(enabled=False):
-                    client = models.client(configured(profile['id']))
-                    options = {'max_tokens': min(output_limit(configured(profile['id'])), 8192)}
+                    client = models.client(profile, direct_http=http)
+                    options = {'max_tokens': min(output_limit(profile), 8192)}
                     if profile['protocol'] == 'openai':
                         options['stream_usage'] = True
                     async for chunk in client.astream([HumanMessage(content=args.question)], config={'callbacks': []}, **options):
+                        check(store, profile, account)
                         if first is None and chunk.content:
                             first = time.monotonic() - started
                         response = chunk if response is None else response + chunk
@@ -73,7 +52,7 @@ async def main(args):
             run = await service.resume(args.resume_run, account)
         else:
             thread = service.thread(service.run(args.followup_run, account)['thread_id'], account) if args.followup_run else await service.create_thread(account, args.conversation, 'DeepAgents 隔离验收')
-            run = await service.submit(thread['id'], account, {'text': args.question, 'request_id': f'real:{time.time_ns()}:{index}'})
+            run = await service.submit(thread['id'], account, {**selection, 'text': args.question, 'request_id': f'real:{time.time_ns()}:{index}'})
         worker = service.workers[run['id']]
         supplemented = False
         while not worker.done():
@@ -81,7 +60,7 @@ async def main(args):
             current = service.run(run['id'])
             if args.supplement and not supplemented and not worker.done() and current['used']['models'] and time.monotonic() - started >= args.supplement_after:
                 previous_version = current['version']
-                updated = await service.submit(current['thread_id'], account, {'text': args.supplement, 'request_id': f'supplement:{time.time_ns()}'})
+                updated = await service.submit(current['thread_id'], account, {**selection, 'text': args.supplement, 'request_id': f'supplement:{time.time_ns()}'})
                 assert updated['id'] == run['id'] and updated['version'] == previous_version + 1
                 worker = service.workers[run['id']]
                 supplemented = True
@@ -106,12 +85,10 @@ async def main(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    # Match the source desktop profile pinned by desktop-identity.cjs; this is a storage identity.
-    parser.add_argument('--data', type=Path, default=Path(os.environ['APPDATA']) / 'wechat-data-analysis-desktop')
+    agent_options(parser)
+    parser.add_argument('--data', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--profile', default='')
-    parser.add_argument('--api-key-env', default='', help='仅从进程环境读取临时测试密钥，不写入配置或结果')
-    parser.add_argument('--account', default='')
+    parser.add_argument('--account', required=True)
     parser.add_argument('--conversation', default='')
     parser.add_argument('--resume-run', default='')
     parser.add_argument('--followup-run', default='', help='在既有真实验收任务的 AI 对话中追问，保留之前的结果记录')

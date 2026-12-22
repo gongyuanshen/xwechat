@@ -19,6 +19,7 @@
     "ai": "6.0.280",
     "clsx": "2.1.1",
     "markdown-it": "^15.0.3",
+    "node-forge": "1.4.4",
     "nuxt": "^4.6.4",
     "tailwind-merge": "3.6.0",
     "tailwindcss": "4.3.3",

@@ -15,10 +15,15 @@ def _warmup(engine, backend):
     from PIL import Image, ImageDraw, ImageFont
     image = Image.new('RGB', (1000, 180), 'white')
     ImageDraw.Draw(image).text((30, 50), 'Receipt ZX739201', font=ImageFont.load_default(size=48), fill='black')
-    for sample in (image, image.rotate(180)):
+    sample_ms = None
+    for index, sample in enumerate((image, image.rotate(180))):
+        started = time.perf_counter()
         result = engine(sample)
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
         if result.txts is None or 'ZX739201' not in '\n'.join(result.txts):
             raise AccelerationError('OCR 固定验证样例识别结果不匹配。', 'model')
+        if index == 1:
+            sample_ms = elapsed_ms
     stages = {}
     for stage, attribute in [('Det', 'text_det'), ('Cls', 'text_cls'), ('Rec', 'text_rec')]:
         session = getattr(engine, attribute).session.session
@@ -26,7 +31,7 @@ def _warmup(engine, backend):
         if backend == 'cpu':
             stages[stage]['gpu_nodes'] = 0
     return {'stages': stages, 'gpu_nodes': sum(v['gpu_nodes'] for v in stages.values()) if backend != 'cpu' else 0,
-            'cpu_nodes': sum(v['cpu_nodes'] for v in stages.values()), 'probe_version': 1}
+            'cpu_nodes': sum(v['cpu_nodes'] for v in stages.values()), 'probe_version': 1, 'sample_ms': sample_ms}
 
 
 def ocr_worker(pipe, choice):

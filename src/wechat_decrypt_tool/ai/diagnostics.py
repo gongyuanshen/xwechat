@@ -23,7 +23,7 @@ HEADER = 'X-WCDA-AI-Trace'
 _TOKEN = re.compile(r'[^A-Za-z0-9_.:@/+\-]')
 _IDS = {'trace_id', 'operation_id', 'parent_operation_id', 'execution_id', 'call_id',
         'diagnostic_id', 'task_id', 'run_id', 'thread_id', 'rule_id', 'profile_id',
-        'account', 'username', 'source_id', 'generation', 'ticket_id', 'session_id'}
+        'source_id', 'generation', 'session_id'}
 _LABELS = {'phase', 'status', 'reason_code', 'error_type', 'error_module', 'error_category', 'provider',
            'protocol', 'model', 'purpose', 'mode', 'action', 'data_source', 'actual_device',
            'strategy', 'runtime', 'platform', 'arch', 'suffix', 'file', 'finish_reason',
@@ -209,7 +209,7 @@ def _metadata(arguments, result=None, id_field=None):
         value = arguments.get(key)
         if not isinstance(value, dict):
             continue
-        fields.update(safe_fields({k: value[k] for k in ('account', 'version', 'revision', 'profile_revision',
+        fields.update(safe_fields({k: value[k] for k in ('version', 'revision', 'profile_revision',
             'model', 'provider', 'protocol', 'status', 'generation', 'processed', 'embedded', 'offset',
             'notify', 'hide_content', 'vision') if k in value}))
         if key == 'profile':
@@ -267,11 +267,11 @@ def observed(name, *, id_field=None, execution=False):
                         event('execution.lookup_failed', level=logging.ERROR, error=error, **fields)
                         record = {}
                     fields['trace_id'] = record.get('trace_id') or fields['trace_id']
-                    fields.update(safe_fields({k:record[k] for k in ('account','thread_id','rule_id','version') if k in record}))
+                    fields.update(safe_fields({k:record[k] for k in ('thread_id','rule_id','version') if k in record}))
             elif id_field == 'run_id' and fields.get('run_id') and hasattr(values.get('self'), 'store'):
                 try:
                     record = values['self'].store.get('agent_run', fields['run_id']) or {}
-                    fields.update(safe_fields({k:record[k] for k in ('account','thread_id','version','scope_revision') if k in record}))
+                    fields.update(safe_fields({k:record[k] for k in ('thread_id','version','scope_revision') if k in record}))
                 except Exception:
                     pass  # 业务步骤会沿原路径抛出存储异常。
             return values, fields

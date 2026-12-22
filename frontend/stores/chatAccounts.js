@@ -10,6 +10,8 @@ export const useChatAccountsStore = defineStore('chatAccounts', () => {
   const loading = ref(false)
   const error = ref('')
   const loaded = ref(false)
+  const sessionTarget = ref(null)
+  const isSessionWindow = process.client && window.wechatDesktop?.isSessionWindow === true
 
   // Capture apiBase during synchronous store setup when Nuxt context is available.
   // useApiBase() calls useRuntimeConfig() which requires the Nuxt app context;
@@ -17,6 +19,7 @@ export const useChatAccountsStore = defineStore('chatAccounts', () => {
   const _apiBase = useApiBase()
 
   let loadPromise = null
+  let loadVersion = 0
 
   const readSelectedAccount = () => {
     if (!process.client) return null
@@ -30,7 +33,7 @@ export const useChatAccountsStore = defineStore('chatAccounts', () => {
   }
 
   const writeSelectedAccount = (value) => {
-    if (!process.client) return
+    if (!process.client || isSessionWindow) return
     try {
       const v = String(value || '').trim()
       if (!v) {
@@ -42,6 +45,7 @@ export const useChatAccountsStore = defineStore('chatAccounts', () => {
   }
 
   const setSelectedAccount = (next) => {
+    if (isSessionWindow) throw new Error('独立窗口不能切换账号')
     selectedAccount.value = next ? String(next) : null
     writeSelectedAccount(selectedAccount.value)
   }
@@ -126,25 +130,45 @@ export const useChatAccountsStore = defineStore('chatAccounts', () => {
 
   const ensureLoaded = async ({ force = false } = {}) => {
     if (!process.client) return
-    if (loaded.value && !force) return
-
     if (loadPromise && !force) {
       await loadPromise
       return
     }
+    if (loaded.value && !force) return
 
+    const version = ++loadVersion
     loadPromise = (async () => {
       loading.value = true
       error.value = ''
 
-      if (!selectedAccount.value) {
+      if (!isSessionWindow && !selectedAccount.value) {
         const cached = readSelectedAccount()
         if (cached) selectedAccount.value = cached
       }
 
       try {
-        const resp = await $fetch('/chat/accounts', { baseURL: _apiBase })
-        const nextAccounts = uniqueAccounts(Array.isArray(resp?.accounts) ? resp.accounts : [])
+        const target = isSessionWindow
+          ? sessionTarget.value || await window.wechatDesktop.getSessionWindowContext()
+          : null
+        const resp = await $fetch('/chat/accounts', { baseURL: _apiBase, timeout: 15_000, retry: 0 })
+        if (version !== loadVersion) return
+        if (!Array.isArray(resp?.accounts) || resp.accounts.some(name => typeof name !== 'string' || !name.trim())) {
+          throw new Error('账号列表响应无效，请检查 xwechat 后端。')
+        }
+        const nextAccounts = uniqueAccounts(resp.accounts)
+        if (isSessionWindow) {
+          if (typeof target?.username !== 'string' || !target.username || !nextAccounts.includes(target.account)) {
+            throw new Error('独立窗口的固定会话或账号不可用')
+          }
+          const scopedAccounts = [target.account]
+          accounts.value = scopedAccounts
+          accountInfos.value = normalizeAccountInfos(resp, scopedAccounts).filter(item => item.account === target.account)
+          switchableAccounts.value = []
+          sessionTarget.value = Object.freeze({ account: target.account, username: target.username })
+          selectedAccount.value = target.account
+          loaded.value = true
+          return
+        }
         accounts.value = nextAccounts
         accountInfos.value = normalizeAccountInfos(resp, nextAccounts)
         switchableAccounts.value = deriveSwitchableAccounts(resp, accountInfos.value, nextAccounts)
@@ -160,6 +184,7 @@ export const useChatAccountsStore = defineStore('chatAccounts', () => {
         writeSelectedAccount(nextSelected)
         loaded.value = true
       } catch (e) {
+        if (version !== loadVersion) return
         accounts.value = []
         accountInfos.value = []
         switchableAccounts.value = []
@@ -167,16 +192,18 @@ export const useChatAccountsStore = defineStore('chatAccounts', () => {
         writeSelectedAccount(null)
         // 失败时保持未加载状态，后续进入页面或手动刷新可以重试。
         loaded.value = false
-        error.value = e?.message || '加载账号失败'
+        error.value = e?.cause?.name === 'TimeoutError'
+          ? '加载资料账号超时，请检查 xwechat 后端是否仍在运行。'
+          : e?.message || '加载账号失败'
       } finally {
-        loading.value = false
+        if (version === loadVersion) loading.value = false
       }
     })()
 
     try {
       await loadPromise
     } finally {
-      loadPromise = null
+      if (version === loadVersion) loadPromise = null
     }
   }
 
@@ -189,6 +216,8 @@ export const useChatAccountsStore = defineStore('chatAccounts', () => {
     loading,
     error,
     loaded,
+    sessionTarget,
+    isSessionWindow,
     ensureLoaded,
     setSelectedAccount,
   }

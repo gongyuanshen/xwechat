@@ -1,12 +1,12 @@
 <template>
   <div class="import-page theme-scope theme-page relative min-h-screen overflow-hidden px-4 py-5 text-[#000000e6] sm:px-6 sm:py-5">
     <div class="pointer-events-none absolute inset-0 bg-grid-pattern opacity-5"></div>
-    <div class="pointer-events-none absolute left-20 top-20 h-72 w-72 rounded-full bg-[#07C160] opacity-5 blur-3xl"></div>
-    <div class="pointer-events-none absolute right-20 top-40 h-96 w-96 rounded-full bg-[#10AEEF] opacity-5 blur-3xl"></div>
-    <div class="pointer-events-none absolute -bottom-8 left-40 h-80 w-80 rounded-full bg-[#91D300] opacity-5 blur-3xl"></div>
+    <div class="pointer-events-none absolute left-10 top-10 h-96 w-96 rounded-full" style="background: radial-gradient(circle, rgba(7, 193, 96, 0.08) 0%, transparent 70%);"></div>
+    <div class="pointer-events-none absolute right-10 top-28 h-[28rem] w-[28rem] rounded-full" style="background: radial-gradient(circle, rgba(16, 174, 239, 0.08) 0%, transparent 70%);"></div>
+    <div class="pointer-events-none absolute -bottom-16 left-28 h-[24rem] w-[24rem] rounded-full" style="background: radial-gradient(circle, rgba(145, 211, 0, 0.08) 0%, transparent 70%);"></div>
 
     <main class="relative z-10 mx-auto flex min-h-[calc(100vh-40px)] w-full max-w-6xl flex-col justify-start">
-      <div class="mb-4 flex items-start justify-between gap-4 rounded-lg border border-[#DDEBE0] bg-[#F4FAF6]/82 p-5 backdrop-blur">
+      <div class="mb-4 flex items-start justify-between gap-4 rounded-lg border border-[#DDEBE0] bg-[#F4FAF6]/94 p-5">
         <div class="min-w-0">
           <p class="text-[12px] font-medium tracking-[0.16em] text-[#07C160]">导入备份</p>
           <h1 class="mt-2 text-[30px] font-semibold leading-tight tracking-[-0.04em] text-[#000000e6] sm:text-[38px]">
@@ -30,7 +30,7 @@
 
       <section class="grid gap-5 lg:grid-cols-[0.82fr_1.18fr]">
         <aside class="space-y-4">
-          <div class="rounded-lg border border-[#CFEEDB] bg-[#EFFAF3]/82 p-5 backdrop-blur">
+          <div class="rounded-lg border border-[#CFEEDB] bg-[#EFFAF3]/94 p-5">
             <div class="flex items-center gap-2 text-[15px] font-medium text-[#000000e6]">
               <svg class="h-5 w-5 text-[#07C160]" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z" />
@@ -49,7 +49,7 @@
             </div>
           </div>
 
-          <div class="rounded-lg border border-[#CFEEDB] bg-[#F1FAF4]/82 p-5 backdrop-blur">
+          <div class="rounded-lg border border-[#CFEEDB] bg-[#F1FAF4]/94 p-5">
             <div class="text-[15px] font-medium text-[#000000e6]">导入流程</div>
             <div class="mt-4 space-y-3">
               <div class="flex gap-3">
@@ -76,13 +76,13 @@
             </div>
           </div>
 
-          <div class="rounded-lg border border-[#DDEBE0] bg-[#F4FAF6]/82 p-4 text-[12px] leading-6 text-[#5F6F66] backdrop-blur">
+          <div class="rounded-lg border border-[#DDEBE0] bg-[#F4FAF6]/94 p-4 text-[12px] leading-6 text-[#5F6F66]">
             <span class="font-medium text-[#2F6F4A]">提示：</span>
             导入会复制数据到应用的本地数据区，不会直接在原备份目录上修改。
           </div>
         </aside>
 
-        <div class="rounded-lg border border-[#DDEBE0] bg-[#F4FAF6]/82 p-5 backdrop-blur">
+        <div class="rounded-lg border border-[#DDEBE0] bg-[#F4FAF6]/94 p-5">
           <div v-if="!importPreview && !importError && !importing && !importComplete" class="animate-fade-in">
             <div class="flex min-h-[340px] flex-col justify-between gap-5">
               <div>
@@ -304,6 +304,7 @@
 </template>
 
 <script setup>
+import { appConfirm, appPrompt } from '~/composables/useAppDialog'
 import { onUnmounted, ref } from 'vue'
 import { useApi } from '~/composables/useApi'
 import { useApiBase } from '~/composables/useApiBase'
@@ -320,6 +321,9 @@ const selectedImportPath = ref('')
 const importJobId = ref('')
 
 let eventSource = null
+let unmounted = false
+let confirmingPreview = false
+let confirmingImport = false
 
 const closeEventSource = () => {
   if (eventSource) {
@@ -329,6 +333,7 @@ const closeEventSource = () => {
 }
 
 onUnmounted(() => {
+  unmounted = true
   closeEventSource()
 })
 
@@ -365,22 +370,31 @@ const enterImportedChat = async () => {
 }
 
 const previewImportPath = async (path) => {
-  if (!path) return
+  if (!path || confirmingPreview || unmounted) return
   const isArchive = String(path).toLowerCase().endsWith('.zip')
   if (!isArchive && !path.includes('wxid_')) {
-    const isOk = window.confirm(`你选择的目录为：
+    confirmingPreview = true
+    let isOk = false
+    try {
+      isOk = await appConfirm(`你选择的目录为：
 ${path}
 
 该目录似乎不是 "wxid_xxxxx" 账号目录。如果这是 wxdump 的单账号 output 根目录，可以继续。确定要继续吗？`)
-    if (!isOk) return
+    } finally {
+      confirmingPreview = false
+    }
+    if (!isOk || unmounted) return
   }
 
   selectedImportPath.value = path
   importError.value = ''
   importPreview.value = null
   try {
-    importPreview.value = await importDecryptedPreview({ import_path: path })
+    const preview = await importDecryptedPreview({ import_path: path })
+    if (unmounted || selectedImportPath.value !== path) return
+    importPreview.value = preview
   } catch (e) {
+    if (unmounted || selectedImportPath.value !== path) return
     importError.value = e.message || '备份格式不正确，请选择账号归档 ZIP 或有效的已解密账号目录'
   }
 }
@@ -408,6 +422,8 @@ const handlePickDirectory = async () => {
       path = res.filePaths[0]
     } catch (e) {
       console.error('选择目录失败:', e)
+      resetImport()
+      importError.value = e?.message || '选择目录失败'
       return
     }
   } else {
@@ -417,10 +433,11 @@ const handlePickDirectory = async () => {
       path = res.path
     } catch (e) {
       console.error('唤起目录选择器失败:', e)
-      path = window.prompt(withErrorLogGuidance('无法唤起选择器，请输入已解密目录的绝对路径:'))
-      if (!path) return
+      path = await appPrompt(withErrorLogGuidance('无法唤起选择器，请输入已解密目录的绝对路径:'), '', { title: '输入已解密目录路径' })
+      if (!path || unmounted) return
     }
   }
+  if (unmounted) return
 
   await previewImportPath(path)
 }
@@ -461,7 +478,8 @@ const cancelImport = async () => {
 
 
 const confirmImport = async () => {
-  if (!selectedImportPath.value) return
+  const targetPath = selectedImportPath.value
+  if (!targetPath || importing.value || confirmingImport || unmounted) return
 
   if (importPreview.value?.source_overlaps_target) {
     importError.value = '导入源目录与目标数据目录相同或相互包含，请重新选择外部备份目录。'
@@ -469,14 +487,20 @@ const confirmImport = async () => {
   }
 
   if (importPreview.value?.target_exists) {
-    const ok = window.confirm(`当前账号已存在：${importPreview.value.username}
+    confirmingImport = true
+    let ok = false
+    try {
+      ok = await appConfirm(`当前账号已存在：${importPreview.value.username}
 
 继续导入会先自动备份旧目录，然后导入新数据。
 旧数据库数量：${importPreview.value.existing_db_count || 0}
 新数据库数量：${importPreview.value.incoming_db_count || 0}
 
 确定继续吗？`)
-    if (!ok) return
+    } finally {
+      confirmingImport = false
+    }
+    if (!ok || unmounted || importing.value || selectedImportPath.value !== targetPath) return
   }
 
   importing.value = true

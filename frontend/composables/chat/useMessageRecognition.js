@@ -1,19 +1,20 @@
 import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
+import { approveModels } from '../../lib/ai-routing'
 
 const active = value => ['queued', 'running'].includes(value?.status)
 const keyOf = value => `${value.identity}:${value.time}:${value.fingerprint}`
 const identityOf = message => message.serverIdStr && message.serverIdStr !== '0' ? `s:${message.serverIdStr}` : String(message.id).split(':').length === 3 ? `l:${message.id}:${message.createTime}` : String(message.id)
+const isEligibleMessage = m => Boolean(m && !m.isSent && (m.renderType === 'text' || m.renderType === 'quote') && typeof m.content === 'string' && m.content.trim().length > 0 && !(m.renderType === 'quote' && m.content === '[引用消息]'))
 const describeError = err => `${err.code ? `${err.code}：` : ''}${err.message}${err.diagnostic_id ? ` · 诊断 ${err.diagnostic_id}` : ''}`
 
-export function useMessageRecognition({ account, contact, messages, engine, modelChoice, api }) {
+export function useMessageRecognition({ account, contact, messages, modelChoice, api }) {
   const enabled = ref(false), ready = ref(false), loading = ref(false), saving = ref(false), error = ref('')
   const records = ref({}), batch = ref(null), mood = ref(null), pending = ref(0)
   const scopeId = ref('')
-  const scope = computed(() => ({ account: account.value, username: contact.value?.username, engine: engine.value,
-    selected_model: engine.value === 'api' ? { ...modelChoice.value } : null }))
+  const scope = computed(() => ({ account: account.value, username: contact.value?.username, selected_model: { ...modelChoice.value } }))
   const scopeKey = computed(() => JSON.stringify(scope.value))
   const isGroup = computed(() => Boolean(contact.value?.isGroup || contact.value?.username?.endsWith('@chatroom')))
-  const validScope = computed(() => Boolean(account.value && contact.value?.username && (engine.value === 'laya' || modelChoice.value.profile_id)))
+  const validScope = computed(() => Boolean(account.value && contact.value?.username && modelChoice.value.profile_id))
   const labels = computed(() => enabled.value ? records.value : {})
   const header = computed(() => {
     if (!enabled.value) return null
@@ -53,6 +54,7 @@ export function useMessageRecognition({ account, contact, messages, engine, mode
     batch.value = batch.value?.id === value.id
       ? { ...value, progress: { ...value.progress, analyzed: Math.max(batch.value.progress.analyzed, value.progress.analyzed) } }
       : value
+    if (value.status === 'waiting_confirmation') error.value = '旧任务等待确认，请在设置 → AI 服务中处理。'
     if (value.status === 'failed') error.value = describeError(value.error)
   }
   const refresh = async () => {
@@ -108,16 +110,30 @@ export function useMessageRecognition({ account, contact, messages, engine, mode
     } catch (err) { fail(err, ticket) }
     finally { if (current(ticket)) { submitting = false; if (!active(batch.value) && !error.value) void dispatch() } }
   }
+  const updateDisabledPending = () => {
+    let count = 0
+    const list = messages.value
+    const existing = records.value
+    for (let i = 0; i < list.length; i++) {
+      const m = list[i]
+      if (isEligibleMessage(m) && !existing[identityOf(m)]) count += 1
+    }
+    pending.value = count
+  }
   const sync = async (force = false) => {
     if (suspended) return
     if (syncing) { syncAgain = true; syncForceAgain ||= force; return }
     if (!validScope.value) return
+    if (ready.value && !enabled.value && !force) {
+      updateDisabledPending()
+      return
+    }
     const ticket = generation, operation = settingVersion, selectedScope = { ...scope.value }
     syncing = true; loading.value = true
     try {
       await nextTick()
       if (suspended || !current(ticket)) return
-      const raw = messages.value.filter(m => !m.isSent && ['text', 'quote'].includes(m.renderType) && typeof m.content === 'string' && m.content.trim().length > 0 && !(m.renderType === 'quote' && m.content === '[引用消息]'))
+      const raw = messages.value.filter(isEligibleMessage)
       const material = await Promise.all(raw.map(async m => {
         const identity = identityOf(m), cache = hashes.get(identity)
         const fingerprint = cache?.text === m.content ? cache.fingerprint : Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(m.content))), n => n.toString(16).padStart(2, '0')).join('')
@@ -161,17 +177,27 @@ export function useMessageRecognition({ account, contact, messages, engine, mode
   }
   const setEnabled = async value => {
     if (saving.value) return
-    if (!validScope.value) { error.value = '请先在画像面板选择可用模型'; return }
+    if (!validScope.value) { error.value = '请先在设置 → AI 服务选择识别模型'; return }
     const ticket = generation, operation = ++settingVersion
+    let succeeded = false
     saving.value = true
     if (!value) { enabled.value = false; connect() }
     try {
+      if (value && !await approveModels(api.request, account.value, 'recognition', [modelChoice.value],
+        () => current(ticket) && operation === settingVersion)) return
       const result = await api.request('/insights/live/settings', { method: 'POST', retry: 0, body: { ...scope.value, enabled: value } })
       if (!current(ticket) || operation !== settingVersion) return
       adoptScope(result.scope_id); enabled.value = result.enabled; ready.value = true
       adoptBatch(result.batch); adoptMood(result.mood); connect()
+      succeeded = true
     } catch (err) { fail(err, ticket) }
-    finally { if (current(ticket)) { saving.value = false; void sync(true) } }
+    finally {
+      if (current(ticket)) {
+        saving.value = false
+        if (succeeded && !enabled.value) updateDisabledPending()
+        else void sync(true)
+      }
+    }
   }
   const retry = async () => {
     if (saving.value || submitting) return
@@ -187,15 +213,51 @@ export function useMessageRecognition({ account, contact, messages, engine, mode
     queue = []; refs = []; known = new Set(); hashes = new Map(); retryNext = false; syncing = false; syncAgain = false; syncForceAgain = false; submitting = false; refreshing = false; refreshAgain = false
     void sync()
   }, { immediate: true, flush: 'sync' })
-  watch(() => messages.value.map(m => [m.id, m.serverIdStr, m.createTime, m.renderType, m.content, m.isSent]), () => { void sync() }, { deep: true })
-  let timer
-  const startPolling = () => { timer = setInterval(() => { if (enabled.value && active(batch.value) && !error.value) void refresh() }, 3000) }
-  onMounted(startPolling)
-  onDeactivated(() => { suspended = true; closeEvents?.(); closeEvents = undefined; clearInterval(timer) })
+  watch(
+    () => {
+      const list = messages.value
+      if (ready.value && !enabled.value) return list.length
+      let sig = `${list.length}:`
+      for (let i = 0; i < list.length; i++) {
+        const m = list[i]
+        if (m && !m.isSent && (m.renderType === 'text' || m.renderType === 'quote')) {
+          sig += `${m.id}|${m.serverIdStr || ''}|${m.createTime}|${m.renderType}|${typeof m.content === 'string' ? m.content : ''}\n`
+        }
+      }
+      return sig
+    },
+    (next, prev) => {
+      if (ready.value && !enabled.value) {
+        if (typeof next === 'number' && typeof prev !== 'number') return
+        if (!suspended) updateDisabledPending()
+        return
+      }
+      void sync()
+    }
+  )
+  let timer = null
+  const stopPolling = () => {
+    if (timer !== null) { clearInterval(timer); timer = null }
+  }
+  const shouldPoll = computed(() => Boolean(enabled.value && active(batch.value) && !error.value))
+  const syncPolling = () => {
+    if (!suspended && !disposed && shouldPoll.value) {
+      if (timer === null) {
+        timer = setInterval(() => { if (enabled.value && active(batch.value) && !error.value) void refresh() }, 3000)
+      }
+    } else {
+      stopPolling()
+    }
+  }
+  watch(shouldPoll, syncPolling)
+  onMounted(syncPolling)
+  onDeactivated(() => { suspended = true; closeEvents?.(); closeEvents = undefined; stopPolling() })
   onActivated(() => {
     if (!suspended) return
-    suspended = false; startPolling(); void sync(true)
+    suspended = false; syncPolling()
+    if (ready.value && !enabled.value) updateDisabledPending()
+    else void sync(true)
   })
-  onUnmounted(() => { disposed = true; generation++; closeEvents?.(); clearInterval(timer) })
-  return { enabled, ready, loading, saving, error, labels, batch, mood, header, pending, validScope, setEnabled, retry, refresh }
+  onUnmounted(() => { disposed = true; generation++; closeEvents?.(); stopPolling() })
+  return { enabled, ready, loading, saving, error, labels, batch, mood, header, pending, validScope, modelChoice, setEnabled, retry, refresh }
 }

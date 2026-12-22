@@ -7,12 +7,11 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, SecretStr
 
-from ..path_fix import PathFixRoute
 from ..account_workers import export_file_response
 from ..export_crypto import decode_export_content_key, erase_export_content_key
 from ..sns_export_service import SNS_EXPORT_MANAGER
 
-router = APIRouter(route_class=PathFixRoute)
+router = APIRouter()
 
 ExportScope = Literal["selected", "all"]
 ExportFormat = Literal["html", "json", "txt", "excel"]
@@ -43,7 +42,7 @@ class SnsExportCreateRequest(BaseModel):
 
 
 @router.post("/api/sns/exports", summary="创建朋友圈导出任务（全量 ZIP 或增量目录）")
-async def create_sns_export(req: SnsExportCreateRequest):
+def create_sns_export(req: SnsExportCreateRequest):
     if req.baseline is not None:
         baseline_size = len(json.dumps(req.baseline, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         if baseline_size > 128 * 1024 * 1024:
@@ -81,14 +80,14 @@ async def create_sns_export(req: SnsExportCreateRequest):
 
 
 @router.get("/api/sns/exports", summary="列出导出任务（内存）")
-async def list_sns_exports():
+def list_sns_exports():
     jobs = [j.to_public_dict() for j in SNS_EXPORT_MANAGER.list_jobs()]
     jobs.sort(key=lambda x: int(x.get("createdAt") or 0), reverse=True)
     return {"status": "success", "jobs": jobs}
 
 
 @router.get("/api/sns/exports/{export_id}", summary="获取导出任务状态")
-async def get_sns_export(export_id: str):
+def get_sns_export(export_id: str):
     job = SNS_EXPORT_MANAGER.get_job(str(export_id or "").strip())
     if not job:
         raise HTTPException(status_code=404, detail="Export not found.")
@@ -96,7 +95,7 @@ async def get_sns_export(export_id: str):
 
 
 @router.get("/api/sns/exports/{export_id}/download", summary="下载导出 zip")
-async def download_sns_export(export_id: str):
+def download_sns_export(export_id: str):
     job = SNS_EXPORT_MANAGER.get_job(str(export_id or "").strip())
     if not job:
         raise HTTPException(status_code=404, detail="Export not found.")
@@ -110,7 +109,7 @@ async def download_sns_export(export_id: str):
 
 
 @router.get("/api/sns/exports/{export_id}/files", summary="获取增量目录变化文件清单")
-async def list_sns_export_files(export_id: str):
+def list_sns_export_files(export_id: str):
     job = SNS_EXPORT_MANAGER.get_job(str(export_id or "").strip())
     if not job:
         raise HTTPException(status_code=404, detail="Export not found.")
@@ -120,7 +119,7 @@ async def list_sns_export_files(export_id: str):
 
 
 @router.get("/api/sns/exports/{export_id}/files/{file_id}", summary="下载单个增量变化文件")
-async def download_sns_export_file(export_id: str, file_id: str):
+def download_sns_export_file(export_id: str, file_id: str):
     path = SNS_EXPORT_MANAGER.get_staged_file(
         str(export_id or "").strip(),
         str(file_id or "").strip(),
@@ -131,7 +130,7 @@ async def download_sns_export_file(export_id: str, file_id: str):
 
 
 @router.post("/api/sns/exports/{export_id}/commit", summary="确认浏览器已完成增量目录写入")
-async def commit_sns_export_files(export_id: str):
+def commit_sns_export_files(export_id: str):
     if not SNS_EXPORT_MANAGER.commit_staged_files(str(export_id or "").strip()):
         raise HTTPException(status_code=404, detail="Export not found.")
     return {"status": "success"}
@@ -177,7 +176,7 @@ async def stream_sns_export_events(export_id: str, request: Request):
 
 
 @router.delete("/api/sns/exports/{export_id}", summary="取消导出任务")
-async def cancel_sns_export(export_id: str):
+def cancel_sns_export(export_id: str):
     export_id = str(export_id or "").strip()
     ok = SNS_EXPORT_MANAGER.cancel_job(export_id)
     if not ok:

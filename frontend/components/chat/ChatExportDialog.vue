@@ -1,5 +1,5 @@
 <template>
-  <div class="chat-export-backdrop" @keydown.esc="closeExportModal">
+  <div class="chat-export-backdrop">
     <div class="chat-export-backdrop__hit-area" aria-hidden="true" @click="closeExportModal"></div>
 
     <section
@@ -17,7 +17,7 @@
           </svg>
         </div>
         <div class="chat-export-header__copy">
-          <h2 id="chat-export-title">导出聊天记录</h2>
+          <h2 id="chat-export-title">导出所选聊天</h2>
           <p>选择会话范围、导出内容和保存位置</p>
         </div>
         <button
@@ -40,6 +40,7 @@
         </svg>
         <ErrorNotice :message="exportError" compact />
       </div>
+      <p v-if="exportQueuedNotice" class="chat-export-alert" role="status">{{ exportQueuedNotice }}</p>
       <div v-if="privacyMode" class="chat-export-alert chat-export-alert--warning" role="status">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <rect x="5" y="10" width="14" height="10" rx="2" />
@@ -63,6 +64,130 @@
               </div>
               <span class="chat-export-count">{{ exportSelectedCount }} 个会话</span>
             </header>
+
+            <AsyncSavedChatSetsBar
+              v-if="canMountSavedChatSets"
+              :account="exportAccountName"
+              :candidates="savedChatSetCandidates"
+              :selected="exportSelectedUsernames"
+              :privacy-mode="!!privacyMode"
+              :disabled="exportTargetsLoading || isExportCreating"
+              @apply="onApplySavedChatSet"
+              @error="onSavedChatSetError"
+            />
+
+            <div class="chat-export-label-box" aria-label="按微信标签筛选私聊">
+              <div class="chat-export-label-box__row">
+                <label class="chat-export-label-box__field">
+                  <span>按微信标签选择</span>
+                  <select
+                    class="chat-export-select"
+                    :class="{ 'privacy-blur': privacyMode }"
+                    :value="exportSelectedLabelId"
+                    :disabled="exportContactLabelsLoading"
+                    aria-label="选择微信标签筛选导出私聊"
+                    @change="onExportLabelChange($event.target.value)"
+                  >
+                    <option value="">不按微信标签筛选</option>
+                    <option v-for="label in exportContactLabels" :key="label.id" :value="label.id">
+                      {{ privacyMode ? `标签 #${label.id}` : label.name }}
+                    </option>
+                  </select>
+                </label>
+                <button
+                  v-if="exportSelectedLabelId"
+                  type="button"
+                  class="chat-export-secondary-button"
+                  @click="clearExportLabelFilter"
+                >
+                  清除标签
+                </button>
+              </div>
+              <p v-if="exportContactLabelsError" class="chat-export-label-box__error" role="alert">
+                {{ privacyMode ? '无法读取微信标签。' : exportContactLabelsError }}
+              </p>
+              <div v-if="exportSelectedLabelId" class="chat-export-label-box__body">
+                <p v-if="exportLabelStatus === 'loading'" class="chat-export-label-box__note" role="status">
+                  正在读取标签成员与可导出私聊…
+                </p>
+                <p v-else-if="exportLabelStatus === 'unsupported_schema'" class="chat-export-label-box__warn" role="alert">
+                  {{ exportLabelError || '当前 contact.db 不支持已验证的标签成员映射，不会从好友申请推断成员。' }}
+                </p>
+                <p v-else-if="exportLabelStatus === 'read_failed' || exportLabelStatus === 'incomplete'" class="chat-export-label-box__error" role="alert">
+                  {{ privacyMode ? '标签成员未完整读取，已阻止按标签确认导出。' : exportLabelError }}
+                  <button
+                    type="button"
+                    class="chat-export-text-button"
+                    @click="onExportLabelChange(exportSelectedLabelId)"
+                  >
+                    重新预览
+                  </button>
+                </p>
+                <p v-else-if="exportLabelStatus === 'empty_label'" class="chat-export-label-box__note" role="status">
+                  该标签下暂无联系人成员（共 0 位）。
+                </p>
+                <template v-else-if="exportLabelStatus === 'ok' && exportLabelPreview">
+                  <div class="chat-export-label-box__metrics" role="status">
+                    <span>标签成员 <strong>{{ exportLabelPreview.totalMembers }}</strong> 位</span>
+                    <span>可导出私聊 <strong>{{ exportLabelPreview.eligibleTotal }}</strong> 个</span>
+                    <span>已排除 <strong>{{ exportLabelPreview.excludedTotal }}</strong> 位</span>
+                  </div>
+                  <div class="chat-export-label-box__actions">
+                    <button
+                      type="button"
+                      class="chat-export-secondary-button"
+                      :disabled="!exportLabelPreview.complete || exportLabelPreview.eligibleTotal === 0"
+                      @click="applyExportLabelAdd"
+                    >
+                      追加
+                    </button>
+                    <button
+                      type="button"
+                      class="chat-export-secondary-button chat-export-label-box__replace"
+                      :disabled="!exportLabelPreview.complete || exportLabelPreview.eligibleTotal === 0"
+                      @click="applyExportLabelReplace"
+                    >
+                      仅保留匹配项
+                    </button>
+                    <span v-if="exportActiveLabelContext" class="chat-export-label-box__badge">
+                      已应用：{{ exportActiveLabelContext.selectionMode === 'replace' ? '仅保留匹配项' : '追加模式' }}
+                    </span>
+                  </div>
+                  <div
+                    v-if="exportPreselectedOutsideLabel.length"
+                    class="chat-export-label-box__outside"
+                    data-testid="label-outside-selections"
+                  >
+                    <strong>筛选外已有选择（{{ exportPreselectedOutsideLabel.length }}）</strong>
+                    <ul>
+                      <li v-for="item in exportPreselectedOutsideLabel" :key="item.username">
+                        <span :class="{ 'privacy-blur': privacyMode }">
+                          {{ privacyMode ? '已隐藏会话' : item.displayName }}
+                          <small>({{ item.username }})</small>
+                          <em v-if="item.isInitial" class="chat-export-label-box__tag">初始预选</em>
+                        </span>
+                        <button
+                          type="button"
+                          class="chat-export-text-button"
+                          @click="removeExportSelectedUsername(item.username)"
+                        >
+                          移除
+                        </button>
+                      </li>
+                    </ul>
+                  </div>
+                  <details v-if="exportLabelPreview.excludedMembers?.length" class="chat-export-label-box__excluded">
+                    <summary>查看 {{ exportLabelPreview.excludedMembers.length }} 位已排除成员及原因</summary>
+                    <ul>
+                      <li v-for="item in exportLabelPreview.excludedMembers" :key="item.username">
+                        <span :class="{ 'privacy-blur': privacyMode }">{{ privacyMode ? '已隐藏联系人' : item.displayName }}</span>
+                        <small>{{ item.excludeReasonLabel || item.excludeReason }}</small>
+                      </li>
+                    </ul>
+                  </details>
+                </template>
+              </div>
+            </div>
 
             <div class="chat-export-scope-toolbar">
               <label class="chat-export-search">
@@ -143,6 +268,28 @@
                 <span>修改搜索词或切换会话范围。</span>
               </div>
             </div>
+            <div v-if="exportFinalSelectedContacts.length" class="chat-export-final-list" data-testid="export-final-selection">
+              <div class="chat-export-final-list__header">
+                <strong>最终导出名单（{{ exportFinalSelectedContacts.length }}）</strong>
+                <span v-if="exportActiveLabelContext">已绑定标签预览版本</span>
+              </div>
+              <ul class="chat-export-final-list__items">
+                <li v-for="item in exportFinalSelectedContacts" :key="item.username">
+                  <span :class="{ 'privacy-blur': privacyMode }">
+                    {{ privacyMode ? '已隐藏会话' : item.displayName }}
+                    <small>{{ item.username }}</small>
+                  </span>
+                  <button
+                    type="button"
+                    class="chat-export-text-button"
+                    :aria-label="`从导出名单移除 ${item.username}`"
+                    @click="removeExportSelectedUsername(item.username)"
+                  >
+                    移除
+                  </button>
+                </li>
+              </ul>
+            </div>
           </section>
 
           <div class="chat-export-settings-column">
@@ -168,7 +315,8 @@
                   class="chat-export-format-option"
                   :class="{ 'chat-export-format-option--selected': exportFormat === formatOption.value }"
                 >
-                  <input v-model="exportFormat" type="radio" :value="formatOption.value" class="sr-only" />
+                  <input v-model="exportFormat" type="radio" :value="formatOption.value" class="sr-only"
+                    :disabled="isIncrementalFolderMode && isZipOnlyChatExportFormat(formatOption.value)" />
                   <span class="chat-export-format-option__code">{{ formatOption.label }}</span>
                   <span class="chat-export-format-option__meta">{{ formatOption.meta }}</span>
                   <span class="chat-export-format-option__check" aria-hidden="true">
@@ -210,7 +358,7 @@
               <input v-model="exportDownloadRemoteMedia" type="checkbox" :disabled="privacyMode" />
               <span>下载远程缩略图（需联网；关闭可显著加快导出）</span>
             </label>
-            <label class="chat-export-type-option chat-export-transcription-option"
+            <label v-if="!isZipOnlyChatExportFormat(exportFormat)" class="chat-export-type-option chat-export-transcription-option"
               :class="{ 'chat-export-type-option--selected': exportExtractImageKeys && !privacyMode }">
               <input v-model="exportExtractImageKeys" type="checkbox"
                 :disabled="privacyMode || !exportMessageTypes.some(type => ['image', 'link', 'chatHistory'].includes(type))" />
@@ -249,13 +397,27 @@
                   <span class="chat-export-format-option__check" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m4 10 4 4 8-8" /></svg></span>
                 </label>
                 <label class="chat-export-format-option" :class="{ 'chat-export-format-option--selected': exportOutputMode === 'folder' }">
-                  <input v-model="exportOutputMode" type="radio" value="folder" class="sr-only" />
+                  <input v-model="exportOutputMode" type="radio" value="folder" class="sr-only"
+                    :disabled="isZipOnlyChatExportFormat(exportFormat)" />
                   <span class="chat-export-format-option__code">增量目录</span>
                   <span class="chat-export-format-option__meta">可持续更新</span>
                   <span class="chat-export-format-option__check" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m4 10 4 4 8-8" /></svg></span>
                 </label>
               </div>
             </fieldset>
+
+            <label v-if="exportFormat !== 'weclone_csv'" class="chat-export-output-section">
+              <span class="chat-export-compact-label">目录布局</span>
+              <select v-model="exportDirectoryLayout" class="chat-export-select">
+                <option value="">{{ exportOutputMode === 'folder' ? '沿用已有布局（新目录使用原有默认）' : '原有默认布局' }}</option>
+                <option value="by-type">按文件类型分目录</option>
+                <option value="root-by-conversation">聊天文件放根目录，媒体按会话归类</option>
+                <option value="by-conversation">每个会话独立目录</option>
+              </select>
+            </label>
+            <div v-else class="chat-export-output-section">
+              <p>WeClone CSV 使用固定目录布局，以便 WeClone 识别会话和图片。</p>
+            </div>
 
             <div class="chat-export-output-section">
               <div class="chat-export-compact-label">
@@ -304,7 +466,7 @@
                   <strong class="chat-export-incremental-card__folder" :title="exportFolderNamePreview">
                     {{ exportFolderNamePreview }}
                   </strong>
-                  <span class="chat-export-incremental-card__hint">未选中的既有会话会继续保留</span>
+                  <span class="chat-export-incremental-card__hint">复用已有目录时，目录中可能仍保留此前导出的旧文件；本次仅更新已确认名单中的会话。</span>
                 </div>
               </div>
               <label class="chat-export-reset-option" :class="{ 'chat-export-reset-option--selected': exportResetBaseline }">
@@ -330,9 +492,9 @@
                 </svg>
                 <div>
                   <strong>{{ exportFolder || '尚未选择保存目录' }}</strong>
-                  <small>{{ exportFolder ? (exportOutputMode === 'folder' ? '将创建或更新其中的增量目录' : '导出完成后会写入此目录') : '开始导出前需要先完成此项' }}</small>
+                  <small>{{ exportFolder ? (exportOutputMode === 'folder' ? '将创建或更新其中的增量目录（复用已有目录可能保留旧文件）' : '导出完成后会写入此目录（复用已有目录可能保留旧文件）') : '开始导出前需要先完成此项' }}</small>
                 </div>
-                <button type="button" class="chat-export-secondary-button" @click="chooseExportFolder">
+                <button type="button" class="chat-export-secondary-button" :disabled="exportFolderSelectionBusy" @click="chooseExportFolder">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
                     <path d="M12 5v14M5 12h14" />
                   </svg>
@@ -344,6 +506,7 @@
                   class="chat-export-icon-button chat-export-icon-button--danger"
                   aria-label="清空导出目录"
                   title="清空目录"
+                  :disabled="exportFolderSelectionBusy"
                   @click="clearExportFolderSelection"
                 >
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -365,7 +528,7 @@
                 <h3 id="chat-export-task-title">导出任务</h3>
                 <p class="chat-export-task-id">{{ exportJob.exportId }}</p>
               </div>
-              <span class="chat-export-task-status" :data-status="exportJob.status">{{ exportJobStatusLabel }}</span>
+              <span class="chat-export-task-status" :data-status="exportDisplayStatus" role="status">{{ exportJobStatusLabel }}</span>
             </header>
 
             <div class="chat-export-task-stats">
@@ -389,10 +552,10 @@
 
             <div class="chat-export-progress-block">
               <div class="chat-export-progress-block__heading">
-                <span>总体进度</span>
+                <span>文件生成进度</span>
                 <strong>{{ exportOverallPercent }}%</strong>
               </div>
-              <div class="chat-export-progress" role="progressbar" aria-label="导出总体进度" :aria-valuenow="exportOverallPercent" aria-valuemin="0" aria-valuemax="100">
+              <div class="chat-export-progress" role="progressbar" aria-label="文件生成进度" :aria-valuenow="exportOverallPercent" aria-valuemin="0" aria-valuemax="100">
                 <span :style="{ transform: `scaleX(${exportOverallPercent / 100})` }"></span>
               </div>
               <p>已完成 {{ exportJob.progress?.conversationsDone || 0 }} / {{ exportJob.progress?.conversationsTotal || 0 }} 个会话</p>
@@ -418,10 +581,10 @@
             >
               <div class="chat-export-folder-result__summary" role="status" aria-live="polite">
                 <span class="chat-export-folder-result__status-icon" aria-hidden="true">
-                  <i class="fa-solid fa-check"></i>
+                  <i class="fa-solid" :class="exportFolderSaved ? 'fa-check' : 'fa-box-archive'"></i>
                 </span>
                 <div class="chat-export-folder-result__main">
-                  <strong>增量目录已更新</strong>
+                  <strong>{{ exportFolderSaved ? '增量目录已更新' : '增量文件已准备' }}</strong>
                   <span class="chat-export-folder-result__path">
                     {{ exportJob.folderPath || exportJob.folderName || exportFolderNamePreview }}
                   </span>
@@ -436,23 +599,17 @@
                       同步历史 <strong>{{ exportJob.incremental.historyChangesSynced }}</strong>
                     </span>
                   </div>
-                  <span v-if="hasWebExportFolder" class="chat-export-folder-result__save-state">
-                    浏览器目录：{{ exportFolder || '未选择' }}
-                  </span>
+                  <span v-if="hasWebExportFolder" class="chat-export-folder-result__save-state">{{ exportFolder }}</span>
                   <span v-if="exportSaveState === 'saving'" class="chat-export-result__info">{{ exportSaveProgressText }}</span>
                   <span v-else-if="exportSaveMsg" class="chat-export-result__success">{{ exportSaveMsg }}</span>
-                  <template v-else-if="exportSaveError">
-                    <ErrorNotice :message="exportSaveError" compact class="chat-export-result__error" />
-                    <button
-                      v-if="hasWebExportFolder"
-                      type="button"
-                      class="chat-export-secondary-button chat-export-repair-button"
-                      :disabled="exportSaveBusy"
-                      @click="saveExportToSelectedFolder"
-                    >
-                      重试写入目录
-                    </button>
-                  </template>
+                  <ErrorNotice v-else-if="exportSaveError" :message="exportSaveError" compact class="chat-export-result__error" />
+                  <button
+                    v-if="hasWebExportFolder && !exportSaveMsg && exportSaveState !== 'saving'"
+                    type="button"
+                    class="chat-export-secondary-button chat-export-repair-button"
+                    :disabled="exportFolderSelectionBusy"
+                    @click="saveExportToSelectedFolder"
+                  >{{ exportFolderConfirmOnly ? '重新核对并确认' : (exportSaveError ? '重试写入目录' : '保存到目录') }}</button>
                 </div>
               </div>
 
@@ -472,7 +629,7 @@
                   <button
                     type="button"
                     class="chat-export-followup__action chat-export-followup__action--primary"
-                    :disabled="isExportCreating"
+                    :disabled="isExportCreating || !exportFolderSaved"
                     @click="repairIncrementalConversations"
                   >
                     修复可恢复差异
@@ -495,7 +652,7 @@
                   <button
                     type="button"
                     class="chat-export-followup__action"
-                    :disabled="isExportCreating"
+                    :disabled="isExportCreating || !exportFolderSaved"
                     title="重新扫描这些会话并重试本地及已启用的远程媒体；源端仍不可用时会继续保留待补状态"
                     @click="recheckIncrementalMedia"
                   >
@@ -509,32 +666,60 @@
                 <summary>查看完整任务说明</summary>
                 <p>{{ exportJob.warning }}</p>
               </details>
+
+              <div
+                v-if="desktopFolderExportSupported && exportVerifiedScheduleBaseline"
+                class="chat-export-schedule-optin"
+                data-testid="export-schedule-optin"
+              >
+                <div class="chat-export-schedule-optin__head">
+                  <strong>定时增量导出（仅桌面应用运行时）</strong>
+                  <small>基于本次已验证基线与固定 {{ exportVerifiedScheduleBaseline.usernames.length }} 个会话；不会自动重新展开微信标签。</small>
+                </div>
+                <div class="chat-export-schedule-optin__row">
+                  <label>
+                    每日本地时间
+                    <input v-model="scheduleOptInTime" type="time" aria-label="定时增量导出时间" />
+                  </label>
+                  <button
+                    type="button"
+                    class="chat-export-secondary-button"
+                    :disabled="exportScheduleSaving"
+                    @click="submitScheduleOptIn"
+                  >
+                    {{ exportScheduleSaving ? '正在保存计划…' : '保存定时计划' }}
+                  </button>
+                </div>
+                <p v-if="exportScheduleNotice" class="chat-export-result__success" role="status">{{ exportScheduleNotice }}</p>
+                <ErrorNotice v-else-if="exportScheduleError" :message="exportScheduleError" compact class="chat-export-result__error" />
+              </div>
             </div>
 
-            <div v-else-if="exportJob.status === 'done'" class="chat-export-result chat-export-result--success">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <div
+              v-else-if="exportJob.status === 'done'"
+              class="chat-export-result"
+              :class="{ 'chat-export-result--success': exportDisplayStatus === 'done', 'chat-export-result--error': exportDisplayStatus === 'saveFailed' }"
+            >
+              <svg v-if="exportDisplayStatus === 'done'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="9" />
                 <path d="m8 12 2.5 2.5L16 9" />
               </svg>
+              <i v-else class="fa-solid fa-box-archive" aria-hidden="true"></i>
               <div>
-                <strong>导出已完成</strong>
-                <span>{{ exportBackendZipPath || 'ZIP 文件已生成' }}</span>
+                <strong>{{ exportDisplayStatus === 'done' ? '导出已完成' : 'ZIP 文件已生成' }}</strong>
+                <span v-if="desktopFolderExportSupported && !privacyMode && exportBackendZipPath">{{ exportBackendZipPath }}</span>
                 <span v-if="exportJob.warning" class="chat-export-result__warning">{{ exportJob.warning }}</span>
-                <span v-if="hasWebExportFolder">浏览器目录：{{ exportFolder || '未选择' }}</span>
+                <span v-if="hasWebExportFolder">{{ exportFolder }}</span>
                 <span v-if="exportSaveState === 'saving'" class="chat-export-result__info">{{ exportSaveProgressText }}</span>
                 <span v-else-if="exportSaveMsg" class="chat-export-result__success">{{ exportSaveMsg }}</span>
-                <template v-else-if="exportSaveError">
-                  <ErrorNotice :message="exportSaveError" compact class="chat-export-result__error" />
-                  <button
-                    v-if="hasWebExportFolder"
-                    type="button"
-                    class="chat-export-secondary-button chat-export-repair-button"
-                    :disabled="exportSaveBusy"
-                    @click="saveExportToSelectedFolder"
-                  >
-                    重试写入目录
-                  </button>
-                </template>
+                <ErrorNotice v-else-if="exportSaveError" :message="exportSaveError" compact class="chat-export-result__error" />
+                <button
+                  v-if="hasWebExportFolder && !exportSaveMsg && exportSaveState !== 'saving'"
+                  type="button"
+                  class="chat-export-secondary-button chat-export-repair-button"
+                  :disabled="exportFolderSelectionBusy"
+                  @click="saveExportToSelectedFolder"
+                >{{ exportSaveError ? '重试写入目录' : '保存到目录' }}</button>
               </div>
               <a
                 v-if="!hasWebExportFolder"
@@ -546,6 +731,9 @@
               </a>
             </div>
 
+            <AsyncChatExportMissing v-if="!privacyMode && (exportJob.missingDetailCount || exportWriteFailure)"
+              :job="exportJob" :account="selectedAccount" :write-failure="exportWriteFailure"
+              return-source="dialog" :conversation-names="exportConversationNames" @locate="closeExportModal" />
             <div v-if="exportJob.status === 'error'" class="chat-export-result chat-export-result--error">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="9" />
@@ -571,6 +759,7 @@
             type="button"
             class="chat-export-summary__destination"
             :class="{ 'chat-export-summary__destination--missing': !exportHasFolder }"
+            :disabled="exportFolderSelectionBusy"
             @click="chooseExportFolder"
           >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
@@ -582,11 +771,19 @@
         <div class="chat-export-footer__actions">
           <button type="button" class="chat-export-secondary-button" @click="closeExportModal">关闭</button>
           <button
+            v-if="(exportOutputMode === 'zip' || backgroundFolderExportSupported) && (!exportJob || !['queued', 'running'].includes(exportJob.status))"
+            type="button"
+            class="chat-export-secondary-button"
+            :disabled="exportFolderSelectionBusy"
+            :title="backgroundQueueTitle"
+            @click="startChatExportFromPanel(true)"
+          >加入后台队列</button>
+          <button
             v-if="!(exportJob && (exportJob.status === 'queued' || exportJob.status === 'running'))"
             type="button"
             class="chat-export-primary-button"
-            :disabled="isExportCreating"
-            @click="startChatExportFromPanel"
+            :disabled="exportFolderSelectionBusy"
+            @click="startChatExportFromPanel(false)"
           >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 3v11" />
@@ -611,7 +808,15 @@
 </template>
 
 <script>
-import { computed, defineComponent } from 'vue'
+import { computed, defineComponent, onBeforeUnmount, onMounted, ref } from 'vue'
+import { isImeComposing } from '~/utils/ime'
+import { hasBlockingModal, TOP_PRIORITY_MODAL_SELECTOR } from '~/utils/modal'
+import { defineNamedAsyncComponent } from '~/utils/asyncComponent'
+import { isDesktopExportRuntime, isZipOnlyChatExportFormat } from '~/composables/chat/useChatExport'
+import { supportsBackgroundFolderExport } from '~/lib/chat/browser-incremental-export'
+
+const ChatExportMissing = defineNamedAsyncComponent('ChatExportMissing', () => import('./ChatExportMissing.vue'))
+const SavedChatSetsBar = defineNamedAsyncComponent('SavedChatSetsBar', () => import('./SavedChatSetsBar.vue'))
 
 const readMaybeRef = (value) => {
   if (value && typeof value === 'object' && 'value' in value) return value.value
@@ -623,11 +828,18 @@ const FORMAT_OPTIONS = [
   { value: 'json', label: 'JSON', meta: '结构化数据' },
   { value: 'txt', label: 'TXT', meta: '纯文本记录' },
   { value: 'excel', label: 'Excel', meta: '表格工作簿' },
+  { value: 'weclone_csv', label: 'WeClone CSV', meta: '训练数据 · 仅 ZIP' },
+  { value: 'compact_json', label: '精简 JSON', meta: '精简消息记录 · 仅 ZIP' },
+  { value: 'chatlab_jsonl', label: 'JSONL（流式）', meta: '逐行流式记录 · 仅 ZIP' },
 ]
 
 const JOB_STATUS_LABELS = {
   queued: '等待开始',
   running: '正在导出',
+  ready: '文件已就绪',
+  saving: '正在保存',
+  unconfirmed: '保存待确认',
+  saveFailed: '保存失败',
   done: '已完成',
   error: '失败',
   cancelled: '已取消',
@@ -635,11 +847,76 @@ const JOB_STATUS_LABELS = {
 
 export default defineComponent({
   name: 'ChatExportDialog',
+  components: { AsyncChatExportMissing: ChatExportMissing, AsyncSavedChatSetsBar: SavedChatSetsBar },
   props: {
     state: { type: Object, required: true },
   },
   setup(props) {
+    const desktopFolderExportSupported = ref(false)
+    const backgroundFolderExportSupported = ref(false)
+    const scheduleOptInTime = ref('09:00')
+    onMounted(() => {
+      desktopFolderExportSupported.value = isDesktopExportRuntime()
+      backgroundFolderExportSupported.value = desktopFolderExportSupported.value || supportsBackgroundFolderExport()
+    })
     const stateValue = (key) => readMaybeRef(props.state[key])
+    const exportAccountName = computed(() => String(stateValue('selectedAccount') || '').trim())
+    const canMountSavedChatSets = computed(() => {
+      if (!exportAccountName.value) return false
+      try {
+        const resolver = typeof useAiApi === 'function' ? useAiApi : null
+        return typeof resolver === 'function'
+      } catch {
+        return false
+      }
+    })
+    const savedChatSetCandidates = computed(() => {
+      const base = stateValue('exportTargetContacts')
+      const fallback = stateValue('exportFilteredContacts')
+      const list = Array.isArray(base) && base.length ? base : (Array.isArray(fallback) ? fallback : [])
+      return list.map((item) => ({
+        username: item.username,
+        name: item.name || item.displayName || item.username,
+        displayName: item.displayName || item.name || item.username,
+        isGroup: !!item.isGroup,
+        supported: true,
+      }))
+    })
+    const exportConversationNames = computed(() => {
+      const map = {}
+      for (const item of savedChatSetCandidates.value) {
+        const username = String(item?.username || '').trim()
+        const display = String(item?.displayName || item?.name || '').trim()
+        if (username && display && display !== username) map[username] = display
+      }
+      return map
+    })
+    const onApplySavedChatSet = (usernames) => {
+      if (typeof props.state.applySavedChatSetSelection === 'function') {
+        props.state.applySavedChatSetSelection(usernames)
+      }
+    }
+    const onSavedChatSetError = (message) => {
+      if (props.state.exportError && typeof props.state.exportError === 'object' && 'value' in props.state.exportError) {
+        props.state.exportError.value = String(message || '')
+      }
+    }
+    const onExportLabelChange = async (labelId) => {
+      if (typeof props.state.selectExportLabel === 'function') {
+        await props.state.selectExportLabel(labelId)
+      }
+    }
+    const submitScheduleOptIn = async () => {
+      if (typeof props.state.createScheduleFromVerifiedBaseline === 'function') {
+        await props.state.createScheduleFromVerifiedBaseline(scheduleOptInTime.value)
+      }
+    }
+    const backgroundQueueTitle = computed(() => {
+      if (stateValue('exportOutputMode') !== 'folder') return '无需先选保存目录；结束后从聊天导出任务下载'
+      return desktopFolderExportSupported.value
+        ? '先选择目录；后台任务会直接更新该目录'
+        : '先选原目录读取基线；准备好后在聊天导出任务中保存'
+    })
     const exportSelectedCount = computed(() => {
       const selected = stateValue('exportSelectedUsernames')
       return Array.isArray(selected) ? selected.length : 0
@@ -671,20 +948,51 @@ export default defineComponent({
       if (start && end) return '仅导出所选时间段'
       return start ? '从开始时间至今' : '截止到结束时间'
     })
-    const exportJobStatusLabel = computed(() => {
-      const status = String(stateValue('exportJob')?.status || '').toLowerCase()
-      return JOB_STATUS_LABELS[status] || status || '任务详情'
+    const exportFolderSaved = computed(() => !!stateValue('exportJob')?.folderPath || stateValue('exportSaveState') === 'success')
+    const exportDisplayStatus = computed(() => {
+      const job = stateValue('exportJob')
+      const status = String(job?.status || '').toLowerCase()
+      if (status !== 'done' || exportFolderSaved.value) return status
+      if (!stateValue('hasWebExportFolder')) return job.options?.outputMode === 'folder' ? 'ready' : status
+      if (stateValue('exportSaveState') === 'saving') return 'saving'
+      if (stateValue('exportFolderConfirmOnly')) return 'unconfirmed'
+      return stateValue('exportSaveError') ? 'saveFailed' : 'ready'
     })
+    const exportJobStatusLabel = computed(() => JOB_STATUS_LABELS[exportDisplayStatus.value] || exportDisplayStatus.value || '任务详情')
 
-    const startChatExportFromPanel = async () => {
+    const startChatExportFromPanel = async (background) => {
       if (typeof props.state.startChatExport === 'function') {
-        await props.state.startChatExport()
+        await props.state.startChatExport({ background })
       }
     }
+
+    const onExportDialogKeydown = (event) => {
+      if (event?.key !== 'Escape' || event.defaultPrevented || isImeComposing(event)) return
+      if (hasBlockingModal(TOP_PRIORITY_MODAL_SELECTOR)) return
+      event.preventDefault()
+      event.stopPropagation()
+      props.state.closeExportModal?.()
+    }
+
+    onMounted(() => {
+      if (typeof document !== 'undefined') {
+        document.addEventListener('keydown', onExportDialogKeydown)
+      }
+    })
+
+    onBeforeUnmount(() => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('keydown', onExportDialogKeydown)
+      }
+    })
 
     return {
       ...props.state,
       exportFormatOptions: FORMAT_OPTIONS,
+      isZipOnlyChatExportFormat,
+      desktopFolderExportSupported,
+      backgroundFolderExportSupported,
+      backgroundQueueTitle,
       exportSelectedCount,
       exportMessageTypeCount,
       exportFormatLabel,
@@ -692,7 +1000,18 @@ export default defineComponent({
       exportBaselineStatusLabel,
       exportHasFolder,
       exportTimeSummary,
+      exportFolderSaved,
+      exportDisplayStatus,
       exportJobStatusLabel,
+      exportAccountName,
+      canMountSavedChatSets,
+      savedChatSetCandidates,
+      exportConversationNames,
+      scheduleOptInTime,
+      onApplySavedChatSet,
+      onSavedChatSetError,
+      onExportLabelChange,
+      submitScheduleOptIn,
       startChatExportFromPanel,
     }
   },
@@ -719,7 +1038,6 @@ export default defineComponent({
   place-items: center;
   padding: 16px;
   background: rgba(25, 25, 25, 0.48);
-  backdrop-filter: blur(2px);
 }
 
 .chat-export-backdrop__hit-area {
@@ -989,7 +1307,7 @@ export default defineComponent({
 }
 
 .chat-export-count--warning,
-.chat-export-task-status[data-status='error'] {
+.chat-export-task-status:not([data-status='done']):not([data-status='cancelled']) {
   border-color: var(--export-warning-border);
   background: var(--export-warning-soft);
   color: var(--export-warning-text);
@@ -1512,6 +1830,13 @@ export default defineComponent({
   transform: scale(0.99);
 }
 
+.chat-export-format-option:has(input:disabled) {
+  opacity: 0.55;
+  cursor: not-allowed;
+  background: var(--app-surface-bg);
+  transform: none;
+}
+
 .chat-export-format-option:focus-within {
   outline: 2px solid var(--app-accent);
   outline-offset: 2px;
@@ -1782,13 +2107,6 @@ export default defineComponent({
   white-space: nowrap;
 }
 
-.chat-export-task-status[data-status='running'],
-.chat-export-task-status[data-status='queued'] {
-  border-color: var(--export-warning-border);
-  background: var(--export-warning-soft);
-  color: var(--export-warning-text);
-}
-
 .chat-export-task-status[data-status='cancelled'] {
   border-color: var(--app-border);
   background: var(--app-surface-soft);
@@ -1902,7 +2220,8 @@ export default defineComponent({
   gap: 11px;
   margin-top: 24px;
   padding: 14px;
-  border: 1px solid;
+  border: 1px solid var(--app-border);
+  background: var(--app-surface-bg);
   border-radius: 7px;
 }
 
@@ -2459,5 +2778,164 @@ html[data-theme='dark'] .chat-export-modal :is(input, select) {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
   }
+}
+
+.chat-export-label-box {
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--app-border);
+  border-radius: 10px;
+  background: var(--app-surface-bg);
+  font-size: 12px;
+}
+.chat-export-label-box__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.chat-export-label-box__field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.chat-export-label-box__field span {
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--app-text-primary);
+}
+.chat-export-label-box__field select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.chat-export-label-box__body {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.chat-export-label-box__metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  color: var(--app-text-secondary);
+}
+.chat-export-label-box__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.chat-export-label-box__replace {
+  border-color: var(--export-accent-border);
+  background: var(--export-accent-soft);
+  color: var(--export-accent-text);
+}
+.chat-export-label-box__badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--export-accent-soft);
+  color: var(--export-accent-text);
+  font-size: 11px;
+  font-weight: 600;
+}
+.chat-export-label-box__note {
+  margin: 0;
+  color: var(--app-text-secondary);
+}
+.chat-export-label-box__warn {
+  margin: 0;
+  color: var(--export-warning-text);
+}
+.chat-export-label-box__error {
+  margin: 4px 0 0;
+  color: var(--export-danger-text);
+}
+.chat-export-label-box__outside,
+.chat-export-label-box__excluded {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--export-warning-soft);
+  border: 1px solid var(--export-warning-border);
+}
+.chat-export-label-box__outside ul,
+.chat-export-label-box__excluded ul,
+.chat-export-final-list__items {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.chat-export-label-box__outside li,
+.chat-export-label-box__excluded li,
+.chat-export-final-list__items li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.chat-export-label-box__tag {
+  margin-left: 4px;
+  font-style: normal;
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--export-warning-border);
+  color: var(--export-warning-text);
+}
+.chat-export-final-list {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--app-border);
+  border-radius: 10px;
+  font-size: 12px;
+  max-height: 140px;
+  overflow-y: auto;
+}
+.chat-export-final-list__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--app-text-secondary);
+}
+.chat-export-final-list__items small {
+  color: var(--app-text-secondary);
+  margin-left: 4px;
+}
+.chat-export-schedule-optin {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--app-border);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+}
+.chat-export-schedule-optin__head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.chat-export-schedule-optin__head small {
+  color: var(--app-text-secondary);
+}
+.chat-export-schedule-optin__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.chat-export-schedule-optin__row input[type="time"] {
+  margin-left: 6px;
+  border: 1px solid var(--app-border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  background: var(--app-surface-bg);
+  color: var(--app-text-primary);
 }
 </style>

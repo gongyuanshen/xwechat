@@ -1,6 +1,6 @@
 # Application Data Backup and Restore
 
-In **Settings → Data Backup**, select a WeChat account and click Export to download a ZIP of that account's application data. Saved materials usually contain original chat text and attachments, so store the file somewhere you trust. The backup is an ordinary ZIP; SHA-256 checks integrity and does not provide encryption or source authentication.
+In **Settings → Back up application data**, select a WeChat account and click Export to download a ZIP of that account's application data. Saved materials usually contain original chat text and attachments, so store the file somewhere you trust. The backup is an ordinary ZIP; SHA-256 checks integrity and does not provide encryption or source authentication.
 
 ## Backup Contents
 
@@ -19,7 +19,7 @@ Export uses a single consistent record snapshot. Later changes to current materi
 
 ## Restore to the Local Library
 
-1. In "Data Backup", select the downloaded ZIP and click **"Restore Missing Materials, Keep Local Versions"**. You do not need to import the original WeChat account first.
+1. In **Back up application data**, select the downloaded ZIP and click **"Restore Missing Materials, Keep Local Versions"**. You do not need to import the original WeChat account first.
 2. The application validates the format, record relationships, file set, sizes, and SHA-256 in a temporary directory, then writes missing records and attachments to the active `ai/ai.sqlite3` and `ai/library/`. The temporary directory is an internal validation step; no manual file moves are required.
 3. After restoration, the application shows actual added and retained counts and reasons for excluded items. Click **"View Materials"** or **"View Matters"** to use them. You can also switch accounts using "Application Data Account" on either page.
 4. Open materials, matters, saved searches, and topic archives for the same account reload their data. In the folder view, you can inspect, rename, or delete restored search criteria. Rerunning searches, opening original messages, and updating matter deadlines from original chat text still require importing the corresponding chat database.

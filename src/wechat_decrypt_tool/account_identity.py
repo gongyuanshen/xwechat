@@ -203,6 +203,28 @@ def resolve_account_self_rowid(
     return None, fallback_username
 
 
+def resolve_message_self_rowid(
+    conn: sqlite3.Connection,
+    account_dir: Path,
+) -> tuple[Optional[int], str]:
+    """Resolve the persisted identity, including account-directory collision suffixes."""
+
+    rowid, matched_username = resolve_account_self_rowid(conn, account_dir)
+    if rowid is not None:
+        return rowid, matched_username
+    source_username = resolve_account_username(account_dir)
+    if not source_username:
+        return rowid, matched_username
+    source_rowid, source_match = resolve_account_self_rowid(
+        conn,
+        account_dir,
+        candidates=(source_username,),
+    )
+    if source_rowid is not None:
+        return source_rowid, source_match
+    return rowid, matched_username
+
+
 __all__ = [
     "account_identity_candidates",
     "canonical_account_name",
@@ -210,5 +232,6 @@ __all__ = [
     "normalize_account_directory_name",
     "resolve_account_username",
     "resolve_account_self_rowid",
+    "resolve_message_self_rowid",
     "resolve_account_self_username",
 ]

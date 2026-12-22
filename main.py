@@ -32,13 +32,17 @@ from wechat_decrypt_tool.runtime_settings import (
     read_effective_backend_host,
     read_effective_backend_port,
 )
-from wechat_decrypt_tool.server_lifecycle import run_uvicorn_server
+from wechat_decrypt_tool.server_lifecycle import (
+    install_process_crash_diagnostics,
+    run_uvicorn_server,
+)
 
 
 def main():
     """启动 xwechat API 服务"""
     import wechat_decrypt_tool
     print(f"Backend source: {wechat_decrypt_tool.__file__}", flush=True)
+    install_process_crash_diagnostics()
     start_desktop_parent_watchdog_from_env()
     host, host_source = read_effective_backend_host(default="127.0.0.1")
     port, port_source = read_effective_backend_port(default=10392)

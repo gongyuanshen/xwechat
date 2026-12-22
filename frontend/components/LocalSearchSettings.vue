@@ -3,14 +3,32 @@
     <div :inert="dialog ? true : undefined">
       <header class="lss-heading">
         <div><h4>记不清原话，也能找到聊天</h4><p>{{ accountWide ? '启用本地模型后，后台逐步整理当前账号全部聊天；整理期间即可提问。无需配置 API 密钥。' : '选好模型和聊天，整理一次，就能按意思搜索。无需配置 API 密钥。' }}</p></div>
-        <span class="lss-badge" :class="{ 'is-on': form.enabled }">{{ form.enabled ? '已开启' : '尚未开启' }}</span>
+        <div class="lss-heading-badges">
+          <button
+            type="button"
+            class="lss-accel-pill"
+            :class="`is-${devicePill.tone}`"
+            data-testid="lss-accel-pill"
+            :title="`运行设备偏好：${devicePreference} · ${actualDevice}（点击管理本地硬件加速）`"
+            @click="emit('manage-acceleration')"
+          >
+            <Microchip :size="13" :stroke-width="1.8" aria-hidden="true" />
+            <span>{{ devicePill.label }}</span>
+          </button>
+          <span class="lss-badge" :class="{ 'is-on': form.enabled }">{{ form.enabled ? '已开启' : '尚未开启' }}</span>
+        </div>
       </header>
 
       <div v-if="!account" class="lss-feedback">请先在聊天页面选择账号。现在也可以下载模型，之后再开始整理。</div>
       <div v-if="job && (form.enabled || job.status==='error')" ref="statusRef" class="lss-status" tabindex="-1" :class="{ 'is-error': job.status==='error', 'is-paused': job.status==='paused' }">
         <div class="lss-status-heading">
           <div class="lss-status-title" role="status"><LoaderCircle v-if="running" class="agent-icon-spin" :size="16" :stroke-width="1.8" aria-hidden="true" /><CircleAlert v-else-if="job.status==='error'" :size="16" :stroke-width="1.8" aria-hidden="true" /><CircleCheck v-else-if="job.status==='done' && hasSearchData" :size="16" :stroke-width="1.8" aria-hidden="true" /><Info v-else-if="job.status==='done'" :size="16" :stroke-width="1.8" aria-hidden="true" /><CirclePause v-else :size="16" :stroke-width="1.8" aria-hidden="true" /><strong>{{ job.status==='done' ? completedTitle : stage(job) }}</strong></div>
-          <div class="lss-status-meta"><span class="lss-device-badge"><Microchip :size="16" :stroke-width="1.8" aria-hidden="true" />{{ actualDevice }}</span><span class="lss-note">用时 {{ elapsed(job) }}</span></div>
+          <div class="lss-status-meta">
+            <button type="button" class="lss-device-badge" :class="`is-${devicePill.tone}`" title="点击管理本地硬件加速" @click="emit('manage-acceleration')">
+              <Microchip :size="15" :stroke-width="1.8" aria-hidden="true" />{{ actualDevice }}
+            </button>
+            <span class="lss-note">用时 {{ elapsed(job) }}<template v-if="indexRate"> · {{ indexRate }}</template></span>
+          </div>
         </div>
         <div class="lss-progress-heading">
           <span>{{ progress.total ? (progress.unit==='消息' ? '已保存消息进度' : `${progress.unit}进度`) : job.status==='done' ? '本轮整理进度' : job.stage==='counting' ? '统计完成后显示总量' : '正在确认整理范围' }}<span v-if="progress.total" class="lss-progress-count">{{ number(progress.completed) }} / {{ number(progress.total) }} 已完成</span></span>
@@ -110,7 +128,7 @@
       <div class="lss-bottom-note"><Laptop :size="16" :stroke-width="1.8" aria-hidden="true" /><span>本地搜索不上传聊天。AI 助手回答时，引用的内容仍会发送至你配置的模型服务。</span></div>
     </div>
 
-    <Teleport to="body"><div v-if="dialog" class="lss-overlay" @click.self="closeDialog" @keydown.esc.stop="closeDialog" @keydown.tab="trapFocus">
+    <Teleport to="body"><div v-if="dialog" class="lss-overlay" @click.self="closeDialog" @keydown.esc="onDialogEsc" @keydown.tab="trapFocus">
       <section ref="dialogRef" class="lss-dialog local-search-settings" :class="{ 'lss-model-dialog':dialog==='models', 'lss-scope-dialog':dialog==='scope' }" role="dialog" aria-modal="true" :aria-label="dialogTitle" tabindex="-1">
         <header class="lss-dialog-heading"><div><h4>{{ dialogTitle }}</h4><p>{{ dialog==='models' ? '按语言和电脑配置选择，下载完成后点击「使用此模型」。' : dialog==='scope' ? '按分类选择要检索的聊天' : '导入后会校验版本和文件完整性。' }}</p></div><button type="button" aria-label="关闭" :disabled="busy" @click="closeDialog"><X :size="16" :stroke-width="1.8" aria-hidden="true" /></button></header>
         <p v-if="dialogError" class="lss-feedback lss-error" role="alert">{{ dialogError }}</p>
@@ -158,12 +176,15 @@
 </template>
 
 <script setup>
-import { accelerationRuntimeText } from '~/composables/useLocalAccelerationApi'
+import { appConfirm } from '~/composables/useAppDialog'
+import { accelerationRuntimeBadge, accelerationRuntimeText } from '~/composables/useLocalAccelerationApi'
 const emit = defineEmits(['manage-acceleration'])
 import { Box, Check, ChevronDown, CircleAlert, CircleCheck, CirclePause, Info, Laptop, LoaderCircle, Microchip, Pause, Play, Search, SlidersHorizontal, X } from '@lucide/vue'
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useChatAccountsStore } from '~/stores/chatAccounts'
+import { isImeComposing } from '~/utils/ime'
+import { hasBlockingModal, SUB_DIALOG_HIGHER_MODAL_SELECTOR } from '~/utils/modal'
 import UiSelect from './UiSelect.vue'
 const props=defineProps({accountWide:{type:Boolean,default:false}})
 const { selectedAccount: account }=storeToRefs(useChatAccountsStore())
@@ -257,9 +278,29 @@ const modelChanged=computed(()=>!!state.value.config?.active && !!form.model && 
 const indexMode=mode=>({incremental:'增量整理：读取新增消息与最近十分钟的补写；新增聊天或扩展历史会补齐对应范围。',reconcile:'正在进行每日历史校对，检查补写或修改的消息；未变化内容复用已有索引。',enrichment:'已有转写或附件文字发生变化，正在核对所选范围；未变化内容复用已有索引。',rebuild:'正在重新建立索引，原索引保留至完成。',initial:'首次整理当前模型和范围，进度会自动保存。',manual_check:'正在核对所选范围，未变化内容复用已有索引。'}[mode] || '')
 const localDate=value=>value ? new Date(value*1000).toLocaleDateString('en-CA') : ''
 const actualDevice=computed(()=>accelerationRuntimeText(state.value.device))
+const devicePill=computed(()=>{
+  const runtime=state.value.device
+  if(runtime?.actual_device){
+    const badge=accelerationRuntimeBadge(runtime)
+    return {tone:badge.tone,label:badge.label}
+  }
+  if(form.device==='cpu')return {tone:'cpu',label:'硬件加速：仅 CPU'}
+  if(form.device==='cuda' || form.device==='dml')return {tone:'gpu',label:`硬件加速：${devicePreference.value}`}
+  return {tone:'idle',label:'硬件加速：自动'}
+})
+const elapsedSeconds=j=>Math.max(0,Math.floor((j.finished || (['paused','done','error'].includes(j.status) ? j.updated : now.value) || now.value)-j.started))
+const indexRate=computed(()=>{
+  const current=job.value
+  if(!current || !['running','done','paused'].includes(current.status))return ''
+  const secs=elapsedSeconds(current)
+  const count=Number(current.processed ?? 0)
+  if(secs<1 || count<=0)return ''
+  const rate=Math.round(count/secs)
+  return rate>0 ? `${number(rate)} 条/秒` : ''
+})
 const bytes=n=>!n ? '0 B' : n<1024**2 ? `${(n/1024).toFixed(0)} KB` : n<1024**3 ? `${(n/1024**2).toFixed(1)} MB` : `${(n/1024**3).toFixed(2)} GB`
 const date=n=>n ? new Date(n*1000).toLocaleString() : '—'
-const elapsed=j=>`${Math.max(0,Math.floor((j.finished || (['paused','done','error'].includes(j.status) ? j.updated : now.value) || now.value)-j.started))} 秒`
+const elapsed=j=>`${elapsedSeconds(j)} 秒`
 const stage=j=>!j ? '未下载' : ({counting:'正在统计消息总量',importing:'导入中',pausing:'正在暂停',queued:'等待整理',connecting:'连接中',downloading:'下载中',retry_wait:'等待重试',paused:'已暂停',verifying:'校验中',verified:'校验完成',loading:'测试模型',done:'已完成',error:'处理失败',reading:'读取聊天记录',organizing:'整理消息片段',embedding:'正在理解聊天内容',saving:'正在保存搜索数据',installing:'安装加速组件'}[j.status==='error' || j.status==='paused' ? j.status : j.stage] || '处理中')
 const request=(path,options={},scoped=false)=>api.request(`/local-search${path}${scoped && account.value ? `${path.includes('?')?'&':'?'}account=${encodeURIComponent(account.value)}`:''}`,options)
 let refreshDone=Promise.resolve()
@@ -327,14 +368,46 @@ const disableSearch=()=>act(async()=>{
   await request('/settings',{method:'PUT',body:{...savedValues(),enabled:false}},true)
   if(current===account.value)form.enabled=false
 },'已关闭本地检索，模型和搜索数据已保留')
-const rebuildIndex=()=>{if(window.confirm(`使用当前选择的模型，从头整理${props.accountWide ? '当前账号全部聊天历史' : ` ${form.usernames.length} 个聊天及所选时间范围`}？全部向量会重新生成，已有索引保留至完成。`))return startIndex(true)}
+let confirmingAction = false
+const rebuildIndex=async()=>{
+  if(busy.value||confirmingAction)return
+  const current=account.value
+  confirmingAction=true
+  let ok=false
+  try{
+    ok=await appConfirm(`使用当前选择的模型，从头整理${props.accountWide ? '当前账号全部聊天历史' : ` ${form.usernames.length} 个聊天及所选时间范围`}？全部向量会重新生成，已有索引保留至完成。`)
+  }finally{confirmingAction=false}
+  if(!ok||unmounted||busy.value||current!==account.value)return
+  return startIndex(true)
+}
 function closeDialog(){if(busy.value)return;dialog.value='';dialogError.value=''}
+function onDialogEsc(event){if(event.defaultPrevented||isImeComposing(event)||hasBlockingModal(SUB_DIALOG_HIGHER_MODAL_SELECTOR))return;event.preventDefault();event.stopPropagation();closeDialog()}
+function onDocumentEscKeydown(event){if(!dialog.value||event?.key!=='Escape'||event.defaultPrevented||isImeComposing(event))return;if(hasBlockingModal(SUB_DIALOG_HIGHER_MODAL_SELECTOR))return;event.preventDefault();event.stopPropagation();closeDialog()}
 async function selectModel(m){
   // 选择只修改草稿，主按钮统一保存，避免选模型时取消已有后台任务。
   form.model=m.id;dialog.value='';error.value='';notice.value=''
 }
-async function removeModel(m){if(!window.confirm(`确定${m.downloaded?'删除模型':'取消下载并清理临时文件'} ${m.name}？`))return;await act(()=>request(`/models/${m.id}/delete`,{method:'POST'}))}
-const clearIndex=()=>{if(window.confirm('清理当前账号的语义索引？聊天记录和模型文件会保留；功能已关闭时，同时取消模型选择。'))act(async()=>{await request('/index/clear',{method:'POST'},true);needsReset=true})}
+async function removeModel(m){
+  if(busy.value||confirmingAction)return
+  confirmingAction=true
+  let ok=false
+  try{
+    ok=await appConfirm(`确定${m.downloaded?'删除模型':'取消下载并清理临时文件'} ${m.name}？`,{danger:true})
+  }finally{confirmingAction=false}
+  if(!ok||unmounted||busy.value)return
+  await act(()=>request(`/models/${m.id}/delete`,{method:'POST'}))
+}
+const clearIndex=async()=>{
+  if(busy.value||confirmingAction)return
+  const current=account.value
+  confirmingAction=true
+  let ok=false
+  try{
+    ok=await appConfirm('清理当前账号的语义索引？聊天记录和模型文件会保留；功能已关闭时，同时取消模型选择。',{danger:true})
+  }finally{confirmingAction=false}
+  if(!ok||unmounted||busy.value||current!==account.value)return
+  act(async()=>{await request('/index/clear',{method:'POST'},true);needsReset=true})
+}
 async function openScope(){await act(async()=>{chats.value=await request('/conversations',{},true);scopeSearch.value='';scopeDraft.value=[...form.usernames];if(!scopeDraft.value.length && route.params.username && chats.value.some(c=>c.username===route.params.username))scopeDraft.value=[route.params.username];dialog.value='scope'})}
 // 直接采用操作返回的状态，避免轮询尚未更新时按钮再次开放。
 function openImport(id){if(busy.value || modelActive(id))return;importId.value=id;importPath.value='';dialog.value='import'}
@@ -366,8 +439,49 @@ watch(account,async()=>{
   await refresh(true,true)
   if(current===account.value)subscribe()
 })
-onMounted(async()=>{await refresh(true);subscribe();if(account.value)chats.value=await request('/conversations',{},true).catch(()=>[]);timer=setInterval(()=>{now.value=Date.now()/1000;refresh()},1500)})
-onBeforeUnmount(()=>{clearInterval(timer);stopEvents?.()})
+const hasActiveWork=computed(()=>running.value || Boolean(state.value.models?.some(m=>m.job && !['done','error','paused','cancelled','canceled','idle'].includes(m.job.status))))
+let unmounted=false
+const stopPolling=()=>{if(timer){clearInterval(timer);timer=null}}
+const syncPolling=()=>{
+  const visible=typeof document==='undefined' || document.visibilityState!=='hidden'
+  if(!unmounted && hasActiveWork.value && visible){
+    if(!timer)timer=setInterval(()=>{now.value=Date.now()/1000;refresh()},1500)
+  }else{
+    stopPolling()
+  }
+}
+const onVisibilityChange=()=>{
+  syncPolling()
+  if(!unmounted && hasActiveWork.value && typeof document!=='undefined' && document.visibilityState!=='hidden'){
+    now.value=Date.now()/1000
+    void refresh()
+  }
+}
+watch(hasActiveWork,syncPolling)
+onMounted(async()=>{
+  unmounted=false
+  if(typeof document!=='undefined'){
+    document.addEventListener('visibilitychange',onVisibilityChange)
+    document.addEventListener('keydown',onDocumentEscKeydown)
+  }
+  await refresh(true)
+  if(unmounted)return
+  subscribe()
+  syncPolling()
+  if(account.value){
+    const loadedChats=await request('/conversations',{},true).catch(()=>[])
+    if(!unmounted)chats.value=loadedChats
+  }
+})
+onBeforeUnmount(()=>{
+  unmounted=true
+  stopPolling()
+  if(typeof document!=='undefined'){
+    document.removeEventListener('visibilitychange',onVisibilityChange)
+    document.removeEventListener('keydown',onDocumentEscKeydown)
+  }
+  stopEvents?.()
+})
 </script>
 
 
@@ -381,6 +495,10 @@ onBeforeUnmount(()=>{clearInterval(timer);stopEvents?.()})
 .local-search-settings p{color:var(--app-text-secondary,#687582);font-weight:400;line-height:1.65;margin-top:4px}
 .lss-heading,.lss-row{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .lss-heading{margin-bottom:18px;align-items:flex-start}.lss-heading p{font-size:11px}
+.lss-heading-badges{display:flex;align-items:center;gap:6px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end}
+.local-search-settings .lss-accel-pill{min-height:24px;padding:2px 9px;border-radius:999px;font-size:10px;font-weight:550;gap:5px;border-color:var(--app-border,#e7e9ed);background:var(--app-surface-soft,#f6f7f8);color:var(--app-text-secondary)}
+.local-search-settings .lss-accel-pill.is-gpu{color:#07834b;border-color:color-mix(in srgb,#079b57 28%,transparent);background:var(--app-accent-soft,#edf8f1)}
+.local-search-settings .lss-accel-pill.is-fallback{color:#b45309;border-color:rgba(245,158,11,.35);background:rgba(245,158,11,.12)}
 .lss-badge,.lss-tag{white-space:nowrap;font-size:10px;border-radius:5px;background:var(--app-surface-soft,#f6f7f8);padding:3px 7px;color:var(--app-text-secondary)}
 .lss-badge.is-on,.lss-tag{color:#079b57;background:var(--app-accent-soft,#edf8f1)}.lss-tag{margin-left:7px;padding:1px 5px}
 .lss-setup{border:1px solid var(--app-border,#e7e9ed);border-radius:10px;overflow:hidden;background:var(--app-surface-bg,#fff)}
@@ -411,7 +529,9 @@ onBeforeUnmount(()=>{clearInterval(timer);stopEvents?.()})
 .lss-status-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .lss-status-title{display:flex;align-items:center;gap:8px;font-size:14px;min-width:0}.lss-status-title>:is(i,svg){color:var(--lss-green);flex-shrink:0}
 .lss-status-meta{display:flex;align-items:center;gap:12px;min-width:0;margin-left:auto}.lss-status-meta>.lss-note{white-space:nowrap}
-.lss-device-badge{display:inline-flex;align-items:center;gap:6px;min-width:0;font-size:11px;padding:4px 9px;border-radius:6px;background:var(--app-accent-soft,#edf8f1);color:var(--lss-green);overflow-wrap:anywhere}
+.local-search-settings .lss-device-badge{display:inline-flex;align-items:center;gap:6px;min-width:0;min-height:26px;font-size:11px;padding:3px 9px;border-radius:999px;border:1px solid transparent;background:var(--app-accent-soft,#edf8f1);color:var(--lss-green);overflow-wrap:anywhere}
+.local-search-settings .lss-device-badge.is-fallback{background:rgba(245,158,11,.14);color:#b45309;border-color:rgba(245,158,11,.3)}
+.local-search-settings .lss-device-badge.is-cpu,.local-search-settings .lss-device-badge.is-idle{background:var(--app-surface-soft,#f6f7f8);color:var(--app-text-secondary);border-color:var(--app-border,#e7e9ed)}
 .lss-progress-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:20px 0 8px;color:var(--app-text-secondary,#687582);font-size:11px}
 .lss-progress-heading strong{color:var(--lss-blue);font-size:16px;flex-shrink:0}.lss-progress-count{margin-left:10px}
 .local-search-settings .lss-index-progress{display:block;width:100%;height:8px;appearance:none;border:0;border-radius:8px;overflow:hidden;background:var(--app-accent-soft,#e6f0eb);accent-color:#07bf63}
@@ -456,7 +576,7 @@ onBeforeUnmount(()=>{clearInterval(timer);stopEvents?.()})
 .local-search-settings .lss-feedback{margin:0}.lss-download-state{margin-top:10px}
 .local-search-settings progress{width:100%;height:5px;accent-color:#079b57}
 summary{cursor:pointer}
-.lss-overlay{position:fixed;inset:0;z-index:22000;background:#0006;backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:24px}
+.lss-overlay{position:fixed;inset:0;z-index:22000;background:#0006;display:flex;align-items:center;justify-content:center;padding:24px}
 .lss-dialog{width:520px;max-width:100%;max-height:80vh;overflow:auto;padding:22px;border-radius:12px;background:var(--app-surface-bg,#fff);box-shadow:0 16px 70px #0003}
 .lss-model-dialog{width:760px}.lss-dialog-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:18px}.lss-dialog-heading p{font-size:11px}
 .lss-dialog.lss-scope-dialog{width:820px;max-height:calc(100dvh - 48px);padding:28px 30px 0;border-radius:16px;display:flex;flex-direction:column;overflow:hidden;font-size:14px}

@@ -2,7 +2,7 @@
   <transition name="sidebar-slide">
     <aside
       v-if="resourceSidebarOpen"
-      class="resource-sidebar flex h-full w-[640px] max-w-[55vw] flex-shrink-0 flex-col border-l"
+      class="resource-sidebar resource-sidebar-island island island-drawer flex h-full w-[640px] max-w-[55vw] flex-shrink-0 flex-col"
     >
       <div class="resource-sidebar-header flex items-center gap-2 border-b px-4 py-3">
         <div class="min-w-0 flex-1">
@@ -22,7 +22,7 @@
         </div>
         <select
           v-model="resourceTimeGroup"
-          class="resource-sidebar-select rounded-md border px-2 py-1 text-[12px] outline-none focus:border-[#03C160] focus:ring-1 focus:ring-[#03C160]/20"
+          class="resource-sidebar-select frosted-track rounded-full px-2.5 py-1 text-[12px] outline-none"
           title="选择时间分割间隔"
         >
           <option v-for="opt in resourceGroupOptions" :key="opt.value" :value="opt.value">
@@ -31,11 +31,11 @@
         </select>
         <button
           type="button"
-          class="resource-sidebar-close rounded-md p-1.5 transition-colors"
+          class="resource-sidebar-close key-glass key-glass-btn rounded-full p-1.5 transition-colors"
           title="关闭"
           @click="closeResourceSidebar"
         >
-          <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
           </svg>
         </button>
@@ -56,14 +56,14 @@
           <template v-for="row in groupedResourceItems" :key="row.key">
             <div
               v-if="row.type === 'divider'"
-              class="resource-group-divider col-span-full sticky top-0 z-10 -mx-1 rounded-md px-1 py-1 text-[12px] font-medium backdrop-blur"
+              class="resource-group-divider col-span-full sticky top-0 z-10 -mx-1 rounded-md px-1 py-1 text-[12px] font-medium"
             >
               {{ row.label }}
             </div>
             <button
               v-else
               type="button"
-              class="resource-card group relative aspect-square overflow-hidden border text-left"
+              class="resource-card bento-card group relative aspect-square overflow-hidden text-left"
               :class="resourceCardClass"
               :title="row.item.kind === 'video' ? '打开视频' : `打开图片（${row.item.variant}）`"
               style="content-visibility: auto; contain-intrinsic-size: 80px 80px;"
@@ -87,7 +87,7 @@
                 :class="resourceBadgeClass"
                 :title="row.item.variant"
               >
-                {{ resourceTimeGroup === 'year' ? row.item.variantShort : row.item.variant }}
+                {{ resourceTimeGroup === 'year' ? (row.item.variant === '画质未知' ? '?' : row.item.variant[0]) : row.item.variant }}
               </div>
               <div
                 v-if="row.item.kind === 'video'"
@@ -120,10 +120,10 @@
         <div v-else-if="resourceHasMore && resourceItems.length" class="py-4 text-center">
           <button
             type="button"
-            class="resource-load-more rounded-full border px-3 py-1.5 text-[12px] transition-colors"
+            class="resource-load-more key-glass key-glass-btn rounded-full px-3.5 py-1.5 text-[12px] transition-colors"
             @click="loadResourceItems()"
           >
-            继续加载
+            <span>继续加载</span>
           </button>
         </div>
         <div v-else-if="!resourceHasMore && resourceItems.length" class="resource-status py-4 text-center text-[12px]">已加载全部资源</div>
@@ -155,7 +155,7 @@ export default defineComponent({
       const mode = getResourceMode()
       if (mode === 'year') return 'rounded-sm resource-card-year'
       if (mode === 'month') return 'rounded-md resource-card-compact'
-      return 'rounded-lg resource-card-normal'
+      return 'rounded-[12px] resource-card-normal'
     })
 
     const resourceImageClass = computed(() => {
@@ -226,7 +226,7 @@ export default defineComponent({
         !!readMaybeRef(props.state.resourceLoading)
       ],
       () => scheduleEnsureResourceViewportFilled(),
-      { flush: 'post' }
+      { immediate: true, flush: 'post' }
     )
 
     return {
@@ -239,3 +239,47 @@ export default defineComponent({
   }
 })
 </script>
+
+<style scoped>
+.resource-sidebar.resource-sidebar-island.island-drawer {
+  background: var(--drawer-bg, var(--app-surface-bg, #f5faf8));
+  border: 1px solid var(--island-border, var(--app-border, #dce7e2));
+  border-radius: 20px;
+  color: var(--txt-1, var(--app-text-primary, #132921));
+}
+.resource-sidebar-island .resource-sidebar-header {
+  background: transparent;
+  border-bottom-color: var(--hairline, var(--island-border, #dce7e2));
+}
+.resource-sidebar-island .resource-sidebar-results {
+  background: transparent;
+}
+.resource-sidebar-island .resource-sidebar-title {
+  color: var(--txt-1, var(--app-text-primary, #132921));
+}
+.resource-sidebar-island .resource-sidebar-icon {
+  color: var(--accent, #0e8254);
+}
+.resource-sidebar-island .resource-sidebar-muted,
+.resource-sidebar-island .resource-status,
+.resource-sidebar-island .resource-empty {
+  color: var(--txt-2, var(--app-text-secondary, #466359));
+}
+.resource-sidebar-island .resource-group-divider {
+  background: var(--modal-bg, color-mix(in srgb, var(--drawer-bg, #f5faf8) 94%, transparent));
+  color: var(--txt-2, var(--app-text-secondary, #466359));
+}
+.resource-sidebar-island .resource-sidebar-select {
+  color: var(--txt-1, var(--app-text-primary, #132921));
+}
+.resource-sidebar-island .resource-sidebar-select:focus {
+  border-color: var(--accent, #0e8254);
+  box-shadow: 0 0 0 2px var(--accent-soft, rgba(18, 158, 104, 0.14));
+}
+.resource-sidebar-island .resource-load-more {
+  color: var(--txt-1, var(--app-text-primary, #132921));
+}
+.resource-sidebar-island .resource-load-more:hover {
+  color: var(--accent, #0e8254);
+}
+</style>

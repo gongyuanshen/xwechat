@@ -8,16 +8,20 @@ on:
       - "desktop/package.json"
       - "desktop/package-lock.json"
       - "desktop/scripts/sns-wasm-smoke.cjs"
+      - "desktop/scripts/verify-ffmpeg.cjs"
+      - "desktop/src/ffmpeg-runtime.cjs"
       - "desktop/src/main.cjs"
       - "desktop/tests/**"
       - "frontend/lib/sns-media-source.js"
       - "frontend/pages/sns.vue"
       - "frontend/tests/sns-media-source.test.mjs"
       - "pyproject.toml"
+      - "src/wechat_decrypt_tool/ffmpeg_runtime.py"
       - "src/wechat_decrypt_tool/logging_config.py"
       - "src/wechat_decrypt_tool/native/weflow_wasm/**"
       - "src/wechat_decrypt_tool/request_logging.py"
       - "src/wechat_decrypt_tool/routers/sns.py"
+      - "src/wechat_decrypt_tool/sns_archive.py"
       - "src/wechat_decrypt_tool/sns_export_service.py"
       - "src/wechat_decrypt_tool/sns_media.py"
 
@@ -73,6 +77,10 @@ jobs:
         working-directory: desktop
         run: npm ci
 
+      - name: Verify bundled FFmpeg binary
+        working-directory: desktop
+        run: npm run verify:ffmpeg
+
       - name: Run frontend media source tests
         working-directory: frontend
         run: node --test tests/sns-media-source.test.mjs
@@ -83,3 +91,4 @@ jobs:
           node --test
           tests/sns-wasm-runtime.test.cjs
           tests/development-config.test.cjs
+          tests/ffmpeg-runtime.test.cjs

@@ -505,6 +505,21 @@ def build_card_07_bento_summary_from_sources(
             if k in best_buddy_raw:
                 best_buddy[k] = best_buddy_raw.get(k)
 
+    relationship_raw = overview_d.get("relationship")
+    relationship = None
+    if isinstance(relationship_raw, dict):
+        rel_sent_msgs = _pick_int(relationship_raw.get("sentMessages"), 0)
+        rel_recv_msgs = _pick_int(relationship_raw.get("receivedMessages"), 0)
+        rel_sent_chars = _pick_int(message_chars_d.get("sentChars"), 0)
+        rel_recv_chars = _pick_int(message_chars_d.get("receivedChars"), 0)
+        relationship = {
+            **relationship_raw,
+            "sentChars": rel_sent_chars,
+            "receivedChars": rel_recv_chars,
+            "avgCharsPerSentMessage": round(rel_sent_chars / float(rel_sent_msgs), 1) if rel_sent_msgs > 0 else 0.0,
+            "avgCharsPerReceivedMessage": round(rel_recv_chars / float(rel_recv_msgs), 1) if rel_recv_msgs > 0 else 0.0,
+        }
+
     snapshot: dict[str, Any] = {
         "year": _pick_int(year),
         "totalMessages": _pick_int(overview_d.get("totalMessages"), _pick_int(heatmap_d.get("totalMessages"), 0)),
@@ -562,6 +577,9 @@ def build_card_07_bento_summary_from_sources(
         "topKeyword": top_keyword,
         "keywords": kw_list,
         "keywordMeta": keyword_meta,
+        "timeRange": overview_d.get("timeRange") if isinstance(overview_d.get("timeRange"), dict) else None,
+        "chatScope": overview_d.get("chatScope") if isinstance(overview_d.get("chatScope"), dict) else None,
+        "relationship": relationship,
     }
 
     return {

@@ -1,5 +1,6 @@
 from __future__ import annotations
-from ._shared import _list_session_usernames, _year_range_epoch_seconds
+from ..exclusions import open_report_index
+from ._shared import _list_message_tables, _list_session_usernames, _year_range_epoch_seconds
 from ...snapshot_registry import resolve_account_database_dir
 
 import functools
@@ -254,31 +255,6 @@ def _weekday_name_zh(weekday_index: int) -> str:
     return ""
 
 
-def _list_message_tables(conn: sqlite3.Connection) -> list[str]:
-    try:
-        rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-    except Exception:
-        return []
-    out: list[str] = []
-    for r in rows:
-        if not r or not r[0]:
-            continue
-        raw_name = r[0]
-        if isinstance(raw_name, memoryview):
-            raw_name = raw_name.tobytes()
-        if isinstance(raw_name, (bytes, bytearray)):
-            try:
-                name = bytes(raw_name).decode("utf-8", errors="ignore")
-            except Exception:
-                continue
-        else:
-            name = str(raw_name)
-        ln = name.lower()
-        if ln.startswith(("msg_", "chat_")):
-            out.append(name)
-    return out
-
-
 @functools.lru_cache(maxsize=1)
 def _load_wechat_text_emoji_matcher() -> tuple[re.Pattern[str], dict[str, str]]:
     """
@@ -423,7 +399,7 @@ def compute_emoji_universe_stats(*, account_dir: Path, year: int) -> dict[str, A
 
     index_path = get_chat_search_index_db_path(account_dir)
     if index_path.exists():
-        conn = sqlite3.connect(str(index_path))
+        conn = open_report_index(index_path)
         try:
             has_fts = (
                 conn.execute(
@@ -710,8 +686,8 @@ def compute_emoji_universe_stats(*, account_dir: Path, year: int) -> dict[str, A
                             (start_ts, end_ts, my_rowid),
                         ).fetchone()
                         total_sent_messages += int((r_total[0] if r_total else 0) or 0)
-                    except Exception:
-                        pass
+                    except sqlite3.Error as exc:
+                        logger.warning("Failed to count sent messages in %s for emoji-universe card: %s", table_name, exc)
 
                     try:
                         rows_text = conn.execute(

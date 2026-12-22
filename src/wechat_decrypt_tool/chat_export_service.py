@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from .data_source import normalize_data_source
 from .account_identity import resolve_account_username
-from .snapshot_registry import resolve_account_database_dir, capture_snapshot_work, start_snapshot_thread
+from .snapshot_registry import SnapshotRegistryError, _check_ancestors, begin_account_work, resolve_account_database_dir, capture_snapshot_work, start_snapshot_thread
 
 import copy
+from contextvars import Context
 import functools
 import base64
 import hashlib
@@ -12,31 +13,48 @@ import heapq
 import html
 import io
 import ipaddress
+import itertools
 import json
 import os
+import posixpath
 import re
 import sqlite3
 import socket
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable, Literal, Optional
-from urllib.parse import urlencode, urljoin, urlparse
+from typing import Any, Callable, Iterable, Iterator, Literal, Optional
+from urllib.parse import quote, urlencode, urljoin, urlparse
 from xml.etree import ElementTree as ET
 
 import requests
 
 from .account_identity import resolve_account_self_rowid, resolve_account_self_username
 
-from .archive_checksums import write_zip_checksums
+from .archive_checksums import ArchiveChecksumError, _safe_path as _portable_archive_path, validate_zip_checksums, write_zip_checksums
+from .chat_export_queue import (
+    ChatExportQueueConflict, ChatExportQueueSettingsError, clear_stage, is_sha256, job_records, queue_concurrency,
+    queue_root, read_baseline_input, result_path, stage_path, staged_file_paths, write_record,
+)
+from .chat_export_layout import DIRECTORY_LAYOUTS, DirectoryLayout, document_path, media_path
+from .credential_vault import get_credential_vault
+from .chat_native_folder_commit import apply_native_folder, native_folder_available, verify_native_input, verify_native_receipt
 from . import independent_html
 from .anti_revoke import get_revoked_messages_map, get_revoked_messages_list
+from .chat_export_formats import (
+    ChatLabJsonlWriter,
+    CompactJsonWriter,
+    ExportFormat,
+    WeCloneCsvWriter,
+    validate_chat_export_format,
+)
 from .chat_helpers import (
     _decode_message_content,
     _decode_sqlite_text,
@@ -52,9 +70,7 @@ from .chat_helpers import (
     _infer_message_brief_by_local_type,
     _infer_transfer_status_text,
     _iter_message_db_paths,
-    _list_decrypted_accounts,
     _load_contact_rows,
-    _load_latest_message_previews,
     _lookup_resource_md5,
     _parse_app_message,
     _parse_location_message,
@@ -73,6 +89,7 @@ from .chat_helpers import (
 
 
 from .chat_incremental_export import (
+    STATE_FILE_NAME,
     ChatFolderContext,
     ChatIncrementalError,
     allocate_conversation_directory,
@@ -84,6 +101,7 @@ from .chat_incremental_export import (
     prepare_folder_context,
 )
 from .logging_config import get_logger
+from .ffmpeg_runtime import FfmpegUnavailableError, resolve_ffmpeg_status
 from .media_helpers import (
     MediaPathIndex,
     _convert_silk_to_browser_audio,
@@ -97,11 +115,14 @@ from .media_helpers import (
     _validate_image_bytes,
 )
 from .perf_trace import create_perf_trace
+from .session_last_message import _normalize_preview
+from .sqlite_diagnostics import open_sqlite_readonly
 
 from .independent_html import export_css as _export_css
 
 
 from .export_crypto import (
+    _publish_temp_file,
     encrypt_export_file_and_remove_source,
     erase_export_content_key,
 )
@@ -122,10 +143,9 @@ from .voice_transcription import (
 
 logger = get_logger(__name__)
 
-ExportFormat = Literal["json", "txt", "html", "excel"]
 ExportScope = Literal["selected", "all", "groups", "singles"]
 ChatSource = Literal["auto", "decrypted"]
-ExportStatus = Literal["queued", "running", "done", "error", "cancelled"]
+ExportStatus = Literal["queued", "running", "pausing", "paused", "cancelling", "finalizing", "awaiting_save", "done", "error", "cancelled"]
 ExportOutputMode = Literal["zip", "folder"]
 MediaKind = Literal["image", "emoji", "video", "video_thumb", "voice", "file"]
 
@@ -144,6 +164,22 @@ def _safe_json_dumps(value: Any) -> str:
         return str(value)
 
 
+def _extract_safe_failure_origin(exc: BaseException) -> str:
+    try:
+        frames = traceback.extract_tb(exc.__traceback__)
+        if not frames:
+            return "unknown"
+        chosen = frames[-1]
+        for frame in reversed(frames):
+            normalized = str(frame.filename or "").replace("\\", "/")
+            if "/wechat_decrypt_tool/" in normalized:
+                chosen = frame
+                break
+        return f"{Path(chosen.filename).name}:{chosen.lineno}({chosen.name})"
+    except Exception:
+        return "unknown"
+
+
 def _safe_trace(trace_log: Optional[Callable[..., None]], phase: str, **fields: Any) -> None:
     if trace_log is None:
         return
@@ -158,7 +194,7 @@ def _log_export_slow_step(stage: str, started_at: float, **fields: Any) -> None:
     if elapsed < _EXPORT_SLOW_STEP_MS:
         return
     payload = {
-        **fields,
+        **{key: fields[key] for key in ("scanned", "bytes", "hit", "knownMissing", "streamed") if key in fields},
         "stage": stage,
         "elapsedMs": elapsed,
         "thread": threading.current_thread().name,
@@ -172,11 +208,14 @@ def _raise_if_job_cancelled(
     trace_log: Optional[Callable[..., None]] = None,
     **fields: Any,
 ) -> None:
-    if not bool(getattr(job, "cancel_requested", False)):
+    epoch = getattr(job, "authorization_epoch", None)
+    if not bool(getattr(job, "cancel_requested", False)) and (
+        epoch is None or get_credential_vault().request_epoch_is_current(epoch)
+    ):
         return
     export_id = str(getattr(job, "export_id", "") or "")
     payload = {
-        **fields,
+        **{key: fields[key] for key in ("index", "scanned", "exported", "page", "totalPages") if key in fields},
         "exportId": export_id,
         "stage": stage,
         "thread": threading.current_thread().name,
@@ -782,6 +821,7 @@ def _download_remote_image_to_zip(
     url: str,
     remote_written: dict[str, str],
     job: ExportJob,
+    conversation: str = "",
 ) -> str:
     started_at = time.perf_counter()
     _raise_if_job_cancelled(job, "remote_image.start")
@@ -854,7 +894,7 @@ def _download_remote_image_to_zip(
         media_type = _validate_image_bytes(data)
         ext = _REMOTE_IMAGE_ALLOWED_CT[media_type]
         h = hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()
-        arc = f"media/remote/{h[:32]}.{ext}"
+        arc = media_path(job.options.get("directoryLayout"), conversation, "remote", f"{h[:32]}.{ext}")
         _raise_if_job_cancelled(job, "remote_image.write")
         zf.writestr(arc, data)
         _raise_if_job_cancelled(job, "remote_image.done")
@@ -907,7 +947,7 @@ def _replace_ordered_export_index_item(
     index[conv_dir] = item
 
 
-def _html_export_folder_sessions_js(session_items: list[dict[str, Any]]) -> str:
+def _html_export_folder_sessions_js(session_items: list[dict[str, Any]], layout: DirectoryLayout | None = None) -> str:
     """生成增量 HTML 共用的会话目录；字段只取已经过隐私处理的会话摘要。"""
 
     items: list[dict[str, Any]] = []
@@ -935,6 +975,7 @@ def _html_export_folder_sessions_js(session_items: list[dict[str, Any]]) -> str:
                 "displayName": str(value.get("displayName") or "").strip() or "会话",
                 "isGroup": bool(value.get("isGroup")),
                 "convDir": conv_dir,
+                **({"messagePath": document_path(layout, conv_dir, "messages.html")} if layout is not None else {}),
                 "avatarPath": avatar_path,
                 "lastTimeText": str(value.get("lastTimeText") or "").strip(),
                 "previewText": str(value.get("previewText") or "").strip(),
@@ -1070,6 +1111,13 @@ class ExportProgress:
     media_missing_references: int = 0
 
 
+def _media_error(exc: Exception, stage: str) -> dict[str, Any]:
+    code = getattr(exc, "winerror", None) or getattr(exc, "errno", None) or getattr(exc, "code", None)
+    return {"stage": stage, "reasonCode": {"read": "READ_FAILED", "write": "WRITE_FAILED"}.get(stage, "UNKNOWN"),
+            "errorCode": str(code if code is not None else type(exc).__name__),
+            "errorText": str(getattr(exc, "strerror", None) or str(exc) or type(exc).__name__)[:500]}
+
+
 @dataclass
 class ExportJob:
     export_id: str
@@ -1088,6 +1136,8 @@ class ExportJob:
     change_manifest: dict[str, Any] = field(default_factory=dict)
     repair_candidates: list[dict[str, Any]] = field(default_factory=list)
     unresolved_media: dict[str, Any] = field(default_factory=dict)
+    media_issues: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    media_targets: dict[str, list[dict[str, Any]]] = field(default_factory=dict, repr=False)
     missing_media_keys: set[tuple[str, str]] = field(default_factory=set, repr=False)
     options: dict[str, Any] = field(default_factory=dict)
     progress: ExportProgress = field(default_factory=ExportProgress)
@@ -1095,30 +1145,82 @@ class ExportJob:
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     content_key: Optional[bytearray] = field(default=None, repr=False)
     voice_cache_generation: Optional[int] = field(default=None, repr=False)
+    journal: Optional[Path] = field(default=None, repr=False)
+    authorization_epoch: Optional[int] = field(default=None, repr=False)
+    pause_requested: bool = field(default=False, repr=False)
+    native_target: Optional[dict[str, Any]] = field(default=None, repr=False)
+    native_receipt: Optional[dict[str, Any]] = field(default=None, repr=False)
+    schedule_run_key: Optional[str] = field(default=None, repr=False)
+    schedule_plan_id: Optional[str] = field(default=None, repr=False)
+    schedule_plan_revision: Optional[int] = field(default=None, repr=False)
+
+    @property
+    def background(self) -> bool:
+        return self.journal is not None
+
+    @property
+    def background_folder(self) -> bool:
+        return self.background and self.options.get("outputMode") == "folder"
+
+    def record_output_failure(self, relative, exc):
+        for row in self.media_targets.get(relative, []):
+            self.media_issues.append({**row, **_media_error(exc, "write")})
+
+    def inherit_media_issues(self, username, pending):
+        for item in pending:
+            for ref in item["references"]:
+                self.media_issues.append({
+                    **ref, "kind": item["kind"], "conversation": username,
+                    "reasonCode": ref.get("reasonCode") or item["reasonCode"] or "UNKNOWN",
+                })
 
     def to_public_dict(self) -> dict[str, Any]:
+        folder_ready = bool(self.status == "done" and self.folder_path) and (
+            native_folder_available(self.native_target, self.native_receipt)
+            if self.background and self.native_target is not None else self.folder_path.is_dir()
+        )
         public_options = {
             key: value
             for key, value in self.options.items()
-            if key not in {"baseline", "missingFiles", "_folderContext", "_folderResourceOwners"}
+            if not key.startswith("_") and key not in {"baseline", "baselineSha256", "missingFiles"}
+            and not (self.background and key == "outputDir")
         }
         return {
             "exportId": self.export_id,
             "account": self.account,
             "status": self.status,
+            "background": self.background,
             "createdAt": int(self.created_at),
             "startedAt": int(self.started_at) if self.started_at else None,
             "finishedAt": int(self.finished_at) if self.finished_at else None,
             "error": self.error or "",
             "warning": self.warning or "",
-            "zipPath": str(self.zip_path) if self.zip_path else "",
+            "zipPath": str(self.zip_path) if self.zip_path and not self.background else "",
+            "fileName": self.options.get("fileName") if self.background else None,
             "zipReady": bool(self.zip_path and self.zip_path.exists()),
-            "folderPath": str(self.folder_path) if self.folder_path else "",
+            "folderPath": str(self.folder_path) if self.folder_path and not (
+                self.background and (not folder_ready or self.options.get("privacyMode"))
+            ) else "",
+            "folderReady": folder_ready,
+            "folderUnavailable": (self.background_folder and self.native_target is not None
+                                  and self.status == "done" and not folder_ready),
             "folderName": str(self.change_manifest.get("folderName") or ""),
             "filesReady": bool(self.staged_files),
             "incremental": self.incremental,
             "repairCandidates": self.repair_candidates,
             "unresolvedMedia": self.unresolved_media,
+            "missingDetailCount": len(self.media_issues),
+            **(
+                {
+                    "schedule": {
+                        "runKey": self.schedule_run_key,
+                        "planId": self.schedule_plan_id,
+                        "planRevision": self.schedule_plan_revision,
+                    }
+                }
+                if self.schedule_run_key
+                else {}
+            ),
             "options": public_options,
             "progress": {
                 "conversationsTotal": self.progress.conversations_total,
@@ -1140,25 +1242,63 @@ class _JobCancelled(Exception):
     pass
 
 
+_QUEUE_OPTIONS = (
+    "scope", "source", "usernames", "format", "startTime", "endTime", "includeHidden",
+    "includeOfficial", "includeMedia", "mediaKinds", "messageTypes", "htmlPageSize", "privacyMode", "fileName",
+)
+_FOLDER_QUEUE_OPTIONS = (
+    "outputMode", "folderName", "baselineSha256", "missingFiles", "resetBaseline", "repairUsernames", "recheckMedia",
+)
+_QUEUE_TERMINAL = {"done", "error", "cancelled"}
+
+
 class ChatExportManager:
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._jobs: dict[str, ExportJob] = {}
+        self._queue_active: set[str] = set()
+        self._queue_threads: set[threading.Thread] = set()
+        self._draining = False
 
-    def list_jobs(self) -> list[ExportJob]:
+    def list_jobs(self, account: Optional[str] = None, *, background: Optional[bool] = None) -> list[ExportJob]:
         with self._lock:
-            return list(self._jobs.values())
+            if background:
+                return self._load_queue_locked(self._queue_account(account))
+            return [job for job in self._jobs.values() if not job.background and (account is None or job.account == account)]
 
-    def get_job(self, export_id: str) -> Optional[ExportJob]:
+    def get_job(self, export_id: str, account: Optional[str] = None, *, background: Optional[bool] = None) -> Optional[ExportJob]:
         with self._lock:
-            return self._jobs.get(export_id)
-
-    def cancel_job(self, export_id: str) -> bool:
-        with self._lock:
+            if account is not None and background is not False:
+                job = next((item for item in self.list_jobs(account, background=True) if item.export_id == export_id), None)
+                if job is not None or background:
+                    return job
             job = self._jobs.get(export_id)
+            return job if job and not job.background and (account is None or job.account == account) else None
+
+    def cancel_job(self, export_id: str, account: Optional[str] = None, *, background: Optional[bool] = None,
+                   authorization_epoch: Optional[int] = None) -> bool:
+        with self._lock:
+            job = self.get_job(export_id, account, background=background)
             if not job:
                 logger.info("chat export cancel requested for missing job export_id=%s", export_id)
                 return False
+            if job.background:
+                if authorization_epoch is not None:
+                    self._require_queue_epoch(authorization_epoch)
+                if job.status not in {"queued", "paused", "running", "pausing"}:
+                    raise ChatExportQueueConflict("当前任务无法取消。")
+                if job.status in {"queued", "paused"}:
+                    finished_at = time.time()
+                    self._save_queue_locked(replace(job, status="cancelled", finished_at=finished_at))
+                    job.status = "cancelled"
+                    job.finished_at = finished_at
+                else:
+                    self._save_queue_locked(replace(job, status="cancelling"))
+                    job.status = "cancelling"
+                    job.pause_requested = False
+                    job.cancel_requested = True
+                    job.cancel_event.set()
+                return True
             job.cancel_requested = True
             job.cancel_event.set()
             logger.info(
@@ -1187,21 +1327,372 @@ class ChatExportManager:
                 logger.info("chat export queued job cancelled export_id=%s", job.export_id)
             return True
 
-    def get_staged_file(self, export_id: str, file_id: str) -> Optional[Path]:
+    @staticmethod
+    def _queue_account(account: Optional[str]) -> Path:
+        if not account:
+            raise ValueError("后台导出需要指定账号。")
+        directory = _resolve_account_dir(account).absolute()
+        if directory.name != account:
+            raise ValueError("后台导出需要使用账号的准确目录名。")
+        return directory
+
+    @staticmethod
+    def _queue_limit_path() -> Path:
+        from .app_paths import get_output_dir
+
+        return get_output_dir() / "exports" / ".chat-export-queue.json"
+
+    def get_queue_concurrency(self) -> int:
+        return queue_concurrency(self._queue_limit_path())
+
+    def set_queue_concurrency(self, value: int, *, authorization_epoch: Optional[int] = None) -> int:
+        if type(value) is not int or not 1 <= value <= 5:
+            raise ValueError("导出并发数必须在 1 到 5 之间。")
         with self._lock:
-            job = self._jobs.get(str(export_id or "").strip())
-            if not job or job.status != "done":
+            if authorization_epoch is not None:
+                self._require_queue_epoch(authorization_epoch)
+            try:
+                self.get_queue_concurrency()
+            except ChatExportQueueSettingsError as exc:
+                if not exc.invalid:
+                    raise
+                logger.warning("Replacing malformed chat export queue settings by explicit request", exc_info=True)
+            write_record(self._queue_limit_path(), {"concurrency": value}, create_parent=True)
+            self._dispatch_locked(value)
+        return value
+
+    @staticmethod
+    def _save_queue_locked(job: ExportJob, *, create: bool = False) -> None:
+        if create:
+            job.journal.parent.mkdir(parents=True, exist_ok=False)
+            if job.background_folder and job.options["baselineSha256"] is not None:
+                write_record(job.journal.with_name("baseline.json"), job.options["baseline"])
+        keys = _QUEUE_OPTIONS + (_FOLDER_QUEUE_OPTIONS if job.background_folder else ())
+        if "directoryLayout" in job.options:
+            keys += ("directoryLayout",)
+        write_record(job.journal, {
+            "version": 1, "id": job.export_id, "account": job.account, "status": job.status,
+            "createdAt": job.created_at, "startedAt": job.started_at, "finishedAt": job.finished_at,
+            "error": job.error, "warning": job.warning,
+            "mediaIssues": job.media_issues, "unresolvedMedia": job.unresolved_media,
+            "repairCandidates": job.repair_candidates,
+            **({"mediaTargets": job.media_targets} if job.status == "awaiting_save" else {}),
+            "options": {key: job.options[key] for key in keys},
+            **({"nativeTarget": job.native_target} if job.native_target is not None else {}),
+            **({"nativeReceipt": job.native_receipt, "incremental": job.incremental} if job.native_receipt is not None else {}),
+            **(
+                {
+                    "schedule": {
+                        "runKey": job.schedule_run_key,
+                        "planId": job.schedule_plan_id,
+                        "planRevision": job.schedule_plan_revision,
+                    }
+                }
+                if job.schedule_run_key
+                else {}
+            ),
+            **({"changeManifest": job.change_manifest} if job.background_folder and job.native_target is None
+               and job.status in {"awaiting_save", "done"} else {}),
+        })
+
+    def _load_queue_locked(self, account_dir: Path) -> list[ExportJob]:
+        jobs = []
+        lease = begin_account_work(account_dir)
+        try:
+            for job_dir, record in job_records(account_dir):
+                existing = self._jobs.get(job_dir.name)
+                journal = job_dir / "job.json"
+                if existing is not None and existing.journal == journal:
+                    jobs.append(existing)
+                    continue
+                status = record["status"]
+                options = record["options"]
+                folder = options.get("outputMode") == "folder"
+                native_target = record.get("nativeTarget")
+                if native_target is not None and (not folder or not isinstance(native_target, dict)):
+                    raise ValueError(f"Invalid native incremental destination record: {journal}")
+                valid_states = _QUEUE_TERMINAL | {"queued", "running", "pausing", "paused", "cancelling"}
+                valid_keys = set(_QUEUE_OPTIONS + (_FOLDER_QUEUE_OPTIONS if folder else ()))
+                if "directoryLayout" in options and options["directoryLayout"] in DIRECTORY_LAYOUTS:
+                    valid_keys.add("directoryLayout")
+                if status not in valid_states | ({"awaiting_save"} if folder and native_target is None else {"finalizing"}) or set(options) != valid_keys:
+                    raise ValueError(f"Invalid chat export job options or state: {journal}")
+                schedule_meta = record.get("schedule")
+                if schedule_meta is not None:
+                    if (
+                        not isinstance(schedule_meta, dict)
+                        or not isinstance(schedule_meta.get("runKey"), str)
+                        or not schedule_meta["runKey"].strip()
+                    ):
+                        raise ValueError(f"Invalid scheduled export metadata: {journal}")
+                job = ExportJob(export_id=job_dir.name, account=account_dir.name, journal=journal,
+                                status=status, options=options, created_at=record["createdAt"],
+                                started_at=record["startedAt"], finished_at=record["finishedAt"],
+                                error=record["error"], warning=record["warning"], native_target=native_target,
+                                media_issues=record.get("mediaIssues", []), media_targets=record.get("mediaTargets", {}),
+                                unresolved_media=record.get("unresolvedMedia", {}), repair_candidates=record.get("repairCandidates", []),
+                                native_receipt=record.get("nativeReceipt"), incremental=record.get("incremental", {}),
+                                schedule_run_key=schedule_meta["runKey"] if schedule_meta else None,
+                                schedule_plan_id=schedule_meta.get("planId") if schedule_meta else None,
+                                schedule_plan_revision=schedule_meta.get("planRevision") if schedule_meta else None)
+                artifact = result_path(job_dir)
+                if status in {"queued", "running", "pausing", "cancelling", "finalizing"}:
+                    (job_dir / "result.part").unlink(missing_ok=True)
+                    if folder and status != "finalizing":
+                        clear_stage(job_dir)
+                    if status == "finalizing":
+                        try:
+                            if native_target is not None:
+                                job.folder_path = verify_native_receipt(native_target, job.native_receipt)
+                            else:
+                                with zipfile.ZipFile(artifact) as archive:
+                                    validate_zip_checksums(archive)
+                                    if json.loads(archive.read("manifest.json"))["exportId"] != job.export_id:
+                                        raise ArchiveChecksumError("Archive is attributed to a different job.")
+                        except (OSError, zipfile.BadZipFile, ValueError, KeyError, TypeError, SnapshotRegistryError, ChatExportQueueConflict) as exc:
+                            job.status = "error"
+                            job.error = f"后台任务在提交时中断，未能验证成品：{exc}"
+                        else:
+                            job.status = "done"
+                        job.finished_at = time.time()
+                    elif status == "cancelling":
+                        job.status = "cancelled"
+                        job.finished_at = time.time()
+                    else:
+                        job.status = "paused"
+                        job.error = ""
+                    self._save_queue_locked(job)
+                if native_target is not None and job.status == "done":
+                    job.folder_path = Path(native_target["target"])
+                    clear_stage(job_dir)
+                elif folder and job.status in {"awaiting_save", "done"}:
+                    job.change_manifest = record["changeManifest"]
+                    job.incremental = job.change_manifest["stats"]
+                    if not is_sha256(job.change_manifest["resultBaselineSha256"]):
+                        raise ValueError(f"Invalid background incremental completion receipt: {journal}")
+                    if job.status == "awaiting_save":
+                        job.staging_dir = stage_path(job_dir)
+                        job.staged_files = staged_file_paths(job_dir, job.change_manifest, STATE_FILE_NAME)
+                    else:
+                        clear_stage(job_dir)
+                elif job.status == "done":
+                    job.zip_path = artifact
+                self._jobs[job.export_id] = job
+                jobs.append(job)
+        finally:
+            lease.release()
+        return jobs
+
+    def pause_job(self, export_id: str, *, account: str, authorization_epoch: Optional[int] = None) -> bool:
+        with self._lock:
+            job = self.get_job(export_id, account, background=True)
+            if job is None:
+                return False
+            if authorization_epoch is not None:
+                self._require_queue_epoch(authorization_epoch)
+            if job.status not in {"queued", "running"} or job.cancel_requested:
+                raise ChatExportQueueConflict("当前任务无法暂停。")
+            status = "paused" if job.status == "queued" else "pausing"
+            self._save_queue_locked(replace(job, status=status))
+            job.status = status
+            if status == "pausing":
+                job.pause_requested = True
+                job.cancel_requested = True
+                job.cancel_event.set()
+            return True
+
+    @staticmethod
+    def _require_queue_epoch(epoch: Optional[int]) -> None:
+        if epoch is None or not get_credential_vault().request_epoch_is_current(epoch):
+            raise ChatExportQueueConflict("应用锁已变更，请解锁后重新操作。")
+
+    def resume_job(self, export_id: str, *, account: str, authorization_epoch: int) -> bool:
+        with self._lock:
+            self._require_queue_epoch(authorization_epoch)
+            job = self.get_job(export_id, account, background=True)
+            if job is None:
+                return False
+            if self._draining or job.status != "paused" or job.export_id in self._queue_active:
+                raise ChatExportQueueConflict("当前任务无法恢复。")
+            if job.options["format"] == "weclone_csv":
+                validate_chat_export_format(
+                    "weclone_csv", "folder" if job.background_folder else "zip",
+                    allow_process_key_extract=False, directory_layout=job.options.get("directoryLayout"),
+                )
+            concurrency = self.get_queue_concurrency()
+            # A failed journal write must not make this job eligible for a later dispatch.
+            self._save_queue_locked(replace(job, status="queued", error=""))
+            job.status = "queued"
+            job.error = ""
+            job.cancel_requested = job.pause_requested = False
+            job.cancel_event.clear()
+            job.authorization_epoch = authorization_epoch
+            self._dispatch_locked(concurrency)
+            return True
+
+    def _dispatch_locked(self, concurrency: int) -> None:
+        if self._draining:
+            return
+        available = concurrency - len(self._queue_active)
+        if available <= 0:
+            return
+        for job in self._jobs.values():
+            if not job.background or job.status != "queued":
+                continue
+            try:
+                if not job.journal.is_file():
+                    job.status = "cancelled"
+                    continue
+                try:
+                    self._require_queue_epoch(job.authorization_epoch)
+                except ChatExportQueueConflict:
+                    try:
+                        self._save_queue_locked(replace(job, status="paused"))
+                    except (OSError, SnapshotRegistryError):
+                        logger.exception("Cannot record pause for a background chat export whose authorization expired: %s", job.export_id)
+                    else:
+                        job.status = "paused"
+                    continue
+                account_dir = self._queue_account(job.account)
+                if queue_root(account_dir) != job.journal.parent.parent:
+                    raise ChatExportQueueConflict("任务原有的账号存储位置已变更。")
+                job.status = "running"
+                job.started_at = time.time()
+                job.progress = ExportProgress()
+                job.missing_media_keys.clear()
+                job.media_issues.clear()
+                job.media_targets.clear()
+                job.options.pop("_folderResourceOwners", None)
+                job.options.pop("_folderMediaLinks", None)
+                self._save_queue_locked(job)
+                worker = Context().run(start_snapshot_thread, account_dir, self._run_queued,
+                                       args=(job, account_dir), name=f"chat-export-background-{job.export_id}")
+            except Exception as exc:
+                logger.exception("Background chat export could not start: %s", job.export_id)
+                job.status = "error"
+                job.error = str(exc)
+                job.finished_at = time.time()
+                try:
+                    if job.journal.is_file():
+                        self._save_queue_locked(job)
+                except (OSError, SnapshotRegistryError):
+                    logger.exception("Cannot record background chat export startup failure: %s", job.export_id)
+                continue
+            self._queue_active.add(job.export_id)
+            self._queue_threads = {thread for thread in self._queue_threads if thread.is_alive()}
+            self._queue_threads.add(worker)
+            available -= 1
+            if available <= 0:
+                break
+
+    def _run_queued(self, job: ExportJob, account_dir: Path) -> None:
+        try:
+            with self._lock:
+                if not job.journal.is_file():
+                    job.status = "cancelled"
+                    return
+            self._run_job_safe(job, account_dir)
+            with self._lock:
+                if job.status != "awaiting_save":
+                    self._save_queue_locked(job)
+                if job.status == "done" and job.native_target is not None:
+                    clear_stage(job.journal.parent)
+                    job.staged_files = {}
+                    job.staging_dir = None
+        finally:
+            with self._lock:
+                self._queue_active.remove(job.export_id)
+                if not self._draining:
+                    try:
+                        concurrency = self.get_queue_concurrency()
+                    except ChatExportQueueSettingsError:
+                        logger.exception("Background chat export dispatch stopped: cannot read valid queue settings")
+                    else:
+                        self._dispatch_locked(concurrency)
+
+    def shutdown_queue(self) -> None:
+        running = ()
+        try:
+            with self._lock:
+                self._draining = True
+                running = tuple(self._queue_threads)
+                pending = []
+                for job in self._jobs.values():
+                    if not job.background:
+                        continue
+                    if job.status == "queued":
+                        job.status = "paused"
+                        pending.append(job)
+                    elif job.status == "running" and not job.cancel_requested:
+                        job.pause_requested = True
+                        job.cancel_requested = True
+                        job.cancel_event.set()
+                for job in pending:
+                    if job.journal.is_file():
+                        self._save_queue_locked(job)
+        finally:
+            for thread in running:
+                thread.join()
+
+    def find_job_by_schedule_run_key(self, account: str, run_key: str) -> Optional[ExportJob]:
+        key = str(run_key or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            for job in self.list_jobs(account=account, background=True):
+                if job.schedule_run_key == key:
+                    return job
+        return None
+
+    def open_queue(self) -> None:
+        with self._lock:
+            self._draining = False
+
+    def get_staged_file(self, export_id: str, file_id: str, *, account: Optional[str] = None) -> Optional[Path]:
+        with self._lock:
+            job = self.get_job(export_id, account)
+            if not job or job.status != ("awaiting_save" if job.background_folder else "done"):
                 return None
             path = job.staged_files.get(str(file_id or "").strip())
+            if path is not None and job.background_folder:
+                _check_ancestors(path)
         if path is None or not path.is_file():
             return None
         return path
 
-    def commit_staged_files(self, export_id: str) -> bool:
+    def commit_staged_files(self, export_id: str, *, account: Optional[str] = None, state_sha256: Optional[str] = None,
+                            authorization_epoch: Optional[int] = None) -> bool:
         with self._lock:
-            job = self._jobs.get(str(export_id or "").strip())
-            if not job:
+            job = self.get_job(export_id, account)
+            if not job or (job.background and (not job.background_folder or job.native_target is not None)):
                 return False
+            if job.background_folder:
+                self._require_queue_epoch(authorization_epoch)
+                if job.status not in {"awaiting_save", "done"}:
+                    raise ChatExportQueueConflict("增量目录还没有可保存的文件。")
+                if state_sha256 != job.change_manifest["resultBaselineSha256"]:
+                    raise ChatExportQueueConflict("增量目录未读回本任务的基线。")
+                lease = begin_account_work(self._queue_account(account))
+                try:
+                    if job.status != "done":
+                        previous = job.change_manifest
+                        job.change_manifest = {key: previous[key] for key in ("folderName", "resultBaselineSha256", "stats")}
+                        job.status, job.finished_at = "done", time.time()
+                        try:
+                            if not get_credential_vault().run_if_request_epoch_current(
+                                authorization_epoch, lambda: self._save_queue_locked(job),
+                            ):
+                                raise ChatExportQueueConflict("应用锁已变更，请解锁后重新操作。")
+                        except Exception:
+                            job.change_manifest = previous
+                            job.status, job.finished_at = "awaiting_save", None
+                            raise
+                    job.staged_files = {}
+                    job.staging_dir = None
+                    clear_stage(job.journal.parent)
+                finally:
+                    lease.release()
+                return True
             staging_dir = job.staging_dir
             job.staged_files = {}
             job.staging_dir = None
@@ -1243,17 +1734,40 @@ class ChatExportManager:
         reset_baseline: bool = False,
         repair_usernames: Optional[list[str]] = None,
         recheck_media: bool = False,
+        background: bool = False,
+        authorization_epoch: Optional[int] = None,
+        baseline_sha256: Optional[str] = None,
+        directory_layout: DirectoryLayout | None = None,
+        schedule_run_key: Optional[str] = None,
+        schedule_plan_id: Optional[str] = None,
+        schedule_plan_revision: Optional[int] = None,
     ) -> ExportJob:
         if bool(encrypt) != (content_key is not None):
             raise ValueError("encrypted chat export requires one validated content key")
         output_mode_norm: ExportOutputMode = "folder" if str(output_mode or "zip") == "folder" else "zip"
+        validate_chat_export_format(export_format, output_mode_norm, allow_process_key_extract=allow_process_key_extract,
+                                    directory_layout=directory_layout)
+        if directory_layout is not None and directory_layout not in DIRECTORY_LAYOUTS:
+            raise ValueError("未知聊天导出目录布局。")
         if output_mode_norm == "folder" and bool(encrypt):
             raise ValueError("增量目录不支持整包加密，请使用 ZIP 全量导出。")
-        account_dir = _resolve_account_dir(account)
+        native_folder = output_mode_norm == "folder" and bool(str(output_dir or "").strip())
+        if background and ((output_dir and not native_folder) or encrypt or transcribe_voice
+                           or allow_process_key_extract or download_remote_media):
+            raise ValueError("后台任务只使用本地数据；仅原生增量目录可以指定本地输出路径。")
+        if background and native_folder and (baseline is not None or baseline_sha256 is not None or missing_files or reset_baseline):
+            raise ValueError("桌面后台增量任务只读取原目录的基线；重置请使用即时更新。")
+        if background and output_mode_norm == "folder" and not native_folder:
+            if baseline is None and baseline_sha256 is not None or baseline is not None and (not baseline or not is_sha256(baseline_sha256)):
+                raise ValueError("后台增量任务必须提供原始基线及其 SHA-256，首次导出不需要基线。")
+        if background:
+            self._require_queue_epoch(authorization_epoch)
+        account_dir = self._queue_account(account) if background else _resolve_account_dir(account)
         source_requested = normalize_data_source(source, default="auto")
         source_norm = source_requested
         export_id = uuid.uuid4().hex[:12]
 
+        preview_folder_context = None
         if output_mode_norm == "folder":
             normalized_message_types = [
                 str(value or "").strip()
@@ -1288,10 +1802,11 @@ class ChatExportManager:
                 html_page_size=preview_html_page_size,
                 privacy_mode=bool(privacy_mode),
                 transcribe_voice=bool(transcribe_voice) and not bool(privacy_mode),
+                directory_layout=directory_layout,
             )
             preview_folder_context = prepare_folder_context(
                 account=account_dir.name,
-                exports_root=_resolve_export_output_dir(account_dir, output_dir),
+                exports_root=Path(str(output_dir).strip()).expanduser() if native_folder else _resolve_export_output_dir(account_dir, None),
                 requested_folder_name=str(folder_name or ""),
                 config=preview_config,
                 privacy_mode=bool(privacy_mode),
@@ -1320,6 +1835,8 @@ class ChatExportManager:
                         "重置基线需要选择该目录内的全部既有会话；无法补齐时请改用新目录。",
                     )
 
+        if preview_folder_context is not None:
+            directory_layout = preview_folder_context.config.get("directoryLayout")
         voice_cache_generation = (
             capture_voice_transcript_cache_generation()
             if bool(transcribe_voice) and not bool(privacy_mode)
@@ -1349,6 +1866,7 @@ class ChatExportManager:
                 "fileName": str(file_name or "").strip(),
                 "encrypted": bool(encrypt),
                 "transcribeVoice": bool(transcribe_voice),
+                **({"directoryLayout": directory_layout} if directory_layout is not None else {}),
                 **(
                     {
                         "outputMode": "folder",
@@ -1373,7 +1891,36 @@ class ChatExportManager:
             },
             content_key=content_key,
             voice_cache_generation=voice_cache_generation,
+            native_target=preview_folder_context.native_target if native_folder else None,
+            schedule_run_key=str(schedule_run_key).strip() if schedule_run_key else None,
+            schedule_plan_id=str(schedule_plan_id).strip() if schedule_plan_id else None,
+            schedule_plan_revision=int(schedule_plan_revision) if schedule_plan_revision is not None else None,
         )
+
+        if background:
+            lease = begin_account_work(account_dir)
+            try:
+                with self._lock:
+                    self._require_queue_epoch(authorization_epoch)
+                    if self._draining:
+                        raise ChatExportQueueConflict("后台导出正在停止。")
+                    concurrency = self.get_queue_concurrency()
+                    job.journal = queue_root(account_dir) / export_id / "job.json"
+                    job.authorization_epoch = authorization_epoch
+                    if job.background_folder:
+                        job.options["baselineSha256"] = baseline_sha256
+                    else:
+                        job.options["fileName"] = _safe_name(job.options["fileName"], max_len=120) or f"wechat_chat_export_{export_id}.zip"
+                        if not job.options["fileName"].lower().endswith(".zip"):
+                            job.options["fileName"] += ".zip"
+                    self._save_queue_locked(job, create=True)
+                    if job.background_folder:
+                        job.options.pop("baseline", None)
+                    self._jobs[export_id] = job
+                    self._dispatch_locked(concurrency)
+            finally:
+                lease.release()
+            return job
 
         voice_activity_key = ""
         if bool(transcribe_voice) and not bool(privacy_mode):
@@ -1388,17 +1935,6 @@ class ChatExportManager:
 
         with self._lock:
             self._jobs[export_id] = job
-
-        logger.info(
-            "chat export job created %s",
-            _safe_json_dumps(
-                {
-                    "exportId": job.export_id,
-                    "account": account_dir.name,
-                    "options": job.options,
-                }
-            ),
-        )
 
         try:
             start_snapshot_thread(account_dir, self._run_job_safe, args=(job, account_dir),
@@ -1419,11 +1955,13 @@ class ChatExportManager:
         job: ExportJob,
         account_dir: Path,
         *,
-        report_outcome: bool = True,
         voice_activity_key: Optional[str] = None,
     ) -> None:
-        outcome: str | None = None
         try:
+            if job.background:
+                _raise_if_job_cancelled(job, "before_start")
+            if job.background_folder and job.options["baselineSha256"] is not None:
+                job.options["baseline"] = read_baseline_input(job.journal.parent)
             if voice_activity_key is None and bool((job.options or {}).get("transcribeVoice")) and not bool(
                 (job.options or {}).get("privacyMode")
             ):
@@ -1438,19 +1976,34 @@ class ChatExportManager:
             if bool((job.options or {}).get("transcribeVoice")) and job.voice_cache_generation is None:
                 job.voice_cache_generation = capture_voice_transcript_cache_generation()
             self._run_job(job, account_dir)
-            if job.status == "done":
-                outcome = "export_completed"
+        except _JobCancelled:
+            self._mark_job_stopped(job)
         except Exception as e:
-            logger.exception(f"export job failed: {job.export_id}: {e}")
+            logger.error(
+                "chat export failed export_id=%s error_type=%s error_code=%s origin=%s",
+                job.export_id,
+                type(e).__name__,
+                getattr(e, "code", "") or "-",
+                _extract_safe_failure_origin(e),
+            )
             with self._lock:
                 job.status = "error"
                 job.error = str(e)
                 job.finished_at = time.time()
-            outcome = "export_failed"
         finally:
+            if job.background_folder:
+                job.options.pop("baseline", None)
             release_voice_model_activity(voice_activity_key or "")
             erase_export_content_key(job.content_key)
             job.content_key = None
+
+    def _mark_job_stopped(self, job: ExportJob) -> None:
+        with self._lock:
+            paused = job.background and job.status != "cancelling" and (
+                job.pause_requested or not get_credential_vault().request_epoch_is_current(job.authorization_epoch)
+            )
+            job.status = "paused" if paused else "cancelled"
+            job.finished_at = None if paused else time.time()
 
     def run_prepared_archive(
         self,
@@ -1507,7 +2060,7 @@ class ChatExportManager:
             content_key=content_key,
         )
         capture_snapshot_work(Path(account_dir)).run(
-            self._run_job_safe, job, Path(account_dir), report_outcome=False
+            self._run_job_safe, job, Path(account_dir)
         )
         return job
 
@@ -1519,9 +2072,10 @@ class ChatExportManager:
         with self._lock:
             if job.status == "cancelled":
                 return
-            job.status = "running"
-            job.started_at = time.time()
-            job.error = ""
+            if not job.background:
+                job.status = "running"
+                job.started_at = time.time()
+                job.error = ""
 
         _trace_id, trace = create_perf_trace(
             logger,
@@ -1558,16 +2112,17 @@ class ChatExportManager:
 
         scope: ExportScope = str(opts.get("scope") or "selected")  # type: ignore[assignment]
         export_format_raw = str(opts.get("format") or "json").strip() or "json"
-        if export_format_raw not in {"json", "txt", "html", "excel"}:
-            raise ValueError(f"Unsupported export format: {export_format_raw}")
         export_format: ExportFormat = export_format_raw  # type: ignore[assignment]
         output_mode: ExportOutputMode = "folder" if str(opts.get("outputMode") or "zip") == "folder" else "zip"
+        layout = opts.get("directoryLayout")
+        allow_process_key_extract = bool(opts.get("allowProcessKeyExtract"))
+        validate_chat_export_format(export_format, output_mode, allow_process_key_extract=allow_process_key_extract,
+                                    directory_layout=layout)
         if output_mode == "folder" and job.content_key is not None:
             raise ValueError("增量目录不支持整包加密，请使用 ZIP 全量导出。")
         include_hidden = bool(opts.get("includeHidden"))
         include_official = bool(opts.get("includeOfficial"))
         include_media = bool(opts.get("includeMedia"))
-        allow_process_key_extract = bool(opts.get("allowProcessKeyExtract"))
         download_remote_media = bool(opts.get("downloadRemoteMedia"))
         privacy_mode = bool(opts.get("privacyMode"))
         transcribe_voice = bool(opts.get("transcribeVoice")) and not privacy_mode
@@ -1603,6 +2158,14 @@ class ChatExportManager:
             selected_render_types=want_types,
             privacy_mode=privacy_mode,
         )
+        if include_media and (("video" in media_kinds) or ("voice" in media_kinds)):
+            ffmpeg_status = resolve_ffmpeg_status()
+            if ffmpeg_status.source != "none" and not ffmpeg_status.ok:
+                raise FfmpegUnavailableError(
+                    f"导出前 FFmpeg 自检失败：{ffmpeg_status.error}",
+                    code=ffmpeg_status.code,
+                    executable=ffmpeg_status.executable,
+                )
 
         local_types = None
         estimate_local_types = None
@@ -1649,8 +2212,31 @@ class ChatExportManager:
         if not target_usernames:
             raise ValueError("No target conversations to export.")
 
+        weclone_directories = {}
+        if export_format == "weclone_csv" and not privacy_mode:
+            used_names: set[str] = set()
+            for username in target_usernames:
+                try:
+                    if "/" in username or len(username) > 100:
+                        raise ArchiveChecksumError("Conversation ID is not a portable directory name")
+                    directory = _portable_archive_path(username)
+                except ArchiveChecksumError:
+                    directory = f"chat-{uuid.uuid5(uuid.NAMESPACE_DNS, username).hex}"
+                if directory.casefold() in used_names:
+                    raise ValueError("WeClone 会话目录名冲突，请分别导出这些会话。")
+                used_names.add(directory.casefold())
+                weclone_directories[username] = directory
+
         phase_started = time.perf_counter()
-        exports_root = _resolve_export_output_dir(account_dir, opts.get("outputDir"))
+        if job.native_target is not None:
+            verify_native_input(job.native_target)
+        native_selected = (
+            Path(job.native_target["selected"]) if job.native_target is not None else
+            Path(str(opts["outputDir"])).expanduser() if output_mode == "folder" and opts.get("outputDir") else None
+        )
+        exports_root = job.journal.parent if job.background else _resolve_export_output_dir(
+            account_dir, None if native_selected is not None else opts.get("outputDir"),
+        )
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         _safe_trace(trace, "output_dir_resolved", durationMs=_elapsed_ms(phase_started), outputDir=str(exports_root))
 
@@ -1668,18 +2254,26 @@ class ChatExportManager:
                 html_page_size=html_page_size,
                 privacy_mode=privacy_mode,
                 transcribe_voice=transcribe_voice,
+                directory_layout=layout,
             )
             folder_context = prepare_folder_context(
                 account=account_dir.name,
-                exports_root=exports_root,
+                exports_root=native_selected if native_selected is not None else exports_root,
                 requested_folder_name=str(opts.get("folderName") or ""),
                 config=incremental_config,
                 privacy_mode=privacy_mode,
-                desktop_output=bool(str(opts.get("outputDir") or "").strip()),
+                desktop_output=native_selected is not None,
                 supplied_baseline=opts.get("baseline") if isinstance(opts.get("baseline"), dict) else {},
                 missing_files=list(opts.get("missingFiles") or []),
                 reset_baseline=bool(opts.get("resetBaseline")),
             )
+            if job.native_target is not None:
+                if (
+                    folder_context.native_target["target"] != job.native_target["target"]
+                    or folder_context.native_target["previousBaselineSha256"] != job.native_target["previousBaselineSha256"]
+                ):
+                    raise ChatExportQueueConflict("增量目录基线已变更；请重新选择并发起任务。")
+                folder_context.native_target = job.native_target
             preferred_missing_owner_keys = {
                 incremental_conversation_key(salt=folder_context.salt, username=username)
                 for username in target_usernames
@@ -1776,8 +2370,12 @@ class ChatExportManager:
             if not base_name.lower().endswith(".zip"):
                 base_name += ".zip"
 
-        final_zip = (exports_root / base_name).resolve()
-        tmp_zip = (exports_root / f".{base_name}.{job.export_id}.part").resolve()
+        if job.background:
+            final_zip = result_path(exports_root)
+            tmp_zip = exports_root / "result.part"
+        else:
+            final_zip = (exports_root / base_name).resolve()
+            tmp_zip = (exports_root / f".{base_name}.{job.export_id}.part").resolve()
         _safe_trace(trace, "zip_paths_prepared", finalZip=str(final_zip), tmpZip=str(tmp_zip))
 
         contact_db_path = resolve_account_database_dir(account_dir) / "contact.db"
@@ -1873,20 +2471,16 @@ class ChatExportManager:
                 avatar_username = str(prepared.get("avatarUsername") or "").strip()
                 messages = prepared.get("messages") if isinstance(prepared.get("messages"), list) else []
                 return display_name, bool(prepared.get("isGroup")), avatar_username, messages
-            row = contact_row_cache.get(username)
             return resolve_display_name(username), bool(username.endswith("@chatroom")), username, None
 
-        def conversation_directory(
-            idx: int,
-            username: str,
-            display_name: str,
-            is_group: bool,
-        ) -> tuple[str, str]:
+        def conversation_directory(idx: int, username: str, display_name: str) -> tuple[str, str]:
             if folder_context is None:
-                return (
-                    _conversation_dir_name(idx, display_name, username, is_group, privacy_mode),
-                    "",
-                )
+                # A stable hash of a contact ID would link separate private archives.
+                if privacy_mode:
+                    return f"chat_{idx:04d}", ""
+                if export_format == "weclone_csv":
+                    return weclone_directories[username], ""
+                return _conversation_dir_name(idx, display_name, username), ""
             key = incremental_conversation_key(salt=folder_context.salt, username=username)
             folder_context.selected_keys.add(key)
             directory = allocate_conversation_directory(
@@ -1939,7 +2533,7 @@ class ChatExportManager:
         if folder_context is None:
             ensure_media_index()
 
-        media_written: dict[str, str] = {}
+        shared_media_written: dict[str, str] = {}
         avatar_written: dict[str, str] = {}
         report: dict[str, Any] = {
             "schemaVersion": 1,
@@ -1960,12 +2554,13 @@ class ChatExportManager:
         _safe_trace(trace, "progress_initialized", conversationCount=len(target_usernames))
 
         encrypted_output_path: Optional[Path] = None
+        owns_part = not job.background
         try:
             if allow_process_key_extract and include_media and "image" in media_kinds:
                 key_source = prepare_export_image_keys(account_dir, cancel_event=job.cancel_event)
                 _safe_trace(trace, "image_keys_ready", source=key_source)
                 _raise_if_job_cancelled(job, "image_keys_ready", trace)
-            if tmp_zip.exists():
+            if not job.background and tmp_zip.exists():
                 try:
                     tmp_zip.unlink()
                 except Exception:
@@ -1973,7 +2568,9 @@ class ChatExportManager:
 
             phase_started = time.perf_counter()
             _safe_trace(trace, "zip_open_start", tmpZip=str(tmp_zip))
-            with zipfile.ZipFile(tmp_zip, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            with zipfile.ZipFile(tmp_zip, mode="x" if job.background else "w",
+                                 compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                owns_part = True
                 _safe_trace(trace, "zip_opened", durationMs=_elapsed_ms(phase_started))
                 # Keep the indexes keyed by conversation directory while the
                 # export is running.  Folder exports replace existing entries
@@ -1987,7 +2584,7 @@ class ChatExportManager:
                 self_avatar_path = ""
                 session_items_by_conv_dir: dict[str, dict[str, Any]] = {}
                 session_items: list[dict[str, Any]] = []
-                if folder_context is not None:
+                if folder_context is not None and not folder_context.reset_baseline:
                     old_conversations = (
                         folder_context.old_state.get("conversations")
                         if isinstance(folder_context.old_state.get("conversations"), dict)
@@ -2027,8 +2624,7 @@ class ChatExportManager:
                             item = {"convDir": old_directory, "meta": dict(old_meta)}
                             _replace_ordered_export_index_item(html_index_by_conv_dir, item)
                             _replace_ordered_export_index_item(excel_index_by_conv_dir, item)
-                    session_items = list(session_items_by_conv_dir.values())
-                remote_written: dict[str, str] = {}
+                shared_remote_written: dict[str, str] = {}
                 remote_download_enabled = bool(download_remote_media) and (export_format == "html") and include_media and (not privacy_mode)
                 if export_format == "html":
                     phase_started = time.perf_counter()
@@ -2135,49 +2731,6 @@ class ChatExportManager:
                                         except Exception:
                                             continue
                                 last_ts_by_username[username] = last_timestamp
-                        else:
-                            try:
-                                preview_by_username = _load_latest_message_previews(account_dir, target_usernames)
-                            except Exception:
-                                preview_by_username = {}
-
-                        session_db_path = resolve_account_database_dir(account_dir) / "session.db"
-                        if (session_db_path.exists()):
-                            sconn = sqlite3.connect(str(session_db_path))
-                            sconn.row_factory = sqlite3.Row
-                            try:
-                                uniq = list(dict.fromkeys([u for u in target_usernames if u]))
-                                chunk_size = 900
-                                for i in range(0, len(uniq), chunk_size):
-                                    chunk = uniq[i : i + chunk_size]
-                                    placeholders = ",".join(["?"] * len(chunk))
-                                    try:
-                                        rows = sconn.execute(
-                                            f"SELECT username, sort_timestamp, last_timestamp FROM SessionTable WHERE username IN ({placeholders})",
-                                            chunk,
-                                        ).fetchall()
-                                        for r in rows:
-                                            u = str(r["username"] or "").strip()
-                                            if not u:
-                                                continue
-                                            ts = int(r["sort_timestamp"] or 0)
-                                            if ts <= 0:
-                                                ts = int(r["last_timestamp"] or 0)
-                                            last_ts_by_username[u] = int(ts or 0)
-                                    except sqlite3.OperationalError:
-                                        rows = sconn.execute(
-                                            f"SELECT username, last_timestamp FROM SessionTable WHERE username IN ({placeholders})",
-                                            chunk,
-                                        ).fetchall()
-                                        for r in rows:
-                                            u = str(r["username"] or "").strip()
-                                            if not u:
-                                                continue
-                                            last_ts_by_username[u] = int(r["last_timestamp"] or 0)
-                            except Exception:
-                                last_ts_by_username = {}
-                            finally:
-                                sconn.close()
                         _safe_trace(
                             trace,
                             "html_session_metadata_loaded",
@@ -2195,12 +2748,7 @@ class ChatExportManager:
                         prepared_name, prepared_is_group, conv_avatar_username, _prepared_messages = conversation_meta(conv_username)
                         conv_name = prepared_name if not privacy_mode else _pick_display_name(conv_row, conv_username)
                         conv_is_group = prepared_is_group
-                        conv_part, conv_key = conversation_directory(
-                            idx,
-                            conv_username,
-                            conv_name,
-                            conv_is_group,
-                        )
+                        conv_part, conv_key = conversation_directory(idx, conv_username, conv_name)
                         conv_dir = f"conversations/{conv_part}"
 
                         conv_avatar_path = ""
@@ -2225,16 +2773,13 @@ class ChatExportManager:
                             session_items_by_conv_dir,
                             session_value,
                         )
-                    session_items = list(session_items_by_conv_dir.values())
+                    # Keep message previews in the shared catalog, not duplicated inside every incremental page.
+                    session_items = [dict(item, previewText="", lastTimeText="") for item in session_items_by_conv_dir.values()]
                     _safe_trace(
                         trace,
                         "html_session_index_built",
                         durationMs=_elapsed_ms(phase_started),
                         sessionItems=len(session_items),
-                    )
-                    zf.writestr(
-                        "assets/chat-sessions.js",
-                        _html_export_folder_sessions_js(session_items),
                     )
 
                 for idx, conv_username in enumerate(target_usernames, start=1):
@@ -2246,13 +2791,11 @@ class ChatExportManager:
                     conv_name = prepared_name if not privacy_mode else _pick_display_name(conv_row, conv_username)
                     conv_is_group = prepared_is_group
 
-                    conv_part, conv_key = conversation_directory(
-                        idx,
-                        conv_username,
-                        conv_name,
-                        conv_is_group,
-                    )
+                    conv_part, conv_key = conversation_directory(idx, conv_username, conv_name)
                     conv_dir = f"conversations/{conv_part}"
+                    scoped_media = layout in {"root-by-conversation", "by-conversation"}
+                    media_written = {} if scoped_media else shared_media_written
+                    remote_written = {} if scoped_media else shared_remote_written
 
                     with self._lock:
                         job.progress.current_conversation_index = idx
@@ -2365,7 +2908,7 @@ class ChatExportManager:
                             for path in (incremental_old.get("managedFiles") or [])
                         )
                         append_html_path = (
-                            folder_context.target_root / Path(*f"{conv_dir}/messages.html".split("/"))
+                            folder_context.target_root / document_path(layout, conv_dir, "messages.html")
                             if folder_context.target_root is not None
                             else None
                         )
@@ -2586,12 +3129,16 @@ class ChatExportManager:
                                     "newMessageCount": int(incremental_probe.get("newMessageCount") or 0),
                                 }
                             )
+                        if not incremental_should_render or incremental_append_mode:
+                            job.inherit_media_issues(conv_username, pending_media)
                         if incremental_old and not incremental_should_render:
                             reused_count = int(incremental_old.get("messageCount") or 0)
                             reused_state = dict(incremental_old)
                             reused_state["rendered"] = False
                             reused_state["newMessageCount"] = 0
                             folder_context.current_conversations[conv_key] = reused_state
+                            if export_format == "html" and reused_state.get("session"):
+                                session_items_by_conv_dir[conv_dir] = reused_state["session"]
                             with self._lock:
                                 reused_progress = (
                                     0 if incremental_probe.get("appendProbe") else reused_count
@@ -2612,6 +3159,11 @@ class ChatExportManager:
 
                     if folder_context is not None:
                         ensure_media_index()
+                        if opts.get("recheckMedia") and not history_changed and not folder_context.reset_baseline:
+                            for key, path in incremental_old.get("mediaLinks", {}).items():
+                                previous = folder_context.old_state["files"][path]
+                                if path not in folder_context.missing_files and conv_key in previous.get("owners", []):
+                                    media_written[key] = path
                     conv_avatar_path = ""
                     if not privacy_mode and conv_avatar_username:
                         phase_started = time.perf_counter()
@@ -2703,6 +3255,7 @@ class ChatExportManager:
                             conv_is_group=conv_is_group,
                             self_avatar_path=self_avatar_path,
                             session_items=session_items,
+                            preview_session=None if privacy_mode or has_prepared_conversations else session_items_by_conv_dir[conv_dir],
                             download_remote_media=remote_download_enabled,
                             remote_written=remote_written,
                             html_page_size=html_page_size,
@@ -2774,6 +3327,7 @@ class ChatExportManager:
                             job=job,
                             lock=self._lock,
                             prepared_messages=prepared_messages,
+                            payload_format=export_format,
                         )
 
                     _safe_trace(
@@ -2801,6 +3355,8 @@ class ChatExportManager:
                         "messageCount": int(exported_count),
                     }
                     zf.writestr(f"{conv_dir}/meta.json", json.dumps(meta, ensure_ascii=False, indent=2))
+                    if export_format == "weclone_csv" and not (privacy_mode or conv_is_group):
+                        zf.writestr(f"{conv_dir}/users.json", json.dumps({conv_username: {"remark": conv_name}}, ensure_ascii=False))
                     effective_meta = meta
                     if folder_context is not None and not incremental_should_render:
                         old_meta = incremental_old.get("meta")
@@ -2824,11 +3380,7 @@ class ChatExportManager:
                             session_value = dict(session_item) if isinstance(session_item, dict) else {}
                             pending_media = normalize_pending_media(
                                 [
-                                    {
-                                        "kind": str(item.get("kind") or ""),
-                                        "id": str(item.get("id") or ""),
-                                        "messageId": str(item.get("messageId") or ""),
-                                    }
+                                    item
                                     for item in (report.get("missingMedia") or [])
                                     if isinstance(item, dict)
                                     and str(item.get("conversation") or "") == conv_username
@@ -2855,6 +3407,10 @@ class ChatExportManager:
                                 "historyFingerprint": str(incremental_probe.get("historyFingerprint") or ""),
                                 "voiceCacheGeneration": int(job.voice_cache_generation or 0) if transcribe_voice else None,
                                 "pendingMedia": pending_media,
+                                "mediaLinks": {
+                                    **(incremental_old.get("mediaLinks", {}) if incremental_append_mode else {}),
+                                    **job.options.get("_folderMediaLinks", {}).pop(conv_username, {}),
+                                },
                                 "session": session_value,
                                 "meta": effective_meta,
                                 "rendered": True,
@@ -2918,6 +3474,10 @@ class ChatExportManager:
                 excel_index_items = list(excel_index_by_conv_dir.values())
                 if export_format == "html":
                     phase_started = time.perf_counter()
+                    zf.writestr(
+                        "assets/chat-sessions.js",
+                        _html_export_folder_sessions_js(list(session_items_by_conv_dir.values()), layout),
+                    )
                     archive_title = str(opts.get("_archiveTitle") or "").strip() or "聊天记录"
                     def esc_text(v: Any) -> str:
                         return html.escape(str(v or ""), quote=False)
@@ -2972,7 +3532,7 @@ class ChatExportManager:
                         except Exception:
                             msg_count = 0
 
-                        href = f"{conv_dir0}/messages.html" if conv_dir0 else ""
+                        href = quote(document_path(layout, conv_dir0, "messages.html")) if conv_dir0 else ""
                         parts.append(f'      <a class="wce-index-item" href="{esc_attr(href)}">\n')
                         parts.append('        <div class="wce-session-avatar" aria-hidden="true">')
                         if avatar_path:
@@ -2991,7 +3551,7 @@ class ChatExportManager:
                         parts.append("      </a>\n")
 
                     parts.append("    </div>\n")
-                    parts.append('    <p class="wce-index-sub" style="margin-top:16px">提示：解压后直接打开本文件；媒体文件位于 media/ 目录。</p>\n')
+                    parts.append('    <p class="wce-index-sub" style="margin-top:16px">提示：完整解压后直接打开本文件。</p>\n')
                     parts.append("  </div>\n")
                     parts.append("</div>\n")
                     parts.append(_html_export_attribution_html())
@@ -3019,7 +3579,7 @@ class ChatExportManager:
                                             str((item.get("meta") or {}).get("username") or ""),
                                             "是" if bool((item.get("meta") or {}).get("isGroup")) else "否",
                                             str((item.get("meta") or {}).get("messageCount") or 0),
-                                            f"{item.get('convDir')}/messages.xlsx",
+                                            document_path(layout, item["convDir"], "messages.xlsx"),
                                         ]
                                         for item in excel_index_items
                                     ],
@@ -3053,6 +3613,7 @@ class ChatExportManager:
                         "privacyMode": privacy_mode,
                         "transcribeVoice": transcribe_voice,
                         "sourceRequested": source_requested,
+                        **({"directoryLayout": layout} if layout is not None else {}),
                     },
                     "stats": {
                         "conversations": len(target_usernames),
@@ -3060,7 +3621,6 @@ class ChatExportManager:
                         "mediaCopied": job.progress.media_copied,
                         "mediaMissing": job.progress.media_missing,
                     },
-                    "accountsAvailable": [] if privacy_mode else _list_decrypted_accounts(),
                 }
                 zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
                 zf.writestr("report.json", json.dumps(report, ensure_ascii=False, indent=2))
@@ -3081,38 +3641,61 @@ class ChatExportManager:
             _raise_if_job_cancelled(job, "before_finalize", trace)
 
             phase_started = time.perf_counter()
-            if folder_context is not None:
+            if job.background_folder:
+                materialize_folder_archive(
+                    job=job, archive_path=tmp_zip, context=folder_context, staging_dir=stage_path(job.journal.parent),
+                    defer_native_commit=job.native_target is not None,
+                    checkpoint=lambda: _raise_if_job_cancelled(job, "stage_incremental", trace),
+                )
+                tmp_zip.unlink()
+                if job.native_target is None:
+                    with self._lock:
+                        _raise_if_job_cancelled(job, "before_stage_ready", trace)
+                        manifest = job.change_manifest
+                        manifest["previousBaselineSha256"] = opts["baselineSha256"]
+                        manifest["resultBaselineSha256"] = (
+                            opts["baselineSha256"] if manifest["state"]["unchanged"] else manifest["state"]["sha256"]
+                        )
+                        job.staged_files = staged_file_paths(job.journal.parent, manifest, STATE_FILE_NAME)
+                        job.status = "awaiting_save"
+                        self._save_queue_locked(job)
+                    return
+
+                def record_native_intent(receipt: dict) -> None:
+                    with self._lock:
+                        _raise_if_job_cancelled(job, "before_native_publish", trace)
+                        job.native_receipt = receipt
+                        job.status = "finalizing"
+                        self._save_queue_locked(job)
+
+                final_out = apply_native_folder(
+                    job.native_target, job.change_manifest, job.staged_files, folder_context.old_state.get("files", {}),
+                    before_writes=record_native_intent, on_file_error=job.record_output_failure,
+                    authorize=lambda operation: get_credential_vault().run_if_request_epoch_current(
+                        job.authorization_epoch, operation,
+                    ),
+                )
+                job.folder_path = final_out
+            elif job.background:
+                with tmp_zip.open("rb+") as stream:
+                    os.fsync(stream.fileno())
+                with self._lock:
+                    _raise_if_job_cancelled(job, "before_publish", trace)
+                    job.status = "finalizing"
+                    self._save_queue_locked(job)
+                if not get_credential_vault().run_if_request_epoch_current(
+                    job.authorization_epoch, lambda: _publish_temp_file(tmp_zip, final_zip, overwrite=False)
+                ):
+                    raise _JobCancelled()
+                final_out = final_zip
+            elif folder_context is not None:
                 final_out = materialize_folder_archive(
                     job=job,
                     archive_path=tmp_zip,
                     context=folder_context,
+                    staging_parent=exports_root,
                 )
                 tmp_zip.unlink(missing_ok=True)
-                warning_parts: list[str] = []
-                if folder_context.reset_baseline:
-                    warning_parts.append("已重置基线并完整重建本次选择的会话。")
-                recovered_files = int(job.incremental.get("filesRecovered") or 0)
-                if recovered_files:
-                    warning_parts.append(f"已补回 {recovered_files} 个缺失或异常的受管理文件。")
-                if folder_context.repair_candidates:
-                    warning_parts.append(
-                        f"发现 {len(folder_context.repair_candidates)} 个会话存在可恢复差异。"
-                    )
-                unresolved_unique = int(job.unresolved_media.get("uniqueCount") or 0)
-                unresolved_references = int(job.unresolved_media.get("referenceCount") or 0)
-                if unresolved_unique:
-                    warning_parts.append(
-                        f"有 {unresolved_unique} 个媒体当前在源端不可用，影响 {unresolved_references} 条消息；重复修复不会产生变化。"
-                    )
-                if folder_context.history_synced:
-                    warning_parts.append(
-                        f"已在追加新消息时同步 {len(folder_context.history_synced)} 个会话的历史变化。"
-                    )
-                if folder_context.unresolved_missing_owner_keys:
-                    warning_parts.append(
-                        f"有 {len(folder_context.unresolved_missing_owner_keys)} 个缺失文件所属会话已不在当前数据源中，将在后续更新时继续尝试补回。"
-                    )
-                job.warning = " ".join(warning_parts)
             elif job.content_key is not None:
                 final_out = final_zip.with_name(final_zip.name + ".wec")
                 if final_out.exists():
@@ -3131,6 +3714,24 @@ class ChatExportManager:
                     final_zip = (exports_root / f"{final_zip.stem}_{job.export_id}{final_zip.suffix}").resolve()
                 tmp_zip.replace(final_zip)
                 final_out = final_zip
+            if folder_context is not None:
+                warning_parts: list[str] = []
+                if folder_context.reset_baseline:
+                    warning_parts.append("已重置基线并完整重建本次选择的会话。")
+                recovered_files = int(job.incremental.get("filesRecovered") or 0)
+                if recovered_files:
+                    warning_parts.append(f"已补回 {recovered_files} 个缺失或异常的受管理文件。")
+                if folder_context.repair_candidates:
+                    warning_parts.append(f"发现 {len(folder_context.repair_candidates)} 个会话存在可恢复差异。")
+                unresolved_unique = int(job.unresolved_media.get("uniqueCount") or 0)
+                unresolved_references = int(job.unresolved_media.get("referenceCount") or 0)
+                if unresolved_unique:
+                    warning_parts.append(f"有 {unresolved_unique} 个媒体当前在源端不可用，影响 {unresolved_references} 条消息；重复修复不会产生变化。")
+                if folder_context.history_synced:
+                    warning_parts.append(f"已在追加新消息时同步 {len(folder_context.history_synced)} 个会话的历史变化。")
+                if folder_context.unresolved_missing_owner_keys:
+                    warning_parts.append(f"有 {len(folder_context.unresolved_missing_owner_keys)} 个缺失文件所属会话已不在当前数据源中，将在后续更新时继续尝试补回。")
+                job.warning = " ".join(warning_parts)
             _safe_trace(trace, "zip_finalized", durationMs=_elapsed_ms(phase_started), finalZip=str(final_out))
 
             voice_failed = int(report.get("voiceTranscription", {}).get("failed", 0))
@@ -3151,6 +3752,14 @@ class ChatExportManager:
                 mediaMissing=job.progress.media_missing,
             )
         except (_JobCancelled, ImageKeyScanCancelled):
+            if job.background:
+                if owns_part:
+                    tmp_zip.unlink(missing_ok=True)
+                if job.background_folder and job.staging_dir is not None:
+                    clear_stage(job.journal.parent)
+                    job.staging_dir = None
+                    job.staged_files = {}
+                raise _JobCancelled()
             try:
                 if tmp_zip.exists():
                     tmp_zip.unlink()
@@ -3170,7 +3779,8 @@ class ChatExportManager:
                 mediaMissing=job.progress.media_missing,
             )
         except Exception:
-            tmp_zip.unlink(missing_ok=True)
+            if owns_part:
+                tmp_zip.unlink(missing_ok=True)
             if job.content_key is not None or folder_context is not None:
                 if encrypted_output_path is not None:
                     encrypted_output_path.unlink(missing_ok=True)
@@ -3246,15 +3856,7 @@ def _resolve_export_targets(
     return out
 
 
-def _pick_case_insensitive_value(item: dict[str, Any], *keys: str) -> Any:
-    for k in keys:
-        if k in item and item[k] is not None:
-            return item[k]
-        lk = str(k).lower()
-        for kk, vv in item.items():
-            if str(kk).lower() == lk and vv is not None:
-                return vv
-    return None
+from .shared_utils import pick_case_insensitive_value as _pick_case_insensitive_value
 
 
 def _to_int(value: Any) -> int:
@@ -3506,18 +4108,8 @@ def get_chat_export_targets_preview(
     )
 
 
-def _conversation_dir_name(
-    idx: int,
-    display_name: str,
-    username: str,
-    is_group: bool,
-    privacy_mode: bool,
-) -> str:
+def _conversation_dir_name(idx: int, display_name: str, username: str) -> str:
     h = uuid.uuid5(uuid.NAMESPACE_DNS, username).hex[:8] if username else uuid.uuid4().hex[:8]
-    if privacy_mode:
-        kind = "group" if is_group else "single"
-        return f"{idx:04d}_{kind}_{h}"
-
     base = _safe_name(display_name, max_len=40) or "conversation"
     user_part = _safe_name(username, max_len=50) or "unknown"
     return f"{idx:04d}_{base}_{user_part}_{h}"
@@ -4090,7 +4682,8 @@ def _parse_message_for_export(
         if sender_prefix and (not sender_username):
             sender_username = sender_prefix
 
-    if is_group and raw_text and (raw_text.startswith("<") or raw_text.startswith('"<')):
+    # Ordinary group text is user content; only the sender mapping identifies its author.
+    if is_group and local_type != 1 and raw_text and (raw_text.startswith("<") or raw_text.startswith('"<')):
         xml_sender = _extract_sender_from_group_xml(raw_text, local_type=local_type)
         if xml_sender:
             sender_username = xml_sender
@@ -4572,14 +5165,15 @@ def _write_conversation_json(
     prepared_messages: Optional[list[dict[str, Any]]] = None,
     after_payload_written: Optional[Callable[[Path], None]] = None,
     include_archive_payload: bool = True,
+    payload_format: Literal["json", "weclone_csv", "compact_json", "chatlab_jsonl"] = "json",
 ) -> int:
-    arcname = f"{conv_dir}/messages.json"
+    arcname = document_path(job.options.get("directoryLayout"), conv_dir, "messages.json")
     exported = 0
     _trace_id, trace = create_perf_trace(
         logger,
         "chat_export_conversation_writer",
         exportId=job.export_id,
-        format="json",
+        format=payload_format,
         conversation=conv_username,
     )
     _safe_trace(
@@ -4600,7 +5194,7 @@ def _write_conversation_json(
         try:
             contact_db_path = resolve_account_database_dir(account_dir) / "contact.db"
             if contact_db_path.exists():
-                contact_conn = sqlite3.connect(str(contact_db_path))
+                contact_conn = open_sqlite_readonly(contact_db_path)
         except Exception:
             contact_conn = None
     _safe_trace(
@@ -4636,40 +5230,41 @@ def _write_conversation_json(
     # NOTE: Do not keep an entry handle opened while also writing other entries (avatars/media).
     # zipfile forbids interleaving writes; stream to a temp file then add it to zip at the end.
     with tempfile.TemporaryDirectory(prefix="wechat_chat_export_") as tmp_dir:
-        tmp_path = Path(tmp_dir) / "messages.json"
-        with open(tmp_path, "w", encoding="utf-8", newline="\n") as tw, ExitStack() as writer_handles:
+        tmp_path = Path(tmp_dir) / "payload"
+        with open(tmp_path, "w", encoding="utf-8", newline="") as tw, ExitStack() as writer_handles:
             if contact_conn is not None:
                 writer_handles.callback(contact_conn.close)
-            tw.write("{\n")
-            tw.write("  \"schemaVersion\": 1,\n")
-            tw.write(f"  \"exportedAt\": {json.dumps(_now_iso(), ensure_ascii=False)},\n")
-            tw.write(f"  \"account\": {json.dumps('hidden' if privacy_mode else account_dir.name, ensure_ascii=False)},\n")
-            tw.write(
-                "  \"conversation\": "
-                + json.dumps(
-                    {
-                        "username": "" if privacy_mode else conv_username,
-                        "displayName": "已隐藏" if privacy_mode else conv_name,
-                        "avatarPath": "" if privacy_mode else (conv_avatar_path or ""),
-                        "isGroup": bool(conv_is_group),
-                    },
-                    ensure_ascii=False,
-                )
-                + ",\n"
-            )
-            tw.write(
-                "  \"filters\": "
-                + json.dumps(
-                    {
-                        "startTime": int(start_time) if start_time else None,
-                        "endTime": int(end_time) if end_time else None,
-                        "messageTypes": sorted(want_types) if want_types else None,
-                    },
-                    ensure_ascii=False,
-                )
-                + ",\n"
-            )
-            tw.write("  \"messages\": [\n")
+            metadata = {
+                "schemaVersion": 1,
+                "exportedAt": _now_iso(),
+                "account": "hidden" if privacy_mode else account_dir.name,
+                "conversation": {
+                    "username": "" if privacy_mode else conv_username,
+                    "displayName": "已隐藏" if privacy_mode else conv_name,
+                    "avatarPath": "" if privacy_mode else (conv_avatar_path or ""),
+                    "isGroup": bool(conv_is_group),
+                },
+                "filters": {
+                    "startTime": int(start_time) if start_time else None,
+                    "endTime": int(end_time) if end_time else None,
+                    "messageTypes": sorted(want_types) if want_types else None,
+                },
+            }
+            writer: ChatLabJsonlWriter | CompactJsonWriter | WeCloneCsvWriter | None = None
+            media_ref_counter: Optional[Iterator[int]] = None
+            if payload_format == "compact_json":
+                writer = CompactJsonWriter(tw, metadata=metadata, privacy=privacy_mode)
+            elif payload_format == "weclone_csv":
+                room = Path(conv_dir).name if privacy_mode else conv_username
+                writer = WeCloneCsvWriter(tw, room=room, privacy=privacy_mode)
+            elif payload_format == "chatlab_jsonl":
+                writer = ChatLabJsonlWriter(tw, metadata=metadata, privacy=privacy_mode)
+                media_ref_counter = itertools.count(1)
+            else:
+                tw.write("{\n")
+                for name, value in metadata.items():
+                    tw.write(f'  "{name}": {json.dumps(value, ensure_ascii=False)},\n')
+                tw.write('  "messages": [\n')
 
             sender_alias_map: dict[str, int] = {}
             first = True
@@ -4702,7 +5297,7 @@ def _write_conversation_json(
                 )
                 _log_writer_progress(
                     trace,
-                    export_format="json",
+                    export_format=payload_format,
                     job=job,
                     conv_username=conv_username,
                     scanned=scanned,
@@ -4779,6 +5374,7 @@ def _write_conversation_json(
                     phase_started = time.perf_counter()
                     _attach_offline_media(
                         zf=zf,
+                        conv_dir=conv_dir,
                         account_dir=account_dir,
                         conv_username=media_conv_username,
                         owner_username=conv_username,
@@ -4792,6 +5388,8 @@ def _write_conversation_json(
                         resource_conn=resource_conn,
                         lock=lock,
                         job=job,
+                        message_seq=(exported + 1) if payload_format == "chatlab_jsonl" else None,
+                        media_ref_counter=media_ref_counter,
                     )
                     _log_export_slow_step(
                         "json.attach_media",
@@ -4818,9 +5416,12 @@ def _write_conversation_json(
                     if not c.startswith("【已撤回】"):
                         msg["content"] = f"【已撤回】{c}"
 
-                if not first:
-                    tw.write(",\n")
-                tw.write("    " + json.dumps(msg, ensure_ascii=False))
+                if writer is not None:
+                    writer.append(msg)
+                else:
+                    if not first:
+                        tw.write(",\n")
+                    tw.write("    " + json.dumps(msg, ensure_ascii=False))
                 first = False
 
                 exported += 1
@@ -4828,12 +5429,14 @@ def _write_conversation_json(
                     job.progress.messages_exported += 1
                     job.progress.current_conversation_messages_exported = exported
 
-            tw.write("\n  ]\n")
-            tw.write("}\n")
+            if writer is not None:
+                arcname = document_path(job.options.get("directoryLayout"), conv_dir, writer.finish())
+            else:
+                tw.write("\n  ]\n}\n")
             tw.flush()
             _log_writer_progress(
                 trace,
-                export_format="json",
+                export_format=payload_format,
                 job=job,
                 conv_username=conv_username,
                 scanned=scanned,
@@ -4847,11 +5450,6 @@ def _write_conversation_json(
 
         if include_archive_payload:
             phase_started = time.perf_counter()
-            try:
-                tmp_html_text = tmp_path.read_text(encoding="utf-8")
-                tmp_path.write_text(_minify_html_for_export(tmp_html_text), encoding="utf-8", newline="\n")
-            except Exception:
-                pass
             zf.write(str(tmp_path), arcname)
             _safe_trace(trace, "zip_entry_written", durationMs=_elapsed_ms(phase_started), arcname=arcname)
     if contact_conn is not None:
@@ -4930,7 +5528,7 @@ def _write_conversation_excel(**kwargs: Any) -> int:
                 ),
             ]
         )
-        zf.writestr(f"{conv_dir}/messages.xlsx", workbook)
+        zf.writestr(document_path(kwargs["job"].options.get("directoryLayout"), conv_dir, "messages.xlsx"), workbook)
 
     return _write_conversation_json(
         **kwargs,
@@ -4970,7 +5568,7 @@ def _write_conversation_txt(
     lock: threading.Lock,
     prepared_messages: Optional[list[dict[str, Any]]] = None,
 ) -> int:
-    arcname = f"{conv_dir}/messages.txt"
+    arcname = document_path(job.options.get("directoryLayout"), conv_dir, "messages.txt")
     exported = 0
     _trace_id, trace = create_perf_trace(
         logger,
@@ -5055,7 +5653,6 @@ def _write_conversation_txt(
 
             sender_alias_map: dict[str, int] = {}
             scanned = 0
-            prev_ts = 0
             source_messages: Iterable[Any] = prepared_messages if prepared_messages is not None else _iter_rows_for_conversation(
                 account_dir=account_dir,
                 conv_username=conv_username,
@@ -5160,6 +5757,7 @@ def _write_conversation_txt(
                     phase_started = time.perf_counter()
                     _attach_offline_media(
                         zf=zf,
+                        conv_dir=conv_dir,
                         account_dir=account_dir,
                         conv_username=media_conv_username,
                         owner_username=conv_username,
@@ -5314,6 +5912,7 @@ def _write_conversation_html(
     conv_is_group: bool,
     self_avatar_path: str,
     session_items: list[dict[str, Any]],
+    preview_session: Optional[dict[str, Any]],
     download_remote_media: bool,
     remote_written: dict[str, str],
     html_page_size: int = 1000,
@@ -5339,7 +5938,8 @@ def _write_conversation_html(
     lock: threading.Lock,
     prepared_messages: Optional[list[dict[str, Any]]] = None,
 ) -> int:
-    arcname = f"{conv_dir}/messages.html"
+    layout = job.options.get("directoryLayout")
+    arcname = document_path(layout, conv_dir, "messages.html")
     exported = 0
     _trace_id, trace = create_perf_trace(
         logger,
@@ -5362,7 +5962,7 @@ def _write_conversation_html(
         sessionItems=len(session_items),
     )
 
-    rel_root = "../../"
+    rel_root = "../" * arcname.count("/")
     html_assets = dict(getattr(job, "options", {}).get("_htmlAssets") or {})
     css_asset_path = str(html_assets.get("cssPath") or "assets/chat-export.css")
     js_asset_path = str(html_assets.get("jsPath") or "assets/chat-export.js")
@@ -5386,7 +5986,7 @@ def _write_conversation_html(
         s = str(p or "").strip().lstrip("/").replace("\\", "/")
         if not s:
             return ""
-        return rel_root + s
+        return rel_root + quote(s)
 
     def offline_path(msg: dict[str, Any], kind: str) -> str:
         media = msg.get("offlineMedia") or []
@@ -5427,6 +6027,7 @@ def _write_conversation_html(
             url=u,
             remote_written=remote_written,
             job=job,
+            conversation=conv_dir,
         )
         local = rel_path(arc)
         try:
@@ -5841,7 +6442,7 @@ def _write_conversation_html(
                 if not item_conv_dir:
                     continue
 
-                href = f"{rel_root}{item_conv_dir}/messages.html"
+                href = rel_path(document_path(layout, item_conv_dir, "messages.html"))
                 item_display_name = str(item.get("displayName") or "").strip() or "会话"
                 item_avatar_path = str(item.get("avatarPath") or "").strip()
                 item_avatar_src = rel_path(item_avatar_path) if item_avatar_path else ""
@@ -5938,7 +6539,7 @@ def _write_conversation_html(
             tw.write('              <button id="wceDateJumpBtn" class="wce-tool-btn" type="button">定位</button>\n')
             tw.write('              <span id="wceDateJumpStatus" class="wce-tool-status" aria-live="polite"></span>\n')
             tw.write("            </div>\n")
-            tw.write(f'            <select id="messageTypeFilter" class="message-filter-select" title="筛选消息类型">\n')
+            tw.write('            <select id="messageTypeFilter" class="message-filter-select" title="筛选消息类型">\n')
             for value, label in options:
                 tw.write(f'              <option value="{esc_attr(value)}">{esc_text(label)}</option>\n')
             tw.write("            </select>\n")
@@ -5976,8 +6577,11 @@ def _write_conversation_html(
                 page_fp_path = None
                 tw.set_target(hw)
 
-            def _mark_exported() -> None:
-                nonlocal exported, page_no, page_msg_count
+            last_exported = None
+
+            def _mark_exported(message: dict[str, Any]) -> None:
+                nonlocal exported, page_no, page_msg_count, last_exported
+                last_exported = message
                 exported += 1
                 with lock:
                     job.progress.messages_exported += 1
@@ -6083,6 +6687,7 @@ def _write_conversation_html(
                     phase_started = time.perf_counter()
                     _attach_offline_media(
                         zf=zf,
+                        conv_dir=conv_dir,
                         account_dir=account_dir,
                         conv_username=media_conv_username,
                         owner_username=conv_username,
@@ -6158,7 +6763,7 @@ def _write_conversation_html(
                     tw.write(f'              <div class="px-3 py-1 text-xs text-[#9e9e9e]">{esc_text(msg.get("content") or "")}</div>\n')
                     tw.write("            </div>\n")
                     tw.write("          </div>\n")
-                    _mark_exported()
+                    _mark_exported(msg)
                     if ts:
                         prev_ts = ts
                     continue
@@ -6548,6 +7153,8 @@ def _write_conversation_html(
                     if include_media and ("voice" in media_kinds) and quoted_voice and qsid:
                         arc, is_new = _materialize_voice(
                             zf=zf,
+                            layout=layout,
+                            conversation=conv_dir,
                             account_dir=account_dir,
                             media_db_path=media_db_path,
                             server_id=int(qsid),
@@ -6573,6 +7180,8 @@ def _write_conversation_html(
                         if md5_hit:
                             arc, is_new = _materialize_media(
                                 zf=zf,
+                                layout=layout,
+                                conversation=conv_dir,
                                 account_dir=account_dir,
                                 conv_username=conv_username,
                                 kind="image",
@@ -6778,9 +7387,14 @@ def _write_conversation_html(
                 tw.write("            </div>\n")
                 tw.write("          </div>\n")
 
-                _mark_exported()
+                _mark_exported(msg)
                 if ts:
                     prev_ts = ts
+
+            if preview_session is not None and last_exported is not None:
+                preview_session["previewScope"] = "exported"
+                preview_session["previewText"] = _normalize_preview(last_exported["content"])
+                preview_session["lastTimeText"] = _format_session_time(last_exported["createTime"])
 
             if page_size > 0:
                 _close_page_fp()
@@ -6807,7 +7421,7 @@ def _write_conversation_html(
                     "initialPage": int(paged_total_pages),
                     "totalMessages": int(exported),
                     "padWidth": int(paged_pad_width),
-                    "pageFilePrefix": "pages/page-",
+                    "pageFilePrefix": quote(posixpath.relpath(f"{conv_dir}/pages/page-", posixpath.dirname(arcname) or ".")),
                     "pageFileSuffix": ".js",
                     "inlinedPages": [int(paged_total_pages)],
                 }
@@ -6928,14 +7542,15 @@ def _write_conversation_html_append(
         return old_count
 
     temp_buffer.seek(0)
+    arcname = document_path(writer_options["job"].options.get("directoryLayout"), conv_dir, "messages.html")
     with zipfile.ZipFile(temp_buffer, mode="r") as temp_archive:
-        temp_html = temp_archive.read(f"{conv_dir}/messages.html").decode("utf-8")
+        temp_html = temp_archive.read(arcname).decode("utf-8")
         delta_snapshot = _html_incremental_snapshot_text(temp_html)
         if delta_snapshot is None or not str(delta_snapshot.get("fragment") or "").strip():
             raise RuntimeError("新增 HTML 分页生成失败，无法安全追加。")
         for name in temp_archive.namelist():
             normalized = _zip_arcname(name)
-            if not normalized or normalized.startswith(f"{conv_dir}/"):
+            if not normalized or normalized == arcname or normalized.startswith(f"{conv_dir}/pages/"):
                 continue
             zf.writestr(normalized, temp_archive.read(name))
 
@@ -6970,7 +7585,7 @@ def _write_conversation_html_append(
         "initialPage": new_total_pages,
         "totalMessages": old_count + added_count,
         "padWidth": pad_width,
-        "pageFilePrefix": "pages/page-",
+        "pageFilePrefix": quote(posixpath.relpath(f"{conv_dir}/pages/page-", posixpath.dirname(arcname) or ".")),
         "pageFileSuffix": ".js",
         "inlinedPages": [new_total_pages],
     }
@@ -7005,7 +7620,7 @@ def _write_conversation_html_append(
     if media_pattern.search(merged_html):
         merged_html = media_pattern.sub(lambda _match: media_script, merged_html, count=1)
 
-    zf.writestr(f"{conv_dir}/messages.html", merged_html)
+    zf.writestr(arcname, merged_html)
     return old_count + added_count
 
 
@@ -7186,6 +7801,7 @@ def _privacy_scrub_message(
             msg[k] = ""
 
     msg.pop("offlineMedia", None)
+    msg.pop("_mediaRefs", None)
 
 
 def _attach_voice_transcript(
@@ -7236,8 +7852,7 @@ def _attach_voice_transcript(
     except _VoiceTranscriptionCancelled as exc:
         raise _JobCancelled() from exc
     except VoiceTranscriptionError as exc:
-        logger.exception("chat export voice transcription failed export_id=%s account=%s server_id=%s code=%s",
-                         job.export_id, account_dir.name, server_id, exc.code)
+        logger.error("chat export voice transcription failed export_id=%s code=%s", job.export_id, exc.code)
         msg["voiceTranscript"] = ""
         msg["voiceTranscriptStatus"] = "error"
         msg["voiceTranscriptError"] = exc.user_message
@@ -7293,12 +7908,14 @@ def _classify_pending_media(
     classified: list[dict[str, Any]] = []
     for raw in normalized:
         item = dict(raw)
-        repairable, reason_code = _pending_media_local_repairability(
-            account_dir=account_dir,
-            conv_username=conv_username,
-            item=item,
-            media_index=media_index,
-        )
+        try:
+            repairable, reason_code = _pending_media_local_repairability(
+                account_dir=account_dir, conv_username=conv_username, item=item, media_index=media_index,
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            detail = _media_error(exc, "read")
+            item["references"] = [{**ref, **detail} for ref in item["references"]]
+            repairable, reason_code = False, detail["reasonCode"]
         item["repairable"] = repairable
         item["state"] = "recoverable_local" if repairable else "source_unavailable"
         item["reasonCode"] = reason_code
@@ -7309,6 +7926,7 @@ def _classify_pending_media(
 def _attach_offline_media(
     *,
     zf: zipfile.ZipFile,
+    conv_dir: str,
     account_dir: Path,
     conv_username: str,
     owner_username: str,
@@ -7323,9 +7941,23 @@ def _attach_offline_media(
     resource_conn: Optional[sqlite3.Connection] = None,
     lock: threading.Lock,
     job: ExportJob,
+    message_seq: Optional[int] = None,
+    media_ref_counter: Optional[Iterator[int]] = None,
 ) -> None:
     # Export uses saved media keys; obtain or enter keys before starting the export.
     _ = allow_process_key_extract
+    layout = job.options.get("directoryLayout")
+    media_refs: Optional[list[dict[str, Any]]] = [] if media_ref_counter is not None else None
+
+    def next_ref_seq() -> Optional[int]:
+        return next(media_ref_counter) if media_ref_counter is not None else None
+
+    def materialize_media(*, ref_seq: Optional[int] = None, **options):
+        try:
+            return _materialize_media(layout=layout, conversation=conv_dir, **options)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            record_missing(options["kind"], options["md5"] or options["file_id"], exc, ref_seq=ref_seq)
+            raise
 
     rt = str(msg.get("renderType") or "")
     _raise_if_job_cancelled(
@@ -7337,7 +7969,16 @@ def _attach_offline_media(
         serverId=msg.get("serverId"),
     )
 
-    def record_missing(kind: str, ident: str) -> None:
+    origin = {"conversation": conv_username, "messageId": msg.get("id"),
+              "createTime": msg.get("createTime"), "serverId": str(msg.get("serverId") or "")}
+
+    def record_missing(
+        kind: str,
+        ident: str,
+        exc: Exception | None = None,
+        *,
+        ref_seq: Optional[int] = None,
+    ) -> None:
         with lock:
             job.progress.media_missing_references += 1
             if str(job.options.get("outputMode") or "zip") == "folder":
@@ -7348,14 +7989,49 @@ def _attach_offline_media(
             else:
                 # ZIP 全量保留原有按消息引用计数的行为。
                 job.progress.media_missing += 1
-        report["missingMedia"].append(
-            {
+            detail = {"stage": "resolve", "reasonCode": "SOURCE_NOT_FOUND" if ident else "SOURCE_ID_MISSING"}
+            if exc is not None:
+                detail = _media_error(exc, "write" if getattr(exc, "media_output", False) else "read")
+            issue = {**origin, "kind": kind, "id": ident, **detail}
+            if message_seq is not None:
+                issue["messageSeq"] = message_seq
+            if ref_seq is not None:
+                issue["mediaRefSeq"] = ref_seq
+            missing_index = len(job.media_issues)
+            report["missingMedia"].append(issue)
+            job.media_issues.append(issue)
+        if media_refs is not None and ref_seq is not None:
+            missing_ref: dict[str, Any] = {
+                "refSeq": ref_seq,
                 "kind": kind,
+                "status": "missing",
+                "path": None,
                 "id": ident,
-                "conversation": conv_username,
-                "messageId": msg.get("id"),
+                "missingIndex": missing_index,
+                "stage": detail["stage"],
+                "reasonCode": detail["reasonCode"],
             }
-        )
+            if detail.get("errorCode"):
+                missing_ref["errorCode"] = detail["errorCode"]
+            if detail.get("errorText"):
+                missing_ref["errorText"] = detail["errorText"]
+            media_refs.append(missing_ref)
+
+    def record_archived(ref_seq: Optional[int], entry: dict[str, Any]) -> None:
+        offline.append(entry)
+        if media_refs is not None and ref_seq is not None:
+            archived_ref: dict[str, Any] = {
+                "refSeq": ref_seq,
+                "kind": entry["kind"],
+                "status": "archived",
+                "path": entry["path"],
+            }
+            for opt_key in ("md5", "fileId", "title"):
+                if entry.get(opt_key):
+                    archived_ref[opt_key] = entry[opt_key]
+            if entry.get("serverId"):
+                archived_ref["serverId"] = str(entry["serverId"])
+            media_refs.append(archived_ref)
 
     def try_remote_image(kind: str, ident: str, url: Any) -> tuple[str, bool]:
         if (
@@ -7377,6 +8053,7 @@ def _attach_offline_media(
             url=raw,
             remote_written=remote_written,
             job=job,
+            conversation=conv_dir,
         )
         if arc and ident:
             media_written[f"{kind}:{ident}"] = arc
@@ -7389,27 +8066,30 @@ def _attach_offline_media(
             kind = ref["kind"]
             if kind not in media_kinds:
                 continue
+            ref_seq = next_ref_seq()
             server_id = ref.get("serverId", "")
             if not ref["md5"] and server_id.isdigit() and resource_conn is not None:
                 ref["md5"] = str(_lookup_resource_md5(resource_conn, None, 0, int(server_id), 0, 0) or "").lower()
-            arc, is_new = _materialize_media(
+            arc, is_new = materialize_media(
+                ref_seq=ref_seq,
                 zf=zf, account_dir=account_dir, conv_username=conv_username,
                 kind=kind, md5=ref["md5"], file_id=ref["fileId"],
                 media_written=media_written, suggested_name=ref["title"], media_index=media_index,
                 checkpoint=lambda: _raise_if_job_cancelled(job, "video_validation" if kind == "video" else "image_decode"),
             )
             if arc:
-                offline.append({**ref, "path": arc})
+                record_archived(ref_seq, {**ref, "path": arc})
                 if is_new:
                     with lock:
                         job.progress.media_copied += 1
             else:
-                record_missing(kind, ref["md5"] or ref["fileId"])
+                record_missing(kind, ref["md5"] or ref["fileId"], ref_seq=ref_seq)
 
     if rt == "link" and "image" in media_kinds:
         thumbnail = str(msg.get("thumbUrl") or "").strip()
         # CDN 缩略图标识不是可访问的网址；优先查找该消息在会话附件目录中的本地图片。
         if thumbnail and not thumbnail.lower().startswith(("http://", "https://")):
+            ref_seq = next_ref_seq()
             candidates: list[str] = []
             try:
                 local_id, created = int(msg.get("localId") or 0), int(msg.get("createTime") or 0)
@@ -7421,7 +8101,8 @@ def _attach_offline_media(
                 candidates.append(thumbnail)
             arc, is_new, used_id = "", False, ""
             for candidate in candidates:
-                arc, is_new = _materialize_media(
+                arc, is_new = materialize_media(
+                    ref_seq=ref_seq,
                     zf=zf, account_dir=account_dir, conv_username=conv_username,
                     kind="image", md5=candidate if _is_md5(candidate) else "", file_id=candidate,
                     media_written=media_written, suggested_name="", media_index=media_index,
@@ -7434,14 +8115,15 @@ def _attach_offline_media(
             if arc:
                 # 与 offlineMedia 一致，路径相对导出根目录；不写入用户机器的绝对路径。
                 msg["thumbUrl"] = arc
-                offline.append({"kind": "image", "path": arc, "fileId": used_id})
+                record_archived(ref_seq, {"kind": "image", "path": arc, "fileId": used_id})
                 if is_new:
                     with lock:
                         job.progress.media_copied += 1
             else:
-                record_missing("image", candidates[0] if candidates else thumbnail)
+                record_missing("image", candidates[0] if candidates else thumbnail, ref_seq=ref_seq)
 
     if rt == "image" and "image" in media_kinds:
+        ref_seq = next_ref_seq()
         primary_md5 = str(msg.get("imageMd5") or "").strip().lower()
         primary_file_id = str(msg.get("imageFileId") or "").strip()
 
@@ -7478,7 +8160,8 @@ def _attach_offline_media(
 
         # Prefer md5-based resolution first (more reliable), then fall back to file_id search.
         for md5 in md5s:
-            arc, is_new = _materialize_media(
+            arc, is_new = materialize_media(
+                ref_seq=ref_seq,
                 zf=zf,
                 account_dir=account_dir,
                 conv_username=conv_username,
@@ -7496,7 +8179,8 @@ def _attach_offline_media(
 
         if not arc:
             for file_id in file_ids:
-                arc, is_new = _materialize_media(
+                arc, is_new = materialize_media(
+                    ref_seq=ref_seq,
                     zf=zf,
                     account_dir=account_dir,
                     conv_username=conv_username,
@@ -7532,17 +8216,22 @@ def _attach_offline_media(
             except Exception:
                 pass
 
-            offline.append({"kind": "image", "path": arc, "md5": used_md5 or primary_md5, "fileId": used_file_id or primary_file_id})
+            record_archived(
+                ref_seq,
+                {"kind": "image", "path": arc, "md5": used_md5 or primary_md5, "fileId": used_file_id or primary_file_id},
+            )
             if is_new:
                 with lock:
                     job.progress.media_copied += 1
         else:
-            record_missing("image", primary_md5 or primary_file_id)
+            record_missing("image", primary_md5 or primary_file_id, ref_seq=ref_seq)
 
     if rt == "emoji" and "emoji" in media_kinds:
+        ref_seq = next_ref_seq()
         md5 = str(msg.get("emojiMd5") or "").strip().lower()
         file_id = str(msg.get("emojiFileId") or "").strip()
-        arc, is_new = _materialize_media(
+        arc, is_new = materialize_media(
+            ref_seq=ref_seq,
             zf=zf,
             account_dir=account_dir,
             conv_username=conv_username,
@@ -7557,18 +8246,20 @@ def _attach_offline_media(
         if not arc:
             arc, is_new = try_remote_image("emoji", md5 or file_id, msg.get("emojiUrl"))
         if arc:
-            offline.append({"kind": "emoji", "path": arc, "md5": md5, "fileId": file_id})
+            record_archived(ref_seq, {"kind": "emoji", "path": arc, "md5": md5, "fileId": file_id})
             if is_new:
                 with lock:
                     job.progress.media_copied += 1
         else:
-            record_missing("emoji", md5 or file_id)
+            record_missing("emoji", md5 or file_id, ref_seq=ref_seq)
 
     if rt == "video":
         if "video_thumb" in media_kinds:
+            ref_seq = next_ref_seq()
             md5 = str(msg.get("videoThumbMd5") or "").strip().lower()
             file_id = str(msg.get("videoThumbFileId") or "").strip()
-            arc, is_new = _materialize_media(
+            arc, is_new = materialize_media(
+                ref_seq=ref_seq,
                 zf=zf,
                 account_dir=account_dir,
                 conv_username=conv_username,
@@ -7581,17 +8272,19 @@ def _attach_offline_media(
                 checkpoint=lambda: _raise_if_job_cancelled(job, "image_decode"),
             )
             if arc:
-                offline.append({"kind": "video_thumb", "path": arc, "md5": md5, "fileId": file_id})
+                record_archived(ref_seq, {"kind": "video_thumb", "path": arc, "md5": md5, "fileId": file_id})
                 if is_new:
                     with lock:
                         job.progress.media_copied += 1
             else:
-                record_missing("video_thumb", md5 or file_id)
+                record_missing("video_thumb", md5 or file_id, ref_seq=ref_seq)
 
         if "video" in media_kinds:
+            ref_seq = next_ref_seq()
             md5 = str(msg.get("videoMd5") or "").strip().lower()
             file_id = str(msg.get("videoFileId") or "").strip()
-            arc, is_new = _materialize_media(
+            arc, is_new = materialize_media(
+                ref_seq=ref_seq,
                 zf=zf,
                 account_dir=account_dir,
                 conv_username=conv_username,
@@ -7604,35 +8297,44 @@ def _attach_offline_media(
                 checkpoint=lambda: _raise_if_job_cancelled(job, "video_validation"),
             )
             if arc:
-                offline.append({"kind": "video", "path": arc, "md5": md5, "fileId": file_id})
+                record_archived(ref_seq, {"kind": "video", "path": arc, "md5": md5, "fileId": file_id})
                 if is_new:
                     with lock:
                         job.progress.media_copied += 1
             else:
-                record_missing("video", md5 or file_id)
+                record_missing("video", md5 or file_id, ref_seq=ref_seq)
 
     if rt == "voice" and "voice" in media_kinds:
         server_id = int(msg.get("serverId") or 0)
         if server_id > 0:
-            arc, is_new = _materialize_voice(
-                zf=zf,
-                account_dir=account_dir,
-                media_db_path=media_db_path,
-                server_id=server_id,
-                media_written=media_written,
-            )
+            ref_seq = next_ref_seq()
+            try:
+                arc, is_new = _materialize_voice(
+                    zf=zf,
+                    layout=layout,
+                    conversation=conv_dir,
+                    account_dir=account_dir,
+                    media_db_path=media_db_path,
+                    server_id=server_id,
+                    media_written=media_written,
+                )
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                record_missing("voice", str(server_id), exc, ref_seq=ref_seq)
+                raise
             if arc:
-                offline.append({"kind": "voice", "path": arc, "serverId": server_id})
+                record_archived(ref_seq, {"kind": "voice", "path": arc, "serverId": server_id})
                 if is_new:
                     with lock:
                         job.progress.media_copied += 1
             else:
-                record_missing("voice", str(server_id))
+                record_missing("voice", str(server_id), ref_seq=ref_seq)
 
     if rt == "file" and "file" in media_kinds:
+        ref_seq = next_ref_seq()
         md5 = str(msg.get("fileMd5") or "").strip().lower()
         file_id = str(msg.get("fileFileId") or "").strip()
-        arc, is_new = _materialize_media(
+        arc, is_new = materialize_media(
+            ref_seq=ref_seq,
             zf=zf,
             account_dir=account_dir,
             conv_username=conv_username,
@@ -7644,14 +8346,19 @@ def _attach_offline_media(
             media_index=media_index,
         )
         if arc:
-            offline.append({"kind": "file", "path": arc, "md5": md5, "fileId": file_id, "title": str(msg.get("title") or "").strip()})
+            record_archived(
+                ref_seq,
+                {"kind": "file", "path": arc, "md5": md5, "fileId": file_id, "title": str(msg.get("title") or "").strip()},
+            )
             if is_new:
                 with lock:
                     job.progress.media_copied += 1
         else:
-            record_missing("file", md5 or file_id)
+            record_missing("file", md5 or file_id, ref_seq=ref_seq)
 
     msg["offlineMedia"] = offline
+    if media_refs is not None:
+        msg["_mediaRefs"] = media_refs
     if str(job.options.get("outputMode") or "") == "folder":
         owners_by_path = job.options.setdefault("_folderResourceOwners", {})
         owner = str(owner_username or "").strip()
@@ -7660,6 +8367,12 @@ def _attach_offline_media(
                 path = str(item.get("path") or "").strip()
                 if not path:
                     continue
+                job.media_targets.setdefault(path, []).append({**origin, "kind": item["kind"]})
+                links = job.options.setdefault("_folderMediaLinks", {}).setdefault(owner, {})
+                for value in (item.get("md5"), item.get("fileId"), item.get("serverId")):
+                    key = f"{item['kind']}:{value}"
+                    if value and media_written.get(key) == path:
+                        links[key] = path
                 owners = owners_by_path.setdefault(path, [])
                 if isinstance(owners, list) and owner not in owners:
                     owners.append(owner)
@@ -7734,9 +8447,22 @@ def _materialize_avatar(
     return arc
 
 
+def _write_media(zf, arc, *, data=None, src=None):
+    try:
+        if src is None:
+            zf.writestr(arc, data)
+        else:
+            zf.write(src, arcname=arc)
+    except OSError as exc:
+        exc.media_output = src is None or exc.filename != str(src)
+        raise
+
+
 def _materialize_voice(
     *,
     zf: zipfile.ZipFile,
+    layout: DirectoryLayout | None,
+    conversation: str,
     account_dir: Path,
     media_db_path: Path,
     server_id: int,
@@ -7807,8 +8533,8 @@ def _materialize_voice(
     if not payload:
         payload, ext = data, "silk"
 
-    arc = f"media/voices/voice_{int(server_id)}.{ext}"
-    zf.writestr(arc, payload)
+    arc = media_path(layout, conversation, "voices", f"voice_{int(server_id)}.{ext}")
+    _write_media(zf, arc, data=payload)
     media_written[key] = arc
     _log_export_slow_step(
         "materialize_voice",
@@ -8018,6 +8744,8 @@ def _resolve_export_media_source(
 def _materialize_media(
     *,
     zf: zipfile.ZipFile,
+    layout: DirectoryLayout | None,
+    conversation: str,
     account_dir: Path,
     conv_username: str,
     kind: MediaKind,
@@ -8096,7 +8824,7 @@ def _materialize_media(
     if len(arc_name) > 160:
         arc_name = arc_name[:160]
 
-    arc = f"media/{folder}/{arc_name}"
+    arc = media_path(layout, conversation, folder, arc_name)
     should_stream_copy = False
     if kind == "file":
         # Favorites store V1/V2 encrypted files under extensionless opaque names.
@@ -8114,9 +8842,9 @@ def _materialize_media(
     if should_stream_copy:
         if (kind in {"image", "emoji", "video_thumb", "video"}):
             data, _ = _read_and_maybe_decrypt_media(src, account_dir=account_dir, media_kind=kind, checkpoint=checkpoint, expected_md5=md5)
-            zf.writestr(arc, data)
+            _write_media(zf, arc, data=data)
         else:
-            zf.write(src, arcname=arc)
+            _write_media(zf, arc, src=src)
     else:
         data, mt = _read_and_maybe_decrypt_media(src, account_dir=account_dir, media_kind=kind, checkpoint=checkpoint, expected_md5=md5)
 
@@ -8145,9 +8873,9 @@ def _materialize_media(
                 arc_name = f"{ident}.{ext2}" if ext2 else ident
             if len(arc_name) > 160:
                 arc_name = arc_name[:160]
-            arc = f"media/{folder}/{arc_name}"
+            arc = media_path(layout, conversation, folder, arc_name)
 
-        zf.writestr(arc, data)
+        _write_media(zf, arc, data=data)
 
     media_written[key] = arc
     src_size = int(src.stat().st_size)

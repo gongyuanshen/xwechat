@@ -14,10 +14,11 @@
 
         <div class="app-export-header__copy">
           <div class="app-export-header__title-row">
-            <h2 id="account-export-title">导出账号归档</h2>
-            <span class="app-export-badge">ZIP 归档</span>
+            <h2 id="account-export-title">{{ queueOnly ? '聊天导出任务' : '备份微信账号' }}</h2>
+            <span v-if="!queueOnly" class="app-export-badge">ZIP 归档</span>
           </div>
-          <p>打包已解密数据库与本地资源，用于备份、迁移或后续分析</p>
+          <p v-if="queueOnly">查看当前账号的后台导出进度、失败原因或取消任务。</p>
+          <p v-else>打包已解密数据库与本地资源，用于备份、迁移或后续分析</p>
         </div>
 
         <button
@@ -58,6 +59,10 @@
 
       <div class="app-export-workspace">
         <main class="app-export-settings app-export-settings--single">
+          <section v-if="queueOnly" class="app-export-panel">
+            <ChatExportJobs v-if="selectedAccount" :account="selectedAccount" @locate="emit('close')" />
+          </section>
+          <template v-else>
           <section class="app-export-panel" aria-labelledby="account-export-content-title">
             <header class="app-export-panel__header">
               <div>
@@ -179,10 +184,11 @@
               <ErrorNotice :message="task.error" compact />
             </div>
           </section>
+          </template>
         </main>
       </div>
 
-      <footer class="app-export-footer">
+      <footer v-if="!queueOnly" class="app-export-footer">
         <div class="app-export-summary">
           <span>账号 <strong>{{ selectedAccount || '未选择' }}</strong></span>
           <span class="app-export-summary__separator"></span>
@@ -211,10 +217,16 @@
 
 <script setup>
 import { storeToRefs } from 'pinia'
+import { defineNamedAsyncComponent } from '~/utils/asyncComponent'
 import { useChatAccountsStore } from '~/stores/chatAccounts'
 import { formatBytes } from '~/lib/format-bytes'
+import { isImeComposing } from '~/utils/ime'
+import { hasBlockingModal, TOP_PRIORITY_MODAL_SELECTOR } from '~/utils/modal'
+
+const ChatExportJobs = defineNamedAsyncComponent('ChatExportJobs', () => import('~/components/ChatExportJobs.vue'))
 
 const props = defineProps({
+  queueOnly: Boolean,
   open: { type: Boolean, default: false }
 })
 
@@ -589,9 +601,10 @@ const requestClose = () => {
 }
 
 const onWindowKeydown = (event) => {
-  if (event?.key !== 'Escape') return
-  if (!props.open) return
+  if (!props.open || event?.key !== 'Escape' || event.defaultPrevented || isImeComposing(event)) return
+  if (hasBlockingModal(TOP_PRIORITY_MODAL_SELECTOR)) return
   event.preventDefault()
+  event.stopPropagation()
   if (running.value) {
     cancelExport()
     return
@@ -611,13 +624,13 @@ watch(
 )
 
 onMounted(() => {
-  if (process.client && typeof window !== 'undefined') {
-    window.addEventListener('keydown', onWindowKeydown)
+  if (process.client && typeof document !== 'undefined') {
+    document.addEventListener('keydown', onWindowKeydown)
   }
 })
 
 onBeforeUnmount(() => {
-  if (!process.client || typeof window === 'undefined') return
-  window.removeEventListener('keydown', onWindowKeydown)
+  if (!process.client || typeof document === 'undefined') return
+  document.removeEventListener('keydown', onWindowKeydown)
 })
 </script>

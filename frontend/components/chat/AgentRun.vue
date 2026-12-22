@@ -45,6 +45,7 @@
       <button v-if="!running && latest && run.error_info?.action === 'settings'" type="button" @click="$emit('settings')">检查 AI 服务</button>
       <button v-else-if="!running && run.restart_required" type="button" @click="$emit('restart')"><RotateCw :size="16" :stroke-width="1.8" aria-hidden="true" />使用新引擎重新运行</button>
       <button v-else-if="!running && latest && run.can_resume !== false && ['budget','failed','cancelled','interrupted'].includes(run.status)" type="button" @click="$emit('continue')"><RotateCw :size="16" :stroke-width="1.8" aria-hidden="true" />{{ run.status === 'failed' ? '重试这一步' : '继续查找' }}</button>
+      <button v-if="latest && run.engine === 'deepagents' && !run.restart_required" type="button" title="重新提交原问题，按当前模型产生新的用量" @click="$emit('restart')">按当前模型重跑</button>
     </div>
 
   </section>

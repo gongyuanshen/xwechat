@@ -26,11 +26,10 @@ from ..archive_checksums import ArchiveChecksumError, CHECKSUMS_PATH, read_zip_c
 from ..legacy_archive_signature import read_zip_legacy_signature
 from ..app_paths import get_data_dir, get_output_databases_dir
 from ..logging_config import get_logger
-from ..path_fix import PathFixRoute
 
 logger = get_logger(__name__)
 
-router = APIRouter(route_class=PathFixRoute)
+router = APIRouter()
 
 _IMPORT_CANCEL_EVENTS: dict[str, threading.Event] = {}
 _IMPORT_COMMIT_LOCK = threading.Lock()
@@ -594,7 +593,7 @@ def _require_plain_path(path: Path) -> None:
 
 
 @router.post("/api/import_decrypted/preview", summary="预览待导入的账号信息")
-async def preview_import(request: ImportRequest):
+def preview_import(request: ImportRequest):
     import_path = Path(request.import_path.strip())
     if not import_path.exists():
         raise HTTPException(status_code=400, detail="导入路径不存在")
@@ -604,7 +603,7 @@ async def preview_import(request: ImportRequest):
     return info
 
 @router.post("/api/import_decrypted/cancel", summary="取消正在执行的导入任务")
-async def cancel_import_decrypted(job_id: str = Query(..., description="导入任务 ID")):
+def cancel_import_decrypted(job_id: str = Query(..., description="导入任务 ID")):
     with _IMPORT_COMMIT_LOCK:
         cancel_event = _IMPORT_CANCEL_EVENTS.get(str(job_id or ""))
         if cancel_event:

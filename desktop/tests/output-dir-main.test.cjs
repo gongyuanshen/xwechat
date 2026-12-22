@@ -30,3 +30,14 @@ test("read-only output IPC does not recreate a source during a pending transacti
   assert.match(mainSource, /resolveOutputDir\(\{ ensureExists: !outputTransactionPending \}\)/);
   assert.match(mainSource, /output 目录迁移待恢复，暂时无法打开目录/);
 });
+
+test("getOutputDirInfo reads configured output path without synchronous mkdirSync", () => {
+  const start = mainSource.indexOf("function getOutputDirInfo()");
+  const end = mainSource.indexOf("function getCloseBehavior()", start);
+  assert.notEqual(start, -1);
+  assert.notEqual(end, -1);
+
+  const functionSource = mainSource.slice(start, end);
+  assert.match(functionSource, /resolveOutputDir\(\{\s*ensureExists:\s*false\s*\}\)/);
+  assert.doesNotMatch(functionSource, /mkdirSync/);
+});

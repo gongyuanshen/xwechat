@@ -12,7 +12,7 @@ import psutil
 import ctypes
 import hashlib
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import List, Dict, Any, Union
 from ctypes import wintypes
 from datetime import datetime
@@ -310,6 +310,56 @@ def _wechat_process_targets() -> set[str]:
     return {"weixin.exe", "wechat.exe"}
 
 
+def _open_account_directories(files) -> set[PureWindowsPath]:
+    """Never combine evidence from different processes, roots or accounts."""
+    messages, sessions = set(), set()
+    for file in files:
+        path = PureWindowsPath(file.path)
+        if not re.fullmatch(r"[a-zA-Z]:", path.drive) or not path.is_absolute() or ".." in path.parts:
+            continue
+        storage = path.parent.parent
+        if storage.name.casefold() != "db_storage" or not storage.parent.name:
+            continue
+        if path.parent.name.casefold() == "message" and re.fullmatch(r"message_[0-9]+\.db", path.name.casefold()):
+            messages.add(storage.parent)
+        elif path.parent.name.casefold() == "session" and path.name.casefold() == "session.db":
+            sessions.add(storage.parent)
+    return messages & sessions
+
+
+def discover_running_wechat() -> dict:
+    """Report directory candidates only; open files are not proof of login or send identity."""
+    if sys.platform != "win32":
+        raise NotImplementedError("Windows only")
+    import pywintypes
+    import win32ts
+
+    def session_id(pid):
+        try:
+            return win32ts.ProcessIdToSessionId(pid)
+        except pywintypes.error as exc:
+            raise OSError(None, "Windows session query failed", None, exc.winerror) from exc
+
+    owner = psutil.Process().username().casefold()
+    session = session_id(os.getpid())
+    targets = _wechat_process_targets()
+    directories = set()
+    running = False
+    for proc in psutil.process_iter(["name"]):
+        if not proc.info["name"] or proc.info["name"].casefold() not in targets:
+            continue
+        if session_id(proc.pid) != session or proc.username().casefold() != owner:
+            continue
+        if not proc.is_running():
+            raise psutil.NoSuchProcess(proc.pid)
+        files = proc.open_files()
+        if not proc.is_running():
+            raise psutil.NoSuchProcess(proc.pid)
+        running = True
+        directories.update(_open_account_directories(files))
+    return {"running": running, "directories": [str(path) for path in sorted(directories)]}
+
+
 def _is_wechat_dir_candidate_name(name: str) -> bool:
     normalized = str(name or "").strip().lower()
     if not normalized:
@@ -566,10 +616,10 @@ def auto_detect_wechat_data_dirs():
                             if os.path.exists(potential_dir) and has_wxid_directories(potential_dir):
                                 _append_detected_dir(detected_dirs, potential_dir)
                                 logger.debug("进程分析检测成功: %s", potential_dir)
-                except:
-                    pass
-    except:
-        pass
+                except Exception as exc:
+                    logger.debug("分析微信进程工作目录失败 (pid=%s): %s", pid, exc)
+    except Exception as exc:
+        logger.debug("通过进程列表检测微信数据目录失败: %s", exc)
 
     return detected_dirs
 
@@ -591,7 +641,8 @@ def has_wxid_directories(directory):
             if os.path.isdir(item_path) and _is_wechat_account_dir(Path(item_path)):
                 return True
         return False
-    except:
+    except OSError as exc:
+        logger.debug("检查 wxid 目录失败 (%s): %s", directory, exc)
         return False
 
 
@@ -777,7 +828,7 @@ def detect_wechat_accounts_from_backup(backup_base_path: str = None) -> List[Dic
 
             accounts.append(account_info)
 
-    except (PermissionError, OSError) as e:
+    except (PermissionError, OSError):
         # 如果无法访问备份目录，返回空列表
         pass
 

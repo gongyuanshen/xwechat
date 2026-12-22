@@ -37,7 +37,7 @@
           <section v-if="detail.query.kind === 'contact'" class="echo-detail-section">
             <div class="echo-section-heading"><h3>双向回复</h3><div class="echo-reply-direction" aria-label="回复方向"><button type="button" data-direction="me" :aria-pressed="direction === 'me'" @click="direction = 'me'">我回复对方</button><button type="button" data-direction="them" :aria-pressed="direction === 'them'" @click="direction = 'them'">对方回复我</button></div></div>
             <p class="echo-detail-note">{{ data.summary.replyRule }}。P50 / P90 表示此方向 50% / 90% 的回复间隔不超过该值。</p>
-            <dl class="echo-reply-stats"><div><dt>{{ detail.query.month ? '所选月份此方向样本' : '全年此方向样本' }}</dt><dd>{{ number(reply.count) }} 次</dd></div><div data-reply-percentile="p50"><dt>P50 · 中位数</dt><dd>{{ duration(reply.p50Seconds) }}</dd></div><div data-reply-percentile="p90"><dt>P90</dt><dd>{{ duration(reply.p90Seconds) }}</dd></div></dl>
+            <dl class="echo-reply-stats"><div><dt>{{ detail.query.month ? '所选月份此方向样本' : (data.isCustomDateRange ? '所选时段此方向样本' : '全年此方向样本') }}</dt><dd>{{ number(reply.count) }} 次</dd></div><div data-reply-percentile="p50"><dt>P50 · 中位数</dt><dd>{{ duration(reply.p50Seconds) }}</dd></div><div data-reply-percentile="p90"><dt>P90</dt><dd>{{ duration(reply.p90Seconds) }}</dd></div></dl>
             <ul class="echo-reply-buckets"><li v-for="bucket in reply.buckets" :key="bucket.key" data-reply-bucket><span>{{ bucket.label }}</span><strong>{{ number(bucket.count) }} 次</strong><div class="echo-bucket-track" aria-hidden="true"><span :style="{ width: `${reply.count ? bucket.count / reply.count * 100 : 0}%` }" /></div></li></ul>
             <h4>已载入的真实回复对 <small>{{ pairs.length }} / {{ number(reply.count) }} 对</small></h4>
             <p class="echo-detail-note">回复对随消息分页载入：包含其回复消息位于已载入页面的记录。下方“载入更多消息”会继续补充。</p>
@@ -84,14 +84,17 @@ const reply = computed(() => data.value.summary.reply[direction.value])
 const pairs = computed(() => data.value.replyPairs.filter(pair => pair.direction === direction.value))
 const scopeText = computed(() => {
   const kind = props.detail.query.kind
+  const rangePrefix = data.value?.isCustomDateRange && data.value?.startDate && data.value?.endDate
+    ? `${data.value.startDate} 至 ${data.value.endDate} · `
+    : ''
   const month = props.detail.query.month ? `${props.detail.query.month} 月 · ` : ''
-  if (kind === 'day') return '所选日期 · 按会话核对本人发送与收到的消息'
-  if (kind === 'contact') return `${month}普通单聊 · 双方消息与双向回复间隔`
-  if (kind === 'night') return '普通微信单聊 · 00:00–05:59 的双方消息'
-  if (kind === 'phrase') return `${month}仅统计本人发送的 2–20 字完整短消息，按整条文本匹配。`
-  if (kind === 'emoji') return '仅统计本人发送 · 区分出现次数与消息条数'
+  if (kind === 'day') return `${rangePrefix}所选日期 · 按会话核对本人发送与收到的消息`
+  if (kind === 'contact') return `${rangePrefix}${month}普通单聊 · 双方消息与双向回复间隔`
+  if (kind === 'night') return `${rangePrefix}普通微信单聊 · 00:00–05:59 的双方消息`
+  if (kind === 'phrase') return `${rangePrefix}${month}仅统计本人发送的 2–20 字完整短消息，按整条文本匹配。`
+  if (kind === 'emoji') return `${rangePrefix}仅统计本人发送 · 区分出现次数与消息条数`
   const period = props.detail.query.period
-  return `仅统计本人发送 · ${period === 'weekday' ? '工作日' : period === 'weekend' ? '周末' : '全年'}所选小时内的消息`
+  return `${rangePrefix}仅统计本人发送 · ${period === 'weekday' ? '工作日' : period === 'weekend' ? '周末' : (data.value?.isCustomDateRange ? '所选时段' : '全年')}所选小时内的消息`
 })
 const formatter = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
 const time = timestamp => formatter.format(new Date(timestamp * 1000))

@@ -4,6 +4,7 @@ import logging
 import re
 import time
 from .diagnostics import observed, event as diagnostic_event
+from . import agent_studio
 from .agent_timeline import AgentTimeline
 from .agent_schemas import AgentControl
 from .agent_tools import ChatTools
@@ -51,6 +52,20 @@ class AgentService(DeepAgentRuntime, DeepProjection, AgentTimeline):
         record.setdefault('origin', 'chat')
         record.setdefault('chat_scope', None)
         return record
+
+    def thread_specialist(self, thread, run=None):
+        selected = thread.get('specialist')
+        if 'specialist' in thread and (thread['origin'] != 'agent' or not isinstance(selected, dict)
+                                       or not isinstance(selected.get('id'), str)):
+            raise ValueError('对话的沟通专员绑定无效')
+        if run and run.get('specialist_id') != (selected['id'] if selected else None):
+            raise ValueError('沟通专员与历史任务不一致，请新建对话')
+        if selected is None:
+            return None
+        spec = agent_studio.resolve(self.store, thread['account'], selected['id'])
+        if selected.get('title') != spec['title']:
+            raise ValueError('对话的沟通专员与保存版本不一致')
+        return spec
 
     async def agent_directory(self, account, chat_scope):
         """账号可读目录是独立 Agent 范围的唯一校验入口。"""

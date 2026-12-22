@@ -4,16 +4,18 @@ import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 
 const source = readFileSync(new URL('../components/SidebarRail.vue', import.meta.url), 'utf8')
-const readHandler = source.slice(source.indexOf('const loadAccountInfo ='), source.indexOf('const openAccountDialog ='))
+const readHandler = source.slice(source.indexOf('let accountInfoRequest ='), source.indexOf('const openAccountDialog ='))
 const deleteHandler = source.slice(source.indexOf('const deleteCurrentAccountData ='), source.indexOf('</script>'))
 
 const setup = (overrides = {}) => {
   const calls = []
   const context = {
+    AbortController,
     process: { client: true }, selectedAccount: { value: 'account-a' },
     accountInfo: { value: null }, accountInfoLoading: { value: false }, accountInfoError: { value: '' },
     accountDialogOpen: { value: true }, accountDeleteLoading: { value: false }, accountDeleteError: { value: '' },
-    window: { confirm: () => true, wechatDesktop: {
+    appConfirm: async () => true,
+    window: { wechatDesktop: {
       getAccountInfo: () => { calls.push('desktop-read'); return { status: 'success' } },
       deleteAccountData: () => { calls.push('desktop-delete'); return { status: 'success' } }
     } },
@@ -41,6 +43,32 @@ test('account info HTTP failures stay visible and a later request uses the resto
   assert.equal(context.accountInfoError.value, '')
   assert.equal(context.accountInfo.value.database_count, 2)
   assert.deepEqual(calls, [])
+})
+
+test('an old account detail response cannot replace the new account’s path and identity', async () => {
+  let release
+  const first = new Promise(resolve => { release = resolve })
+  const signals = []
+  const { context, run } = setup({ getChatAccountInfo: ({ account, signal }) => {
+    signals.push(signal)
+    return account === 'account-a' ? first : { status: 'success', account, dataSourcePath: 'fixture B' }
+  } })
+  const stale = run('loadAccountInfo')
+  context.selectedAccount.value = 'account-b'
+  await run('loadAccountInfo')
+  release({ status: 'success', account: 'account-a', dataSourcePath: 'fixture A' })
+  await stale
+  assert.equal(context.accountInfo.value.account, 'account-b')
+  assert.equal(context.accountInfo.value.dataSourcePath, 'fixture B')
+  assert.equal(signals[0].aborted, true)
+  assert.equal(context.accountInfoLoading.value, false)
+})
+
+test('an account info success for a different account is reported, not shown', async () => {
+  const { context, run } = setup({ getChatAccountInfo: async () => ({ status: 'success', account: 'account-b' }) })
+  await run('loadAccountInfo')
+  assert.equal(context.accountInfo.value, null)
+  assert.match(context.accountInfoError.value, /账号.*不一致/)
 })
 
 test('failed deletion does not invoke desktop deletion, close the dialog, or navigate', async () => {

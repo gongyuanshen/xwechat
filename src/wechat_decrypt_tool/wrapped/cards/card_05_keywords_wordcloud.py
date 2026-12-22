@@ -10,9 +10,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ...chat_helpers import _decode_message_content, _decode_sqlite_text, _iter_message_db_paths, _quote_ident
+from ...chat_helpers import _decode_message_content, _iter_message_db_paths, _quote_ident
 from ...logging_config import get_logger
 from .. import require_wrapped_self_rowid
+from ._shared import _list_message_tables, _year_range_epoch_seconds
 
 logger = get_logger(__name__)
 
@@ -22,27 +23,6 @@ _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 # Align with WeFlow Annual Report "年度常用语" logic.
 # Count repeated phrases (full short sent messages).
 _WEFLOW_COMMON_PHRASE_LOCAL_TYPES = (1,)
-
-
-def _year_range_epoch_seconds(year: int) -> tuple[int, int]:
-    start = int(datetime(int(year), 1, 1).timestamp())
-    end = int(datetime(int(year) + 1, 1, 1).timestamp())
-    return start, end
-
-
-def _list_message_tables(conn: sqlite3.Connection) -> list[str]:
-    rows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-    names: list[str] = []
-    for r in rows:
-        if not r or not r[0]:
-            continue
-        name = _decode_sqlite_text(r[0]).strip()
-        if not name:
-            continue
-        ln = name.lower()
-        if ln.startswith(("msg_", "chat_")):
-            names.append(name)
-    return names
 
 
 def _weflow_common_phrase_or_empty(text: Any) -> str:

@@ -1,5 +1,8 @@
+from ..sqlite_diagnostics import open_sqlite_readonly
+from ..shared_utils import pick_case_insensitive_value as _pick_case_insensitive_value
 from ..account_identity import resolve_account_username
-from ..snapshot_registry import resolve_account_database_dir
+from ..snapshot_registry import account_work, resolve_account_database_dir
+from ..access_control import local_only
 from ..account_workers import account_to_thread
 import os
 import re
@@ -10,14 +13,15 @@ import time
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from ..account_identity import (
     canonical_account_name,
     is_internal_account_directory_name,
-    resolve_account_self_rowid,
+    resolve_message_self_rowid,
     resolve_account_self_username,
 )
 from ..logging_config import get_logger
@@ -32,6 +36,8 @@ from ..chat_helpers import (
     _build_fts_query,
     _decode_message_content,
     _decode_sqlite_text,
+    _extract_at_usernames_from_source,
+    _local_month_range_epoch_seconds,
     _extract_chatroom_top_message_metadata,
     _extract_image_group_info,
     _extract_md5_from_packed_info,
@@ -77,7 +83,6 @@ from ..chat_helpers import (
 from ..app_paths import get_output_dir
 from ..database_filters import list_countable_database_names
 from ..key_store import remove_account_family_keys_from_store
-from ..path_fix import PathFixRoute
 from ..perf_trace import create_perf_trace, get_request_perf_context
 from ..session_last_message import (
     build_session_last_message_table,
@@ -90,13 +95,15 @@ from ..anti_revoke import (
     parse_revoke_xml,
     process_revocation_event,
 )
+from . import chat_pins
 from .chat_contacts import _load_enterprise_contact_info
 
 logger = get_logger(__name__)
 
 _DEBUG_SESSIONS = os.environ.get("WECHAT_TOOL_DEBUG_SESSIONS", "0") == "1"
 
-router = APIRouter(route_class=PathFixRoute)
+router = APIRouter()
+router.include_router(chat_pins.router)
 
 
 
@@ -153,19 +160,6 @@ def _jsonify_db_value(key: str, value: Any) -> Any:
         return None
 
 
-def _pick_case_insensitive_value(item: Any, *keys: str) -> Any:
-    if not isinstance(item, dict):
-        return None
-    for key in keys:
-        if key in item and item[key] is not None:
-            return item[key]
-        key_lc = str(key or "").strip().lower()
-        for actual_key, actual_value in item.items():
-            if str(actual_key or "").strip().lower() == key_lc and actual_value is not None:
-                return actual_value
-    return None
-
-
 def _avatar_url_unified(
     *,
     account_dir: Path,
@@ -185,9 +179,10 @@ def _avatar_url_unified(
 def _load_group_nickname_map(
     *, account_dir: Path, contact_db_path: Path, chatroom_id: str,
     sender_usernames: list[str],
+    conn: Optional[sqlite3.Connection] = None,
 ) -> dict[str, str]:
     """Read group cards from the account's contact database."""
-    return _load_group_nickname_map_from_contact_db(contact_db_path, chatroom_id, sender_usernames)
+    return _load_group_nickname_map_from_contact_db(contact_db_path, chatroom_id, sender_usernames, conn=conn)
 
 
 def _resolve_sender_display_name(*, sender_username: str, sender_contact_rows: dict[str, sqlite3.Row], group_nicknames: Optional[dict[str, str]] = None) -> str:
@@ -241,43 +236,6 @@ def _row_get_value(row: Any, *keys: str) -> Any:
         except Exception:
             continue
     return None
-
-
-def _decode_msg_source(value: Any) -> str:
-    """Decode Msg.source / msg_source.
-
-    In recent PC WeChat message DBs this field is often a zstd-compressed
-    `<msgsource>...</msgsource>` XML payload. Reuse the message-content decoder
-    so live WCDB hex/base64/raw-blob representations are handled consistently.
-    """
-
-    try:
-        return _decode_message_content(None, value).strip()
-    except Exception:
-        return _decode_sqlite_text(value).strip()
-
-
-def _extract_at_usernames_from_source(value: Any) -> list[str]:
-    source_xml = _decode_msg_source(value)
-    if not source_xml:
-        return []
-    at_raw = _extract_xml_tag_text(source_xml, "atuserlist")
-    if not at_raw:
-        return []
-
-    out: list[str] = []
-    seen: set[str] = set()
-    for part in re.split(r"[,;\s]+", str(at_raw or "")):
-        username = part.strip()
-        if not username or username in seen:
-            continue
-        seen.add(username)
-        out.append(username)
-    return out
-
-
-
-
 
 
 def _normalize_chat_source(value: Optional[str]) -> str:
@@ -336,22 +294,6 @@ def _lookup_contact_alias(
 
 
 
-def _local_month_range_epoch_seconds(*, year: int, month: int) -> tuple[int, int]:
-    """Return [start, end) range as epoch seconds for local time month boundaries.
-
-    Notes:
-    - Uses local midnight boundaries (not +86400 * days) to stay DST-safe.
-    - Returned timestamps are integers (seconds).
-    """
-
-    start = datetime(int(year), int(month), 1)
-    if int(month) == 12:
-        end = datetime(int(year) + 1, 1, 1)
-    else:
-        end = datetime(int(year), int(month) + 1, 1)
-    return int(start.timestamp()), int(end.timestamp())
-
-
 def _local_day_range_epoch_seconds(*, date_str: str) -> tuple[int, int, str]:
     """Return [start, end) range as epoch seconds for local date boundaries.
 
@@ -379,7 +321,12 @@ def _local_day_range_epoch_seconds(*, date_str: str) -> tuple[int, int, str]:
 
 
 
-def _load_session_last_message_meta(account_dir: Path, usernames: list[str]) -> dict[str, dict[str, Any]]:
+def _load_session_last_message_meta(
+    account_dir: Path,
+    usernames: list[str],
+    *,
+    conn: Optional[sqlite3.Connection] = None,
+) -> dict[str, dict[str, Any]]:
     """Load per-session latest message cache used to correct stale SessionTable rows."""
 
     uniq = list(dict.fromkeys([str(u or "").strip() for u in usernames if str(u or "").strip()]))
@@ -387,19 +334,25 @@ def _load_session_last_message_meta(account_dir: Path, usernames: list[str]) -> 
         return {}
 
     session_db_path = resolve_account_database_dir(account_dir) / "session.db"
-    if not session_db_path.exists():
+    if conn is None and (not session_db_path.exists()):
         return {}
 
     out: dict[str, dict[str, Any]] = {}
-    conn = sqlite3.connect(str(session_db_path))
-    conn.row_factory = sqlite3.Row
+    owned_conn: Optional[sqlite3.Connection] = None
+    active_conn = conn
+    prev_row_factory = None
     try:
+        if active_conn is None:
+            owned_conn = open_sqlite_readonly(session_db_path)
+            active_conn = owned_conn
+        prev_row_factory = active_conn.row_factory
+        active_conn.row_factory = sqlite3.Row
         chunk_size = 900
         for i in range(0, len(uniq), chunk_size):
             chunk = uniq[i : i + chunk_size]
             placeholders = ",".join(["?"] * len(chunk))
             try:
-                rows = conn.execute(
+                rows = active_conn.execute(
                     "SELECT username, create_time, sort_seq, local_id, local_type, sender_username, preview "
                     f"FROM session_last_message WHERE username IN ({placeholders})",
                     chunk,
@@ -431,7 +384,10 @@ def _load_session_last_message_meta(account_dir: Path, usernames: list[str]) -> 
                     "preview": str(r["preview"] or "").strip(),
                 }
     finally:
-        conn.close()
+        if owned_conn is not None:
+            owned_conn.close()
+        elif active_conn is not None:
+            active_conn.row_factory = prev_row_factory
     return out
 
 
@@ -457,26 +413,38 @@ def _contact_flag_is_top(flag_value: Any) -> bool:
     return bool((flag_int >> 11) & 1)
 
 
-def _load_contact_top_flags(contact_db_path: Path, usernames: list[str]) -> dict[str, bool]:
+def _load_contact_top_flags(
+    contact_db_path: Path,
+    usernames: list[str],
+    *,
+    conn: Optional[sqlite3.Connection] = None,
+) -> dict[str, bool]:
     uniq = list(dict.fromkeys([str(u or "").strip() for u in usernames if str(u or "").strip()]))
     if not uniq:
         return {}
-    if not contact_db_path.exists():
+    if conn is None and (not contact_db_path.exists()):
         return {}
 
     out: dict[str, bool] = {}
-    conn = sqlite3.connect(str(contact_db_path))
-    conn.row_factory = sqlite3.Row
+    owned_conn: Optional[sqlite3.Connection] = None
+    active_conn = conn
+    prev_row_factory = None
     try:
+        if active_conn is None:
+            owned_conn = open_sqlite_readonly(contact_db_path)
+            active_conn = owned_conn
+        prev_row_factory = active_conn.row_factory
+        active_conn.row_factory = None
+
         def has_flag_column(table: str) -> bool:
             try:
-                rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+                rows = active_conn.execute(f"PRAGMA table_info({table})").fetchall()
             except Exception:
                 return False
             cols: set[str] = set()
             for r in rows:
                 try:
-                    cols.add(str(r["name"] if isinstance(r, sqlite3.Row) else r[1]).strip().lower())
+                    cols.add(str(r[1]).strip().lower())
                 except Exception:
                     continue
             return ("username" in cols) and ("flag" in cols)
@@ -490,7 +458,7 @@ def _load_contact_top_flags(contact_db_path: Path, usernames: list[str]) -> dict
                 chunk = uniq[i : i + chunk_size]
                 placeholders = ",".join(["?"] * len(chunk))
                 try:
-                    rows = conn.execute(
+                    rows = active_conn.execute(
                         f"SELECT username, flag FROM {table} WHERE username IN ({placeholders})",
                         chunk,
                     ).fetchall()
@@ -498,17 +466,20 @@ def _load_contact_top_flags(contact_db_path: Path, usernames: list[str]) -> dict
                     continue
 
                 for r in rows:
-                    username = str(_session_row_get(r, "username", "") or "").strip()
+                    username = str(r[0] or "").strip()
                     if not username:
                         continue
-                    is_top = _contact_flag_is_top(_session_row_get(r, "flag", 0))
+                    is_top = _contact_flag_is_top(r[1])
                     if is_top:
                         out[username] = True
                     else:
                         out.setdefault(username, False)
         return out
     finally:
-        conn.close()
+        if owned_conn is not None:
+            owned_conn.close()
+        elif active_conn is not None:
+            active_conn.row_factory = prev_row_factory
 
 
 def _normalize_session_type(value: Optional[str]) -> Optional[str]:
@@ -534,26 +505,44 @@ def _normalize_render_type_key(value: Any) -> str:
     return lower
 
 
+@router.get("/api/chat/review", dependencies=[Depends(local_only)], summary="消息回顾")
+def chat_review(account: str = Query(min_length=1, pattern=r"\S"), view: Literal["direct", "mentions"] = "direct",
+                days: int = 1, cursor: str | None = Query(None, pattern=r"^[0-9a-f]{64}:[1-9][0-9]{0,9}$"),
+                limit: int = Query(30, ge=1, le=100)):
+    from ..unified_search import review_messages
+
+    if days not in (1, 7):
+        raise HTTPException(422, "回顾范围仅支持今天或近 7 天。")
+    context = resolve_chat_account_context(account, persist_source=False)
+    if context.name != account:
+        raise HTTPException(400, "请使用当前聊天账号。")
+    try:
+        with account_work(context.account_dir):
+            return review_messages(context.account_dir, view, days, cursor, limit)
+    except (ValueError, sqlite3.Error, OSError) as error:
+        raise HTTPException(500, f"读取消息回顾失败：{error}") from error
+
+
 @router.get("/api/chat/search-index/status", summary="消息搜索索引状态")
-async def chat_search_index_status(account: Optional[str] = None, source: Optional[str] = None):
+def chat_search_index_status(account: Optional[str] = None, source: Optional[str] = None):
     account_dir = _resolve_account_dir(account)
     return get_chat_search_index_status(account_dir, source=_normalize_chat_source(source))
 
 
 @router.post("/api/chat/search-index/build", summary="构建/重建消息搜索索引")
-async def chat_search_index_build(account: Optional[str] = None, rebuild: bool = False, source: Optional[str] = None):
+def chat_search_index_build(account: Optional[str] = None, rebuild: bool = False, source: Optional[str] = None):
     account_dir = _resolve_account_dir(account)
     return start_chat_search_index_build(account_dir, rebuild=bool(rebuild), source=_normalize_chat_source(source))
 
 
 @router.get("/api/chat/session-last-message/status", summary="会话最后一条消息缓存表状态")
-async def session_last_message_status(account: Optional[str] = None):
+def session_last_message_status(account: Optional[str] = None):
     account_dir = _resolve_account_dir(account)
     return get_session_last_message_status(account_dir)
 
 
 @router.post("/api/chat/session-last-message/build", summary="构建/重建会话最后一条消息缓存表")
-async def session_last_message_build(
+def session_last_message_build(
     account: Optional[str] = None,
     rebuild: bool = False,
     include_hidden: bool = True,
@@ -569,7 +558,7 @@ async def session_last_message_build(
 
 
 @router.get("/api/chat/search-index/senders", summary="消息搜索索引发送者列表")
-async def chat_search_index_senders(
+def chat_search_index_senders(
     account: Optional[str] = None,
     username: Optional[str] = None,
     session_type: Optional[str] = None,
@@ -645,7 +634,7 @@ async def chat_search_index_senders(
         }
 
     index_db_path = get_chat_search_index_db_path(account_dir)
-    conn = sqlite3.connect(str(index_db_path))
+    conn = open_sqlite_readonly(index_db_path)
     conn.row_factory = sqlite3.Row
     try:
         where_parts: list[str] = ["sender_username <> ''"]
@@ -783,7 +772,7 @@ def _append_full_messages_from_rows(
         try:
             contact_db_path = resolve_account_database_dir(account_dir) / "contact.db"
             if contact_db_path.exists():
-                contact_conn = sqlite3.connect(str(contact_db_path))
+                contact_conn = open_sqlite_readonly(contact_db_path)
         except Exception:
             contact_conn = None
 
@@ -1269,6 +1258,7 @@ def _append_full_messages_from_rows(
                 "serverId": int(r["server_id"] or 0),
                 "serverIdStr": str(int(r["server_id"] or 0)) if int(r["server_id"] or 0) else "",
                 "type": local_type,
+                "subType": parsed["subType"] if local_type == 49 else local_type >> 32,
                 "createTime": create_time,
                 "sortSeq": sort_seq,
                 "senderUsername": sender_username,
@@ -1699,8 +1689,6 @@ def _postprocess_full_messages(*, merged: list[dict[str, Any]], sender_usernames
             elif rt == "emoji":
                 md5 = str(m.get("emojiMd5") or "")
                 if md5:
-                    existing_local: Optional[Path] = None
-
                     # The local endpoint resolves encrypted sources and exposes 404/422;
                     # message assembly must not bypass it or scan/decode every image.
                     try:
@@ -1787,7 +1775,7 @@ def _postprocess_full_messages(*, merged: list[dict[str, Any]], sender_usernames
 
 
 @router.get("/api/chat/accounts", summary="列出聊天账号")
-async def list_chat_accounts():
+def list_chat_accounts():
     """列出可用于聊天预览的账号（direct WCDB + legacy decrypted 兼容）。"""
     contexts = list_chat_account_contexts()
     accounts = [ctx.name for ctx in contexts]
@@ -2164,10 +2152,16 @@ def _persist_account_delete_plan(account_dir: Path, plan: dict[str, Any]) -> Non
 
 def _delete_chat_account_data(account_dir: Path, requested_account_name: str):
     from ..ai.service import get_ai_service
-    from ..snapshot_registry import SnapshotRegistryError
+    from ..snapshot_file_protection import remove_snapshot_tree
+    from ..snapshot_registry import SnapshotRegistryError, require_snapshot_generation_idle
+    from ..snapshot_retention import forget_deleted_account_history, retired_snapshot_directories
 
     try:
+        if retired_snapshot_directories(account_dir):
+            raise SnapshotRegistryError("账号有尚未清除的历史快照，请先在存储设置中清理历史快照。")
         cleanup_names, targets, backups, generations, plan = _account_delete_targets(account_dir, requested_account_name)
+        for generation in generations:
+            require_snapshot_generation_idle(generation)
     except SnapshotRegistryError:
         raise
     except (OSError, ValueError) as exc:
@@ -2187,8 +2181,13 @@ def _delete_chat_account_data(account_dir: Path, requested_account_name: str):
         removed_key_accounts = remove_account_family_keys_from_store(account_dir.name)
         stage = "remove_files"
         for target in targets:
-            shutil.rmtree(target)
+            if target in generations:
+                remove_snapshot_tree(target)
+            else:
+                shutil.rmtree(target)
             removed.append(str(target))
+        stage = "retention_metadata"
+        forget_deleted_account_history(account_dir)
     except Exception as exc:
         logger.exception("Account deletion failed at %s for %s", stage, account_dir.name)
         raise HTTPException(status_code=500, detail={
@@ -2206,7 +2205,6 @@ def _delete_chat_account_data(account_dir: Path, requested_account_name: str):
     }
 
 
-@router.get("/api/chat/sessions", summary="获取会话列表（聊天左侧列表）")
 def list_chat_sessions(
     request: Request,
     account: Optional[str] = None,
@@ -2215,7 +2213,7 @@ def list_chat_sessions(
     include_official: bool = False,
     preview: str = "latest",
     source: Optional[str] = None,
-):
+) -> dict[str, Any]:
     """从 session.db + contact.db 读取会话列表，用于前端聊天界面动态渲染联系人"""
     if limit <= 0:
         raise HTTPException(status_code=400, detail="Invalid limit.")
@@ -2243,7 +2241,10 @@ def list_chat_sessions(
     rows: list[Any]
 
     session_db_path = resolve_account_database_dir(account_dir) / "session.db"
-    sconn = sqlite3.connect(str(session_db_path))
+    filtered: list[Any] = []
+    raw_usernames: list[str] = []
+    session_last_meta: dict[str, dict[str, Any]] = {}
+    sconn = open_sqlite_readonly(session_db_path)
     sconn.row_factory = sqlite3.Row
     try:
         try:
@@ -2283,154 +2284,166 @@ def list_chat_sessions(
                 ORDER BY sort_timestamp DESC
                 """
             ).fetchall()
+
+        trace(
+            "rows:loaded",
+            rawCount=len(rows or []),
+        )
+
+        for r in rows:
+            username = _session_row_get(r, "username", "") or ""
+            if not username:
+                continue
+            if not include_hidden and int((_session_row_get(r, "is_hidden", 0) or 0)) == 1:
+                continue
+            if not _should_keep_session(username, include_official=include_official):
+                continue
+            filtered.append(r)
+
+        trace(
+            "rows:filtered",
+            filteredCount=len(filtered),
+        )
+
+        raw_usernames = [str(_session_row_get(r, "username", "") or "").strip() for r in filtered]
+        session_last_meta = _load_session_last_message_meta(account_dir, raw_usernames, conn=sconn)
     finally:
         sconn.close()
 
-    trace(
-        "rows:loaded",
-        rawCount=len(rows or []),
-
-    )
-
-    filtered: list[Any] = []
-    for r in rows:
-        username = _session_row_get(r, "username", "") or ""
-        if not username:
-            continue
-        if not include_hidden and int((_session_row_get(r, "is_hidden", 0) or 0)) == 1:
-            continue
-        if not _should_keep_session(username, include_official=include_official):
-            continue
-        filtered.append(r)
-
-    trace(
-        "rows:filtered",
-        filteredCount=len(filtered),
-    )
-
-    raw_usernames = [str(_session_row_get(r, "username", "") or "").strip() for r in filtered]
-    session_last_meta = _load_session_last_message_meta(account_dir, raw_usernames)
     trace(
         "session-last-message:loaded",
         metaCount=len(session_last_meta),
     )
 
-    top_flags = _load_contact_top_flags(contact_db_path, raw_usernames)
-    trace(
-        "top-flags:loaded",
-        usernameCount=len(raw_usernames),
-        topCount=sum(1 for value in top_flags.values() if value),
-    )
+    contact_conn: Optional[sqlite3.Connection] = None
+    if contact_db_path.exists():
+        contact_conn = open_sqlite_readonly(contact_db_path)
 
-    def _to_int(v: Any) -> int:
-        try:
-            return int(v or 0)
-        except Exception:
-            return 0
-
-    def _session_sort_key(row: Any) -> tuple[int, int, int, int]:
-        username = str(_session_row_get(row, "username", "") or "").strip()
-        sort_ts = _to_int(_session_row_get(row, "sort_timestamp", 0))
-        last_ts = _to_int(_session_row_get(row, "last_timestamp", 0))
-        latest_meta = session_last_meta.get(username) or {}
-        msg_ts = _to_int(latest_meta.get("create_time"))
-        msg_sort_seq = _to_int(latest_meta.get("sort_seq"))
-        msg_local_id = _to_int(latest_meta.get("local_id"))
-        return (
-            1 if bool(top_flags.get(username, False)) else 0,
-            max(sort_ts, last_ts, msg_ts),
-            max(msg_sort_seq, sort_ts, last_ts),
-            msg_local_id,
+    try:
+        top_flags = _load_contact_top_flags(contact_db_path, raw_usernames, conn=contact_conn)
+        trace(
+            "top-flags:loaded",
+            usernameCount=len(raw_usernames),
+            topCount=sum(1 for value in top_flags.values() if value),
         )
 
-    filtered.sort(key=_session_sort_key, reverse=True)
-    if len(filtered) > int(limit):
-        filtered = filtered[: int(limit)]
-
-    usernames: list[str] = []
-    for r in filtered:
-        username = str(_session_row_get(r, "username", "") or "").strip()
-        if username:
-            usernames.append(username)
-
-    enterprise_groups: set[str] = set()
-    group_usernames = [u for u in usernames if u.endswith("@chatroom")]
-    if group_usernames:
-        quoted_groups = ",".join("'" + u.replace("'", "''") + "'" for u in group_usernames)
-        # chat_room_status_ bit 17 marks WeCom interoperability groups.
-        group_sql = (
-            "SELECT username_ AS username FROM chat_room_info_detail "
-            "WHERE (chat_room_status_ & 131072) != 0 "
-            f"AND username_ IN ({quoted_groups})"
-        )
-        try:
-            group_rows = []
-            if contact_db_path.exists():
-                group_conn = sqlite3.connect(str(contact_db_path))
-                group_conn.row_factory = sqlite3.Row
-                try:
-                    group_rows = group_conn.execute(group_sql).fetchall()
-                finally:
-                    group_conn.close()
-            enterprise_groups = {
-                str(_session_row_get(row, "username", "") or "") for row in group_rows
-            }
-        except Exception as exc:
-            logger.warning("[sessions] failed to read enterprise group flags: %s", exc)
-
-    contact_rows = _load_contact_rows(contact_db_path, usernames)
-    enterprise_contacts = _load_enterprise_contact_info(contact_db_path, usernames)
-    local_avatar_usernames = _query_head_image_usernames(head_image_db_path, usernames)
-    trace(
-        "contacts:loaded",
-        usernameCount=len(usernames),
-        contactRowCount=len(contact_rows),
-        localAvatarCount=len(local_avatar_usernames),
-    )
-
-    # Some sessions (notably enterprise groups / openim-related IDs) may be missing from decrypted contact.db.
-
-
-    trace(
-        "contacts:loaded",
-        avatarUrlCount=0,
-    )
-
-    preview_mode = str(preview or "").strip().lower()
-    if preview_mode not in {"latest", "index", "session", "db", "none"}:
-        preview_mode = "latest"
-    if preview_mode == "index":
-        preview_mode = "latest"
-
-    last_previews: dict[str, str] = {}
-    # Offline snapshots are read directly: a prior cache must not hide a damaged shard.
-
-    def _is_generic_location_preview(value: Any) -> bool:
-        text = re.sub(r"\s+", " ", str(value or "").strip()).strip()
-        if not text:
-            return False
-        lowered = text.lower()
-        return lowered in {"[location]", "[位置]"} or lowered.endswith(": [location]") or lowered.endswith(": [位置]")
-
-    if preview_mode in {"latest", "db"}:
-        targets = (
-            usernames
-            if preview_mode == "db"
-            else [u for u in usernames if u and ((u not in last_previews) or _is_generic_location_preview(last_previews.get(u)))]
-        )
-        if targets:
+        def _to_int(v: Any) -> int:
             try:
-                legacy = _load_latest_message_previews(account_dir, targets)
+                return int(v or 0)
             except Exception:
-                raise
-            for u, v in legacy.items():
-                if v:
-                    last_previews[u] = v
+                return 0
 
-    group_sender_display_names: dict[str, str] = _build_group_sender_display_name_map(
-        contact_db_path,
-        last_previews,
-    )
+        def _session_sort_key(row: Any) -> tuple[int, int, int, int]:
+            username = str(_session_row_get(row, "username", "") or "").strip()
+            sort_ts = _to_int(_session_row_get(row, "sort_timestamp", 0))
+            last_ts = _to_int(_session_row_get(row, "last_timestamp", 0))
+            latest_meta = session_last_meta.get(username) or {}
+            msg_ts = _to_int(latest_meta.get("create_time"))
+            msg_sort_seq = _to_int(latest_meta.get("sort_seq"))
+            msg_local_id = _to_int(latest_meta.get("local_id"))
+            return (
+                1 if bool(top_flags.get(username, False)) else 0,
+                max(sort_ts, last_ts, msg_ts),
+                max(msg_sort_seq, sort_ts, last_ts),
+                msg_local_id,
+            )
+
+        filtered.sort(key=_session_sort_key, reverse=True)
+        if len(filtered) > int(limit):
+            filtered = filtered[: int(limit)]
+
+        usernames: list[str] = []
+        expected_ts_by_user: dict[str, int] = {}
+        for r in filtered:
+            username = str(_session_row_get(r, "username", "") or "").strip()
+            if username:
+                usernames.append(username)
+                ts = _to_int(_session_row_get(r, "sort_timestamp", 0))
+                if ts <= 0:
+                    ts = _to_int(_session_row_get(r, "last_timestamp", 0))
+                expected_ts_by_user[username] = ts
+
+        enterprise_groups: set[str] = set()
+        group_usernames = [u for u in usernames if u.endswith("@chatroom")]
+        if group_usernames and contact_conn is not None:
+            try:
+                for i in range(0, len(group_usernames), 900):
+                    chunk = group_usernames[i : i + 900]
+                    placeholders = ",".join(["?"] * len(chunk))
+                    # chat_room_status_ bit 17 marks WeCom interoperability groups.
+                    group_rows = contact_conn.execute(
+                        "SELECT username_ FROM chat_room_info_detail "
+                        f"WHERE (chat_room_status_ & 131072) != 0 AND username_ IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                    for row in group_rows:
+                        val = str(row[0] or "") if row else ""
+                        if val:
+                            enterprise_groups.add(val)
+            except Exception as exc:
+                logger.warning("[sessions] failed to read enterprise group flags: %s", exc)
+
+        contact_rows = _load_contact_rows(contact_db_path, usernames, conn=contact_conn)
+        enterprise_contacts = _load_enterprise_contact_info(contact_db_path, usernames, conn=contact_conn)
+        local_avatar_usernames = _query_head_image_usernames(head_image_db_path, usernames)
+        trace(
+            "contacts:loaded",
+            usernameCount=len(usernames),
+            contactRowCount=len(contact_rows),
+            localAvatarCount=len(local_avatar_usernames),
+        )
+
+        # Some sessions (notably enterprise groups / openim-related IDs) may be missing from decrypted contact.db.
+
+        trace(
+            "contacts:loaded",
+            avatarUrlCount=0,
+        )
+
+        preview_mode = str(preview or "").strip().lower()
+        if preview_mode not in {"latest", "index", "session", "db", "none"}:
+            preview_mode = "latest"
+        if preview_mode == "index":
+            preview_mode = "latest"
+
+        last_previews: dict[str, str] = {}
+        # Offline snapshots are read directly: a prior cache must not hide a damaged shard.
+
+        def _is_generic_location_preview(value: Any) -> bool:
+            text = re.sub(r"\s+", " ", str(value or "").strip()).strip()
+            if not text:
+                return False
+            lowered = text.lower()
+            return lowered in {"[location]", "[位置]"} or lowered.endswith(": [location]") or lowered.endswith(": [位置]")
+
+        if preview_mode in {"latest", "db"}:
+            targets = (
+                usernames
+                if preview_mode == "db"
+                else [u for u in usernames if u and ((u not in last_previews) or _is_generic_location_preview(last_previews.get(u)))]
+            )
+            if targets:
+                try:
+                    legacy = _load_latest_message_previews(
+                        account_dir,
+                        targets,
+                        expected_ts_by_user=expected_ts_by_user,
+                    )
+                except Exception:
+                    raise
+                for u, v in legacy.items():
+                    if v:
+                        last_previews[u] = v
+
+        group_sender_display_names: dict[str, str] = _build_group_sender_display_name_map(
+            contact_db_path,
+            last_previews,
+            conn=contact_conn,
+            known_contact_rows=contact_rows,
+        )
+    finally:
+        if contact_conn is not None:
+            contact_conn.close()
     unresolved = []
     for conv_username, preview_text in last_previews.items():
         if not str(conv_username or "").endswith("@chatroom"):
@@ -2585,32 +2598,1002 @@ def list_chat_sessions(
         "status": "success",
         "account": account_dir.name,
         "source": source_norm,
-
         "total": len(sessions),
         "sessions": sessions,
     }
 
 
-def _resolve_message_self_rowid(
-    conn: sqlite3.Connection,
-    account_dir: Path,
-) -> tuple[Optional[int], str]:
-    """Resolve the persisted identity, including account-directory collision suffixes."""
-
-    rowid, matched_username = resolve_account_self_rowid(conn, account_dir)
-    if rowid is not None:
-        return rowid, matched_username
-    source_username = resolve_account_username(account_dir)
-    if not source_username:
-        return rowid, matched_username
-    source_rowid, source_match = resolve_account_self_rowid(
-        conn,
-        account_dir,
-        candidates=(source_username,),
+@router.get("/api/chat/sessions", summary="获取会话列表（聊天左侧列表）")
+def list_chat_sessions_endpoint(
+    request: Request,
+    account: Optional[str] = None,
+    limit: int = 400,
+    include_hidden: bool = False,
+    include_official: bool = False,
+    preview: str = "latest",
+    source: Optional[str] = None,
+):
+    return JSONResponse(
+        content=list_chat_sessions(
+            request=request,
+            account=account,
+            limit=limit,
+            include_hidden=include_hidden,
+            include_official=include_official,
+            preview=preview,
+            source=source,
+        )
     )
-    if source_rowid is not None:
-        return source_rowid, source_match
-    return rowid, matched_username
+
+
+def _matches_sender_filter(
+    candidate_sender: str,
+    want_sender: str,
+    *,
+    is_sent: bool = False,
+    db_self_username: str = "",
+) -> bool:
+    cand = str(candidate_sender or "").strip()
+    target = str(want_sender or "").strip()
+    if not cand or not target:
+        return False
+    if cand == target:
+        return True
+    if is_sent and db_self_username:
+        return canonical_account_name(target) == canonical_account_name(db_self_username)
+    return False
+
+
+def _parse_chat_message_row(
+    r: Any,
+    *,
+    username: str,
+    is_group: bool,
+    account_dir: Path,
+    db_path: Path,
+    table_name: str,
+    my_rowid: Optional[int],
+    db_self_username: str,
+    resource_conn: Optional[sqlite3.Connection],
+    resource_chat_id: Optional[int],
+    contact_conn: Optional[sqlite3.Connection],
+    alias_cache: dict[str, str],
+    want_types: Optional[set[str]],
+    want_sender: Optional[str],
+    sender_usernames: list[str],
+    quote_usernames: list[str],
+    pat_usernames: set[str],
+    process_revocations: bool = True,
+) -> tuple[Optional[dict[str, Any]], bool]:
+    local_id = int(r["local_id"] or 0)
+    create_time = int(r["create_time"] or 0)
+    sort_seq = int(r["sort_seq"] or 0) if r["sort_seq"] is not None else 0
+    local_type = int(r["local_type"] or 0)
+    native_voice_transcript = (
+        _extract_voice_transcript_from_packed_info(_row_get_value(r, "packed_info_data"))
+        if local_type == 34
+        else ""
+    )
+    sender_username = _decode_sqlite_text(r["sender_username"]).strip()
+    raw_text = _decode_message_content(r["compress_content"], r["message_content"]).strip()
+    # Native pat/video records may store their actor in XML rather than Name2Id.
+    sender_from_xml = local_type in (266287972401, 43) and not sender_username
+    if sender_from_xml:
+        sender_username = _extract_sender_from_group_xml(raw_text, local_type=local_type)
+
+    if local_type != 10000 and (not sender_username):
+        raise sqlite3.DatabaseError(
+            f"Missing Name2Id sender mapping for local_id={local_id}, "
+            f"real_sender_id={r['real_sender_id']}."
+        )
+
+    is_sent = False
+    if sender_from_xml or local_type == 266287972401:
+        is_sent = sender_username == db_self_username
+    elif my_rowid is not None:
+        try:
+            is_sent = int(r["real_sender_id"] or 0) == int(my_rowid)
+        except Exception:
+            is_sent = False
+
+    at_usernames = _extract_at_usernames_from_source(_row_get_value(r, "msg_source", "source"))
+
+    sender_prefix = ""
+    if is_group and raw_text and (not raw_text.startswith("<")) and (not raw_text.startswith('"<')):
+        sender_alias = ""
+        sep = raw_text.find(":\n")
+        if sep > 0:
+            prefix = raw_text[:sep].strip()
+            if prefix and sender_username and prefix != sender_username:
+                strong_hint = prefix.startswith("wxid_") or prefix.endswith("@chatroom") or "@" in prefix
+                if not strong_hint:
+                    body_probe = raw_text[sep + 2 :].lstrip("\n").lstrip()
+                    body_is_xml = body_probe.startswith("<") or body_probe.startswith('"<')
+                    if not body_is_xml:
+                        sender_alias = _lookup_contact_alias(contact_conn, alias_cache, sender_username)
+        sender_prefix, raw_text = _split_group_sender_prefix(raw_text, sender_username, sender_alias)
+
+    if is_group and sender_prefix and (not sender_username):
+        sender_username = sender_prefix
+
+    if is_group and (not sender_username) and (raw_text.startswith("<") or raw_text.startswith('"<')):
+        xml_sender = _extract_sender_from_group_xml(raw_text)
+        if xml_sender:
+            sender_username = xml_sender
+
+    if is_sent:
+        sender_username = db_self_username
+    elif (not is_group) and (not sender_username):
+        sender_username = username
+
+    if want_sender is not None:
+        if not _matches_sender_filter(
+            sender_username,
+            want_sender,
+            is_sent=is_sent,
+            db_self_username=db_self_username,
+        ):
+            return None, False
+
+    render_type = "text"
+    content_text = raw_text
+    title = ""
+    url = ""
+    from_name = ""
+    from_username = ""
+    record_item = ""
+    image_md5 = ""
+    emoji_md5 = ""
+    emoji_url = ""
+    thumb_url = ""
+    image_url = ""
+    image_file_id = ""
+    image_group_type = ""
+    image_group_id = ""
+    image_group_count = 0
+    video_md5 = ""
+    video_thumb_md5 = ""
+    video_file_id = ""
+    video_thumb_file_id = ""
+    video_url = ""
+    video_thumb_url = ""
+    voice_length = ""
+    quote_username = ""
+    quote_title = ""
+    quote_content = ""
+    quote_thumb_url = ""
+    link_type = ""
+    link_style = ""
+    object_id = ""
+    object_nonce_id = ""
+    quote_server_id = ""
+    quote_type = ""
+    quote_voice_length = ""
+    amount = ""
+    cover_url = ""
+    file_size = ""
+    pay_sub_type = ""
+    transfer_status = ""
+    file_md5 = ""
+    transfer_id = ""
+    voip_type = ""
+    location_lat: Optional[float] = None
+    location_lng: Optional[float] = None
+    location_poiname = ""
+    location_label = ""
+    parsed: dict[str, Any] = {}
+
+    revoked_server_id = ""
+    revoked_local_id = 0
+    message_revoke_time = 0
+    revoke_original_status = ""
+    if local_type == 10000:
+        render_type = "system"
+        content_text = _parse_system_message_content(raw_text)
+        if process_revocations and "revokemsg" in raw_text.lower():
+            try:
+                parsed_rev = parse_revoke_xml(raw_text)
+                if parsed_rev:
+                    revoked_server_id = str(parsed_rev.get("newmsgid") or "")
+                    message_revoke_time = int(parsed_rev.get("revoketime") or create_time or 0)
+                    revoked = process_revocation_event(
+                        account_dir=account_dir,
+                        account_name=account_dir.name,
+                        username=username,
+                        xml_text=raw_text,
+                        revoke_time=create_time or int(time.time()),
+                        server_id=str(r["server_id"] or "0"),
+                        local_id=local_id,
+                        source_db=db_path.stem,
+                        source_table=table_name,
+                    )
+                    revoke_original_status = "captured" if revoked is not None else "unresolved"
+                    if revoked is not None:
+                        revoked_server_id = str(revoked["server_id"] or "")
+                        revoked_local_id = int(revoked["local_id"] or 0)
+                        message_revoke_time = int(revoked["revoke_time"])
+            except Exception as e:
+                logger.exception("[anti_revoke] process_revocation_event failed account=%s user=%s local_id=%s: %s", account_dir.name, username, local_id, e)
+                raise
+    elif local_type == 49:
+        parsed = _parse_app_message(raw_text)
+        render_type = str(parsed.get("renderType") or "text")
+        content_text = str(parsed.get("content") or "")
+        title = str(parsed.get("title") or "")
+        url = str(parsed.get("url") or "")
+        from_name = str(parsed.get("from") or "")
+        from_username = str(parsed.get("fromUsername") or "")
+        record_item = str(parsed.get("recordItem") or "")
+        quote_title = str(parsed.get("quoteTitle") or "")
+        quote_content = str(parsed.get("quoteContent") or "")
+        quote_thumb_url = str(parsed.get("quoteThumbUrl") or "")
+        link_type = str(parsed.get("linkType") or "")
+        link_style = str(parsed.get("linkStyle") or "")
+        object_id = str(parsed.get("objectId") or "")
+        object_nonce_id = str(parsed.get("objectNonceId") or "")
+        quote_username = str(parsed.get("quoteUsername") or "")
+        quote_server_id = str(parsed.get("quoteServerId") or "")
+        quote_type = str(parsed.get("quoteType") or "")
+        quote_voice_length = str(parsed.get("quoteVoiceLength") or "")
+        amount = str(parsed.get("amount") or "")
+        cover_url = str(parsed.get("coverUrl") or "")
+        thumb_url = str(parsed.get("thumbUrl") or "")
+        file_size = str(parsed.get("size") or "")
+        pay_sub_type = str(parsed.get("paySubType") or "")
+        file_md5 = str(parsed.get("fileMd5") or "")
+        transfer_id = str(parsed.get("transferId") or "")
+
+        if render_type == "transfer":
+            # 直接从原始 XML 提取 transferid（可能在 wcpayinfo 内）
+            if not transfer_id:
+                transfer_id = _extract_xml_tag_or_attr(raw_text, "transferid") or ""
+            transfer_status = _infer_transfer_status_text(
+                is_sent=is_sent,
+                paysubtype=pay_sub_type,
+                receivestatus=str(parsed.get("receiveStatus") or ""),
+                sendertitle=str(parsed.get("senderTitle") or ""),
+                receivertitle=str(parsed.get("receiverTitle") or ""),
+                senderdes=str(parsed.get("senderDes") or ""),
+                receiverdes=str(parsed.get("receiverDes") or ""),
+            )
+            if not content_text:
+                content_text = transfer_status or "转账"
+    elif local_type == 266287972401:
+        render_type = "system"
+        template = _extract_xml_tag_text(raw_text, "template")
+        if template:
+            pat_usernames.update({m.group(1) for m in re.finditer(r"\$\{([^}]+)\}", template) if m.group(1)})
+            content_text = "[拍一拍]"
+        else:
+            content_text = "[拍一拍]"
+    elif local_type == 244813135921:
+        render_type = "quote"
+        parsed = _parse_app_message(raw_text)
+        content_text = str(parsed.get("content") or "[引用消息]")
+        quote_title = str(parsed.get("quoteTitle") or "")
+        quote_content = str(parsed.get("quoteContent") or "")
+        quote_thumb_url = str(parsed.get("quoteThumbUrl") or "")
+        link_type = str(parsed.get("linkType") or "")
+        link_style = str(parsed.get("linkStyle") or "")
+        quote_username = str(parsed.get("quoteUsername") or "")
+        quote_server_id = str(parsed.get("quoteServerId") or "")
+        quote_type = str(parsed.get("quoteType") or "")
+        quote_voice_length = str(parsed.get("quoteVoiceLength") or "")
+    elif local_type == 3:
+        render_type = "image"
+        image_group_info = _extract_image_group_info(raw_text)
+        image_group_type = str(image_group_info.get("type") or "")
+        image_group_id = str(image_group_info.get("id") or "")
+        image_group_count = int(image_group_info.get("count") or 0)
+        xml_md5s = _extract_image_md5_candidates(raw_text)
+        image_md5 = xml_md5s[0] if xml_md5s else ""
+
+        # Prefer message_resource.db md5 for local files: XML md5 frequently differs from the on-disk *.dat basename
+        # (especially for *_t.dat thumbnails), causing the media endpoint to 404.
+        if resource_conn is not None:
+            try:
+                resource_md5 = _lookup_resource_md5(
+                    resource_conn,
+                    resource_chat_id,
+                    message_local_type=local_type,
+                    server_id=int(r["server_id"] or 0),
+                    local_id=local_id,
+                    create_time=create_time,
+                )
+            except Exception:
+                resource_md5 = ""
+            resource_md5 = str(resource_md5 or "").strip().lower()
+            if len(resource_md5) == 32 and all(c in "0123456789abcdef" for c in resource_md5):
+                image_md5 = resource_md5
+
+        packed_md5 = _extract_md5_from_packed_info(r["packed_info_data"])
+        if packed_md5:
+            image_md5 = packed_md5
+
+        image_url, image_file_id, _ = _extract_image_cdn_refs(raw_text)
+        content_text = "[图片]"
+    elif local_type == 34:
+        render_type = "voice"
+        duration = _extract_xml_attr(raw_text, "voicelength")
+        voice_length = duration
+        content_text = f"[语音 {duration}秒]" if duration else "[语音]"
+    elif local_type == 43 or local_type == 62:
+        render_type = "video"
+        video_md5 = _extract_xml_attr(raw_text, "md5")
+        video_thumb_md5 = _extract_xml_attr(raw_text, "cdnthumbmd5")
+        video_thumb_url_or_id = _extract_xml_attr(raw_text, "cdnthumburl") or _extract_xml_tag_text(
+            raw_text, "cdnthumburl"
+        )
+        video_url_or_id = _extract_xml_attr(raw_text, "cdnvideourl") or _extract_xml_tag_text(
+            raw_text, "cdnvideourl"
+        )
+
+        video_thumb_url = (
+            video_thumb_url_or_id
+            if str(video_thumb_url_or_id or "").strip().lower().startswith(("http://", "https://"))
+            else ""
+        )
+        video_url = (
+            video_url_or_id
+            if str(video_url_or_id or "").strip().lower().startswith(("http://", "https://"))
+            else ""
+        )
+        video_thumb_file_id = "" if video_thumb_url else (str(video_thumb_url_or_id or "").strip() or "")
+        video_file_id = "" if video_url else (str(video_url_or_id or "").strip() or "")
+        if (not video_thumb_md5) and resource_conn is not None:
+            video_thumb_md5 = _lookup_resource_md5(
+                resource_conn,
+                resource_chat_id,
+                message_local_type=local_type,
+                server_id=int(r["server_id"] or 0),
+                local_id=local_id,
+                create_time=create_time,
+            )
+
+        if not _is_hex_md5(video_thumb_md5):
+            packed_md5 = _extract_md5_from_packed_info(r["packed_info_data"])
+            if packed_md5:
+                video_thumb_md5 = packed_md5
+        # Match WeFlow video lookup: packed_info_data may be the local msg/video basename.
+        # Keep XML md5/file_id as fallback, but prefer the packed token for local playback.
+        try:
+            packed_val = r["packed_info_data"]
+        except Exception:
+            try:
+                packed_val = r.get("packed_info_data")  # type: ignore[attr-defined]
+            except Exception:
+                packed_val = None
+        packed_video_token = _extract_md5_from_packed_info(packed_val)
+        if packed_video_token:
+            video_md5 = packed_video_token
+            if not _is_hex_md5(video_thumb_md5):
+                video_thumb_md5 = packed_video_token
+                video_thumb_file_id = ""
+        content_text = "[视频]"
+    elif local_type == 47:
+        render_type = "emoji"
+        emoji_md5 = _extract_xml_attr(raw_text, "md5")
+        if not emoji_md5:
+            emoji_md5 = _extract_xml_tag_text(raw_text, "md5")
+        emoji_url = _extract_xml_attr(raw_text, "cdnurl")
+        if not emoji_url:
+            emoji_url = _extract_xml_tag_text(raw_text, "cdn_url")
+        if (not emoji_md5) and resource_conn is not None:
+            emoji_md5 = _lookup_resource_md5(
+                resource_conn,
+                resource_chat_id,
+                message_local_type=local_type,
+                server_id=int(r["server_id"] or 0),
+                local_id=local_id,
+                create_time=create_time,
+            )
+        content_text = "[表情]"
+    elif local_type == 48:
+        parsed = _parse_location_message(raw_text)
+        render_type = str(parsed.get("renderType") or "location")
+        content_text = str(parsed.get("content") or "[Location]")
+        location_lat = parsed.get("locationLat")
+        location_lng = parsed.get("locationLng")
+        location_poiname = str(parsed.get("locationPoiname") or "")
+        location_label = str(parsed.get("locationLabel") or "")
+    elif local_type == 50:
+        render_type = "voip"
+        try:
+            block = raw_text
+            m_voip = re.search(
+                r"(<VoIPBubbleMsg[^>]*>.*?</VoIPBubbleMsg>)",
+                raw_text,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            if m_voip:
+                block = m_voip.group(1) or raw_text
+            room_type = str(_extract_xml_tag_text(block, "room_type") or "").strip()
+            if room_type == "0":
+                voip_type = "video"
+            elif room_type == "1":
+                voip_type = "audio"
+
+            voip_msg = str(_extract_xml_tag_text(block, "msg") or "").strip()
+            content_text = voip_msg or "通话"
+        except Exception:
+            content_text = "通话"
+    elif local_type != 1:
+        if not content_text:
+            content_text = _infer_message_brief_by_local_type(local_type)
+        else:
+            if content_text.startswith("<") or content_text.startswith('"<'):
+                parsed_special = False
+                if "<appmsg" in content_text.lower():
+                    parsed = _parse_app_message(content_text)
+                    rt = str(parsed.get("renderType") or "")
+                    if rt and rt != "text":
+                        parsed_special = True
+                        render_type = rt
+                        content_text = str(parsed.get("content") or content_text)
+                        title = str(parsed.get("title") or title)
+                        url = str(parsed.get("url") or url)
+                        from_name = str(parsed.get("from") or from_name)
+                        from_username = str(parsed.get("fromUsername") or from_username)
+                        record_item = str(parsed.get("recordItem") or record_item)
+                        quote_title = str(parsed.get("quoteTitle") or quote_title)
+                        quote_content = str(parsed.get("quoteContent") or quote_content)
+                        quote_thumb_url = str(parsed.get("quoteThumbUrl") or quote_thumb_url)
+                        link_type = str(parsed.get("linkType") or link_type)
+                        link_style = str(parsed.get("linkStyle") or link_style)
+                        object_id = str(parsed.get("objectId") or object_id)
+                        object_nonce_id = str(parsed.get("objectNonceId") or object_nonce_id)
+                        amount = str(parsed.get("amount") or amount)
+                        cover_url = str(parsed.get("coverUrl") or cover_url)
+                        thumb_url = str(parsed.get("thumbUrl") or thumb_url)
+                        file_size = str(parsed.get("size") or file_size)
+                        pay_sub_type = str(parsed.get("paySubType") or pay_sub_type)
+                        file_md5 = str(parsed.get("fileMd5") or file_md5)
+                        transfer_id = str(parsed.get("transferId") or transfer_id)
+                        quote_username = str(parsed.get("quoteUsername") or quote_username)
+                        quote_server_id = str(parsed.get("quoteServerId") or quote_server_id)
+                        quote_type = str(parsed.get("quoteType") or quote_type)
+                        quote_voice_length = str(parsed.get("quoteVoiceLength") or quote_voice_length)
+
+                        if render_type == "transfer":
+                            if not transfer_id:
+                                transfer_id = _extract_xml_tag_or_attr(content_text, "transferid") or ""
+                            transfer_status = _infer_transfer_status_text(
+                                is_sent=is_sent,
+                                paysubtype=pay_sub_type,
+                                receivestatus=str(parsed.get("receiveStatus") or ""),
+                                sendertitle=str(parsed.get("senderTitle") or ""),
+                                receivertitle=str(parsed.get("receiverTitle") or ""),
+                                senderdes=str(parsed.get("senderDes") or ""),
+                                receiverdes=str(parsed.get("receiverDes") or ""),
+                            )
+                            if not content_text:
+                                content_text = transfer_status or "转账"
+
+                if not parsed_special:
+                    t = _extract_xml_tag_text(content_text, "title")
+                    d = _extract_xml_tag_text(content_text, "des")
+                    content_text = t or d or _infer_message_brief_by_local_type(local_type)
+
+    if not content_text:
+        content_text = _infer_message_brief_by_local_type(local_type)
+
+    if want_types is not None:
+        rt_key = _normalize_render_type_key(render_type)
+        if rt_key not in want_types:
+            return None, True
+
+    if sender_username:
+        sender_usernames.append(sender_username)
+    if quote_username:
+        quote_usernames.append(str(quote_username).strip())
+
+    return (
+        {
+            "id": f"{db_path.stem}:{table_name}:{local_id}",
+            "localId": local_id,
+            "serverId": int(r["server_id"] or 0),
+            "serverIdStr": str(int(r["server_id"] or 0)) if int(r["server_id"] or 0) else "",
+            "type": local_type,
+            "subType": parsed["subType"] if local_type == 49 else local_type >> 32,
+            "createTime": create_time,
+            "sortSeq": sort_seq,
+            "senderUsername": sender_username,
+            "isSent": bool(is_sent),
+            "renderType": render_type,
+            "content": content_text,
+            "atUsernames": at_usernames,
+            "atUsers": [],
+            "title": title,
+            "url": url,
+            "linkType": link_type,
+            "linkStyle": link_style,
+            "objectId": object_id,
+            "objectNonceId": object_nonce_id,
+            "from": from_name,
+            "fromUsername": from_username,
+            "recordItem": record_item,
+            "imageMd5": image_md5,
+            "imageFileId": image_file_id,
+            "imageGroupType": image_group_type,
+            "imageGroupId": image_group_id,
+            "imageGroupCount": image_group_count,
+            "emojiMd5": emoji_md5,
+            "emojiUrl": emoji_url,
+            "thumbUrl": thumb_url,
+            "imageUrl": image_url,
+            "videoMd5": video_md5,
+            "videoThumbMd5": video_thumb_md5,
+            "videoFileId": video_file_id,
+            "videoThumbFileId": video_thumb_file_id,
+            "videoUrl": video_url,
+            "videoThumbUrl": video_thumb_url,
+            "voiceLength": voice_length,
+            "voiceTranscript": native_voice_transcript,
+            "voiceTranscriptStatus": "success" if native_voice_transcript else "idle",
+            "voiceTranscriptError": "",
+            "voiceTranscriptLanguage": "",
+            "voiceTranscriptModel": "wechat-native" if native_voice_transcript else "",
+            "voipType": voip_type,
+            "quoteUsername": str(quote_username).strip(),
+            "quoteServerId": str(quote_server_id).strip(),
+            "quoteType": str(quote_type).strip(),
+            "quoteVoiceLength": str(quote_voice_length).strip(),
+            "quoteTitle": quote_title,
+            "quoteContent": quote_content,
+            "quoteThumbUrl": quote_thumb_url,
+            "amount": amount,
+            "coverUrl": cover_url,
+            "fileSize": file_size,
+            "fileMd5": file_md5,
+            "paySubType": pay_sub_type,
+            "transferStatus": transfer_status,
+            "transferId": transfer_id,
+            "locationLat": location_lat,
+            "locationLng": location_lng,
+            "locationPoiname": location_poiname,
+            "locationLabel": location_label,
+            "revokedServerId": revoked_server_id,
+            "revokedLocalId": revoked_local_id,
+            "revokeTime": message_revoke_time,
+            "revokeOriginalStatus": revoke_original_status,
+            "_rawText": raw_text if local_type in (10000, 266287972401) else "",
+        },
+        True,
+    )
+
+
+def _hydrate_chat_message_rows_by_local_ids(
+    targets: list[tuple[Path, str, int]],
+    *,
+    username: str,
+    account_dir: Path,
+    resource_conn: Optional[sqlite3.Connection],
+    resource_chat_id: Optional[int],
+    contact_conn: Optional[sqlite3.Connection],
+    alias_cache: dict[str, str],
+    sender_usernames: list[str],
+    quote_usernames: list[str],
+    pat_usernames: set[str],
+    process_revocations: bool = True,
+    conns_by_path: Optional[dict[Path, sqlite3.Connection]] = None,
+) -> dict[str, dict[str, Any]]:
+    if not targets:
+        return {}
+    is_group = bool(username.endswith("@chatroom"))
+    self_username = resolve_account_self_username(account_dir)
+    grouped: dict[tuple[Path, str], list[int]] = {}
+    for db_path, table_name, local_id in targets:
+        grouped.setdefault((db_path, table_name), []).append(int(local_id))
+
+    hydrated: dict[str, dict[str, Any]] = {}
+    for (db_path, table_name), local_ids in grouped.items():
+        borrowed_conn = conns_by_path.get(db_path) if conns_by_path else None
+        owned_conn: Optional[sqlite3.Connection] = None
+        conn: Optional[sqlite3.Connection] = borrowed_conn
+        prev_row_factory = None
+        prev_text_factory = None
+        try:
+            if conn is None:
+                owned_conn = open_sqlite_readonly(db_path)
+                conn = owned_conn
+            else:
+                prev_row_factory = conn.row_factory
+                prev_text_factory = conn.text_factory
+            conn.row_factory = sqlite3.Row
+            conn.text_factory = str
+            my_rowid, _matched_self_username = resolve_message_self_rowid(conn, account_dir)
+            db_self_username = _matched_self_username or self_username
+            quoted_table = _quote_ident(table_name)
+            has_packed_info_data = False
+            has_msg_source = False
+            try:
+                cols = conn.execute(f"PRAGMA table_info({quoted_table})").fetchall()
+                col_names = {str(c[1] or "").strip().lower() for c in cols}
+                has_packed_info_data = "packed_info_data" in col_names
+                has_msg_source = "source" in col_names
+            except Exception:
+                has_packed_info_data = False
+                has_msg_source = False
+
+            packed_select = (
+                "m.packed_info_data AS packed_info_data, " if has_packed_info_data else "NULL AS packed_info_data, "
+            )
+            source_select = "m.source AS msg_source, " if has_msg_source else "NULL AS msg_source, "
+            conn.text_factory = bytes
+
+            uniq_ids = list(dict.fromkeys(local_ids))
+            for chunk_start in range(0, len(uniq_ids), 400):
+                chunk = uniq_ids[chunk_start : chunk_start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                sql = (
+                    "SELECT "
+                    "m.local_id, m.server_id, m.local_type, m.sort_seq, m.real_sender_id, m.create_time, "
+                    "m.message_content, m.compress_content, "
+                    + packed_select
+                    + source_select
+                    + "n.user_name AS sender_username "
+                    f"FROM {quoted_table} m "
+                    "LEFT JOIN Name2Id n ON m.real_sender_id = n.rowid "
+                    f"WHERE m.local_id IN ({placeholders})"
+                )
+                for r in conn.execute(sql, chunk):
+                    parsed_row, _ = _parse_chat_message_row(
+                        r,
+                        username=username,
+                        is_group=is_group,
+                        account_dir=account_dir,
+                        db_path=db_path,
+                        table_name=table_name,
+                        my_rowid=my_rowid,
+                        db_self_username=db_self_username,
+                        resource_conn=resource_conn,
+                        resource_chat_id=resource_chat_id,
+                        contact_conn=contact_conn,
+                        alias_cache=alias_cache,
+                        want_types=None,
+                        want_sender=None,
+                        sender_usernames=sender_usernames,
+                        quote_usernames=quote_usernames,
+                        pat_usernames=pat_usernames,
+                        process_revocations=process_revocations,
+                    )
+                    if parsed_row is not None:
+                        hydrated[str(parsed_row["id"])] = parsed_row
+        except sqlite3.DatabaseError as e:
+            raise sqlite3.DatabaseError(f"Cannot read offline message database {db_path}: {e}") from e
+        finally:
+            if owned_conn is not None:
+                owned_conn.close()
+            elif borrowed_conn is not None:
+                borrowed_conn.row_factory = prev_row_factory
+                borrowed_conn.text_factory = prev_text_factory
+    return hydrated
+
+
+_NON_TRANSFER_CONTEXT_LOCAL_TYPES = frozenset({1, 3, 34, 43, 47, 48, 50, 62, 244813135921, 266287972401})
+
+
+def _collect_chat_messages_page(
+    *,
+    username: str,
+    account_dir: Path,
+    db_paths: list[Path],
+    resource_conn: Optional[sqlite3.Connection],
+    resource_chat_id: Optional[int],
+    slice_start: int,
+    slice_limit: int,
+    anti_revoke_want_types: Optional[set[str]] = None,
+) -> tuple[list[dict[str, Any]], bool, int, list[str], list[str], set[str]]:
+    """Two-phase pagination: merge/sort/slice lightweight row metadata first, then
+    zstd+XML+media hydrate only the requested window (plus transfer context only if needed)."""
+    is_group = bool(username.endswith("@chatroom"))
+    slice_start = max(0, int(slice_start))
+    slice_limit = max(0, int(slice_limit))
+    take = slice_start + slice_limit
+    take_probe = take + 1
+
+    candidates: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_non_system_servers: set[str] = set()
+    seen_non_system_scoped_locals: set[str] = set()
+    seen_non_system_bare_locals: set[str] = set()
+    has_more_any = False
+
+    open_shard_conns: dict[Path, sqlite3.Connection] = {}
+    contact_conn: Optional[sqlite3.Connection] = None
+
+    try:
+        # Phase 1: read only lightweight ordering columns from each shard (no zstd/XML/blob overflow).
+        # Keep connections open for shards that yielded candidates so Phase 2 avoids re-opening
+        # and re-parsing sqlite_master schema on the winning shard(s).
+        for db_path in db_paths:
+            conn: Optional[sqlite3.Connection] = None
+            keep_conn = False
+            try:
+                conn = open_sqlite_readonly(db_path)
+                table_name = _resolve_msg_table_name(conn, username)
+                if not table_name:
+                    continue
+                quoted_table = _quote_ident(table_name)
+                sql_meta = (
+                    "SELECT m.local_id, m.server_id, m.local_type, m.sort_seq, m.create_time "
+                    f"FROM {quoted_table} m "
+                    "ORDER BY m.create_time DESC, m.sort_seq DESC, m.local_id DESC "
+                    "LIMIT ?"
+                )
+                scanned = 0
+                for r in conn.execute(sql_meta, (take_probe,)):
+                    if scanned == take:
+                        has_more_any = True
+                        break
+                    scanned += 1
+                    local_id = int(r[0] or 0)
+                    mid = f"{db_path.stem}:{table_name}:{local_id}"
+                    if mid in seen_ids:
+                        continue
+                    seen_ids.add(mid)
+
+                    server_id_int = int(r[1] or 0)
+                    local_type = int(r[2] or 0)
+                    sort_seq = int(r[3] or 0) if r[3] is not None else 0
+                    create_time = int(r[4] or 0)
+                    server_id_str = str(server_id_int) if server_id_int else ""
+                    is_sys = 1 if local_type in (10000, 266287972401) else 0
+
+                    if not is_sys:
+                        if server_id_str and server_id_str != "0":
+                            seen_non_system_servers.add(server_id_str)
+                        if local_id > 0 and server_id_str in ("", "0"):
+                            seen_non_system_scoped_locals.add(f"{db_path.stem}:{table_name}:{local_id}")
+                            seen_non_system_bare_locals.add(str(local_id))
+
+                    candidates.append(
+                        {
+                            "kind": "db",
+                            "id": mid,
+                            "db_path": db_path,
+                            "table_name": table_name,
+                            "local_id": local_id,
+                            "local_type": local_type,
+                            "sort_key": (create_time, sort_seq, local_id, is_sys),
+                        }
+                    )
+                if scanned > 0:
+                    open_shard_conns[db_path] = conn
+                    keep_conn = True
+            except sqlite3.DatabaseError as e:
+                raise sqlite3.DatabaseError(f"Cannot read offline message database {db_path}: {e}") from e
+            finally:
+                if conn is not None and not keep_conn:
+                    conn.close()
+
+        def _append_missing_revoked_candidates(rows: list[dict[str, Any]]) -> bool:
+            added = False
+            for rev_row in rows:
+                rsid = str(rev_row.get("server_id") or "").strip()
+                rlid = int(rev_row.get("local_id") or 0)
+                source_db, source_table = str(rev_row.get("source_db") or ""), str(rev_row.get("source_table") or "")
+                has_scope = bool(source_db and source_table)
+                scoped_identity = f"{source_db}:{source_table}:{rlid}" if has_scope else ""
+                if rsid and rsid != "0":
+                    already_present = rsid in seen_non_system_servers
+                else:
+                    already_present = rlid > 0 and (
+                        scoped_identity in seen_non_system_scoped_locals
+                        if has_scope
+                        else str(rlid) in seen_non_system_bare_locals
+                    )
+                if already_present:
+                    continue
+
+                chat_item = format_revoked_message_as_chat_item(rev_row, account_dir)
+                if not chat_item:
+                    continue
+                if anti_revoke_want_types is not None:
+                    rt_key = _normalize_render_type_key(chat_item.get("renderType"))
+                    if rt_key not in anti_revoke_want_types:
+                        continue
+
+                cts = int(chat_item.get("createTime") or 0)
+                sseq = int(chat_item.get("sortSeq") or 0)
+                lid = int(chat_item.get("localId") or 0)
+                is_sys = 1 if (chat_item.get("renderType") == "system" or int(chat_item.get("type") or 0) == 10000) else 0
+                candidates.append(
+                    {
+                        "kind": "revoked",
+                        "id": str(chat_item.get("id") or ""),
+                        "item": chat_item,
+                        "sort_key": (cts, sseq, lid, is_sys),
+                    }
+                )
+                added = True
+                if rsid and rsid != "0":
+                    seen_non_system_servers.add(rsid)
+                if rlid > 0 and rsid in ("", "0"):
+                    if has_scope:
+                        seen_non_system_scoped_locals.add(scoped_identity)
+                    seen_non_system_bare_locals.add(str(rlid))
+            return added
+
+        # Merge already-captured anti-revoke records before slicing so sort/offset/hasMore stay exact.
+        try:
+            revoked_map = get_revoked_messages_map(account_dir, username)
+            revoked_list = get_revoked_messages_list(account_dir, username)
+        except Exception as e:
+            logger.exception(
+                "[anti_revoke] Failed to read revoked messages account=%s user=%s: %s",
+                account_dir.name,
+                username,
+                e,
+            )
+            raise
+
+        _append_missing_revoked_candidates(revoked_list)
+
+        candidates.sort(key=lambda c: c["sort_key"], reverse=True)
+        total_candidates = len(candidates)
+        window_candidates = candidates[slice_start : slice_start + slice_limit] if slice_start < total_candidates else []
+
+        sender_usernames: list[str] = []
+        quote_usernames: list[str] = []
+        pat_usernames: set[str] = set()
+        if not window_candidates:
+            return [], has_more_any, total_candidates, sender_usernames, quote_usernames, pat_usernames
+
+        # Phase 2: hydrate only the DB rows that actually belong to the requested slice.
+        alias_cache: dict[str, str] = {}
+        if is_group:
+            try:
+                contact_db_path = resolve_account_database_dir(account_dir) / "contact.db"
+                if contact_db_path.exists():
+                    contact_conn = open_sqlite_readonly(contact_db_path)
+            except Exception:
+                contact_conn = None
+
+        page_targets = [
+            (c["db_path"], c["table_name"], c["local_id"])
+            for c in window_candidates
+            if c["kind"] == "db"
+        ]
+        hydrated_map = _hydrate_chat_message_rows_by_local_ids(
+            page_targets,
+            username=username,
+            account_dir=account_dir,
+            resource_conn=resource_conn,
+            resource_chat_id=resource_chat_id,
+            contact_conn=contact_conn,
+            alias_cache=alias_cache,
+            sender_usernames=sender_usernames,
+            quote_usernames=quote_usernames,
+            pat_usernames=pat_usernames,
+            conns_by_path=open_shard_conns,
+        )
+
+        def _build_window_messages(slice_candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            for c in slice_candidates:
+                if c["kind"] == "revoked":
+                    out.append(c["item"])
+                else:
+                    msg = hydrated_map.get(c["id"])
+                    if msg is not None:
+                        out.append(msg)
+            return out
+
+        window_messages = _build_window_messages(window_candidates)
+
+        # If a newly seen revokemsg was captured during hydration, merge only the newly captured
+        # records into the global candidate list (preserving Phase 1 dedup) and re-slice cleanly.
+        if any(m.get("revokeOriginalStatus") == "captured" for m in window_messages):
+            revoked_map = get_revoked_messages_map(account_dir, username)
+            fresh_revoked_list = get_revoked_messages_list(account_dir, username)
+            if _append_missing_revoked_candidates(fresh_revoked_list):
+                candidates.sort(key=lambda c: c["sort_key"], reverse=True)
+                total_candidates = len(candidates)
+                window_candidates = (
+                    candidates[slice_start : slice_start + slice_limit] if slice_start < total_candidates else []
+                )
+                extra_targets = [
+                    (c["db_path"], c["table_name"], c["local_id"])
+                    for c in window_candidates
+                    if c["kind"] == "db" and c["id"] not in hydrated_map
+                ]
+                if extra_targets:
+                    extra_map = _hydrate_chat_message_rows_by_local_ids(
+                        extra_targets,
+                        username=username,
+                        account_dir=account_dir,
+                        resource_conn=resource_conn,
+                        resource_chat_id=resource_chat_id,
+                        contact_conn=contact_conn,
+                        alias_cache=alias_cache,
+                        sender_usernames=sender_usernames,
+                        quote_usernames=quote_usernames,
+                        pat_usernames=pat_usernames,
+                        conns_by_path=open_shard_conns,
+                    )
+                    hydrated_map.update(extra_map)
+                window_messages = _build_window_messages(window_candidates)
+
+        # If any transfer exists in the page, hydrate transfer/system peers across the Phase 1
+        # candidate window (matching legacy multi-shard take coverage) without triggering side-effect
+        # revocation capture on off-page system rows.
+        if any(m.get("renderType") == "transfer" for m in window_messages):
+            hydrated_ids = set(hydrated_map.keys())
+            window_ids = {str(m.get("id") or "") for m in window_messages}
+            context_targets = [
+                (c["db_path"], c["table_name"], c["local_id"])
+                for c in candidates
+                if c["kind"] == "db"
+                and c["id"] not in hydrated_ids
+                and c["local_type"] not in _NON_TRANSFER_CONTEXT_LOCAL_TYPES
+            ]
+            context_map = _hydrate_chat_message_rows_by_local_ids(
+                context_targets,
+                username=username,
+                account_dir=account_dir,
+                resource_conn=resource_conn,
+                resource_chat_id=resource_chat_id,
+                contact_conn=contact_conn,
+                alias_cache=alias_cache,
+                sender_usernames=[],
+                quote_usernames=[],
+                pat_usernames=set(),
+                process_revocations=False,
+                conns_by_path=open_shard_conns,
+            )
+            revoked_context = [
+                c["item"]
+                for c in candidates
+                if c["kind"] == "revoked"
+                and c["id"] not in window_ids
+                and c["item"].get("renderType") in ("transfer", "system")
+            ]
+            _postprocess_transfer_messages([*window_messages, *context_map.values(), *revoked_context])
+        else:
+            _postprocess_transfer_messages(window_messages)
+
+        if revoked_map:
+            for m in window_messages:
+                if m.get("isRevoked"):
+                    continue
+                m_type = int(m.get("type") or 0)
+                if m_type == 10000 or m.get("renderType") == "system":
+                    continue
+                sid = str(m.get("serverIdStr") or m.get("serverId") or "").strip()
+                lid = int(m.get("localId") or 0)
+                match = None
+                if sid and sid != "0":
+                    match = revoked_map.get(f"server:{sid}")
+                elif lid > 0:
+                    source_db, source_table = str(m.get("db") or ""), str(m.get("table") or "")
+                    if not (source_db and source_table):
+                        id_parts = str(m.get("id") or "").split(":", 2)
+                        if len(id_parts) == 3 and id_parts[0] and id_parts[1]:
+                            source_db, source_table = id_parts[0], id_parts[1]
+                    local_match = None
+                    if source_db and source_table:
+                        local_match = revoked_map.get(f"local:{source_db}:{source_table}:{lid}")
+                    if local_match is None:
+                        local_match = revoked_map.get(f"local:{lid}")
+                    if local_match is not None and str(local_match.get("server_id") or "").strip() in ("", "0"):
+                        match = local_match
+                if match is not None:
+                    m["isRevoked"] = True
+                    m["revokeTime"] = int(match.get("revoke_time") or m.get("createTime") or 0)
+    finally:
+        for shard_conn in open_shard_conns.values():
+            try:
+                shard_conn.close()
+            except Exception:
+                pass
+        if contact_conn is not None:
+            try:
+                contact_conn.close()
+            except Exception:
+                pass
+
+    return window_messages, has_more_any, total_candidates, sender_usernames, quote_usernames, pat_usernames
 
 
 def _collect_chat_messages(
@@ -2622,6 +3605,7 @@ def _collect_chat_messages(
     resource_chat_id: Optional[int],
     take: int,
     want_types: Optional[set[str]],
+    want_sender: Optional[str] = None,
 ) -> tuple[list[dict[str, Any]], bool, list[str], list[str], set[str]]:
     is_group = bool(username.endswith("@chatroom"))
     self_username = resolve_account_self_username(account_dir)
@@ -2642,20 +3626,20 @@ def _collect_chat_messages(
         try:
             contact_db_path = resolve_account_database_dir(account_dir) / "contact.db"
             if contact_db_path.exists():
-                contact_conn = sqlite3.connect(str(contact_db_path))
+                contact_conn = open_sqlite_readonly(contact_db_path)
         except Exception:
             contact_conn = None
 
     for db_path in db_paths:
         conn: Optional[sqlite3.Connection] = None
         try:
-            conn = sqlite3.connect(str(db_path))
+            conn = open_sqlite_readonly(db_path)
             conn.row_factory = sqlite3.Row
             table_name = _resolve_msg_table_name(conn, username)
             if not table_name:
                 continue
 
-            my_rowid, _matched_self_username = _resolve_message_self_rowid(
+            my_rowid, _matched_self_username = resolve_message_self_rowid(
                 conn,
                 account_dir,
             )
@@ -2677,6 +3661,27 @@ def _collect_chat_messages(
                 "m.packed_info_data AS packed_info_data, " if has_packed_info_data else "NULL AS packed_info_data, "
             )
             source_select = "m.source AS msg_source, " if has_msg_source else "NULL AS msg_source, "
+            where_sql = ""
+            sql_params: list[Any] = []
+            if want_sender:
+                sender_rowids: set[int] = set()
+                for sr in conn.execute(
+                    "SELECT rowid FROM Name2Id WHERE user_name = ?",
+                    (want_sender,),
+                ).fetchall():
+                    if sr is not None and sr[0] is not None:
+                        sender_rowids.add(int(sr[0]))
+                if my_rowid is not None and (
+                    want_sender == db_self_username
+                    or canonical_account_name(want_sender) == canonical_account_name(db_self_username)
+                ):
+                    sender_rowids.add(int(my_rowid))
+                candidates = "m.local_type = 43 AND COALESCE(TRIM(n.user_name), '') = ''"
+                if sender_rowids:
+                    sql_params = sorted(sender_rowids)
+                    placeholders = ",".join("?" for _ in sql_params)
+                    candidates = f"m.real_sender_id IN ({placeholders}) OR ({candidates})"
+                where_sql = f"WHERE COALESCE(m.local_type, 0) NOT IN (10000, 266287972401) AND ({candidates}) "
             sql_with_join = (
                 "SELECT "
                 "m.local_id, m.server_id, m.local_type, m.sort_seq, m.real_sender_id, m.create_time, "
@@ -2686,18 +3691,8 @@ def _collect_chat_messages(
                 + "n.user_name AS sender_username "
                 f"FROM {quoted_table} m "
                 "LEFT JOIN Name2Id n ON m.real_sender_id = n.rowid "
-                "ORDER BY m.create_time DESC, m.sort_seq DESC, m.local_id DESC "
-                "LIMIT ?"
-            )
-            sql_no_join = (
-                "SELECT "
-                "m.local_id, m.server_id, m.local_type, m.sort_seq, m.real_sender_id, m.create_time, "
-                "m.message_content, m.compress_content, "
-                + packed_select
-                + source_select
-                + "'' AS sender_username "
-                f"FROM {quoted_table} m "
-                "ORDER BY m.create_time DESC, m.sort_seq DESC, m.local_id DESC "
+                + where_sql
+                + "ORDER BY m.create_time DESC, m.sort_seq DESC, m.local_id DESC "
                 "LIMIT ?"
             )
 
@@ -2705,501 +3700,40 @@ def _collect_chat_messages(
             # compress_content reliably.
             conn.text_factory = bytes
 
-            try:
-                rows = conn.execute(sql_with_join, (take_probe,)).fetchall()
-            except Exception:
-                raise
-            if len(rows) > take:
-                has_more_any = True
-                rows = rows[:take]
-
+            # XML-only videos can belong to other people. Page each shard after sender attribution.
+            rows = conn.execute(sql_with_join, (*sql_params, -1 if want_sender else take_probe))
+            scanned = 0
             for r in rows:
-                local_id = int(r["local_id"] or 0)
-                create_time = int(r["create_time"] or 0)
-                sort_seq = int(r["sort_seq"] or 0) if r["sort_seq"] is not None else 0
-                local_type = int(r["local_type"] or 0)
-                native_voice_transcript = (
-                    _extract_voice_transcript_from_packed_info(_row_get_value(r, "packed_info_data"))
-                    if local_type == 34
-                    else ""
+                if not want_sender and scanned == take:
+                    has_more_any = True
+                    break
+                parsed_row, matched_sender = _parse_chat_message_row(
+                    r,
+                    username=username,
+                    is_group=is_group,
+                    account_dir=account_dir,
+                    db_path=db_path,
+                    table_name=table_name,
+                    my_rowid=my_rowid,
+                    db_self_username=db_self_username,
+                    resource_conn=resource_conn,
+                    resource_chat_id=resource_chat_id,
+                    contact_conn=contact_conn,
+                    alias_cache=alias_cache,
+                    want_types=want_types,
+                    want_sender=want_sender,
+                    sender_usernames=sender_usernames,
+                    quote_usernames=quote_usernames,
+                    pat_usernames=pat_usernames,
                 )
-                sender_username = _decode_sqlite_text(r["sender_username"]).strip()
-                raw_text = _decode_message_content(r["compress_content"], r["message_content"]).strip()
-                # Native pat/video records may store their actor in XML rather than Name2Id.
-                sender_from_xml = local_type in (266287972401, 43) and not sender_username
-                if sender_from_xml:
-                    sender_username = _extract_sender_from_group_xml(raw_text, local_type=local_type)
-
-                if local_type != 10000 and (not sender_username):
-                    raise sqlite3.DatabaseError(
-                        f"Missing Name2Id sender mapping for local_id={local_id}, "
-                        f"real_sender_id={r['real_sender_id']}."
-                    )
-
-                is_sent = False
-                if sender_from_xml or local_type == 266287972401:
-                    is_sent = sender_username == db_self_username
-                elif my_rowid is not None:
-                    try:
-                        is_sent = int(r["real_sender_id"] or 0) == int(my_rowid)
-                    except Exception:
-                        is_sent = False
-
-                at_usernames = _extract_at_usernames_from_source(_row_get_value(r, "msg_source", "source"))
-
-                sender_prefix = ""
-                if is_group and raw_text and (not raw_text.startswith("<")) and (not raw_text.startswith('"<')):
-                    sender_alias = ""
-                    sep = raw_text.find(":\n")
-                    if sep > 0:
-                        prefix = raw_text[:sep].strip()
-                        if prefix and sender_username and prefix != sender_username:
-                            strong_hint = prefix.startswith("wxid_") or prefix.endswith("@chatroom") or "@" in prefix
-                            if not strong_hint:
-                                body_probe = raw_text[sep + 2 :].lstrip("\n").lstrip()
-                                body_is_xml = body_probe.startswith("<") or body_probe.startswith('"<')
-                                if not body_is_xml:
-                                    sender_alias = _lookup_contact_alias(contact_conn, alias_cache, sender_username)
-                    sender_prefix, raw_text = _split_group_sender_prefix(raw_text, sender_username, sender_alias)
-
-                if is_group and sender_prefix and (not sender_username):
-                    sender_username = sender_prefix
-
-                if is_group and (not sender_username) and (raw_text.startswith("<") or raw_text.startswith('"<')):
-                    xml_sender = _extract_sender_from_group_xml(raw_text)
-                    if xml_sender:
-                        sender_username = xml_sender
-
-                if is_sent:
-                    sender_username = db_self_username
-                elif (not is_group) and (not sender_username):
-                    sender_username = username
-
-                render_type = "text"
-                content_text = raw_text
-                title = ""
-                url = ""
-                from_name = ""
-                from_username = ""
-                record_item = ""
-                image_md5 = ""
-                emoji_md5 = ""
-                emoji_url = ""
-                thumb_url = ""
-                image_url = ""
-                image_file_id = ""
-                image_group_type = ""
-                image_group_id = ""
-                image_group_count = 0
-                video_md5 = ""
-                video_thumb_md5 = ""
-                video_file_id = ""
-                video_thumb_file_id = ""
-                video_url = ""
-                video_thumb_url = ""
-                voice_length = ""
-                quote_username = ""
-                quote_title = ""
-                quote_content = ""
-                quote_thumb_url = ""
-                link_type = ""
-                link_style = ""
-                object_id = ""
-                object_nonce_id = ""
-                quote_server_id = ""
-                quote_type = ""
-                quote_voice_length = ""
-                amount = ""
-                cover_url = ""
-                file_size = ""
-                pay_sub_type = ""
-                transfer_status = ""
-                file_md5 = ""
-                transfer_id = ""
-                voip_type = ""
-                location_lat: Optional[float] = None
-                location_lng: Optional[float] = None
-                location_poiname = ""
-                location_label = ""
-
-                revoked_server_id = ""
-                revoked_local_id = 0
-                message_revoke_time = 0
-                revoke_original_status = ""
-                if local_type == 10000:
-                    render_type = "system"
-                    content_text = _parse_system_message_content(raw_text)
-                    if "revokemsg" in raw_text.lower():
-                        try:
-                            parsed_rev = parse_revoke_xml(raw_text)
-                            if parsed_rev:
-                                revoked_server_id = str(parsed_rev.get("newmsgid") or "")
-                                message_revoke_time = int(parsed_rev.get("revoketime") or create_time or 0)
-                                revoked = process_revocation_event(
-                                    account_dir=account_dir,
-                                    account_name=account_dir.name,
-                                    username=username,
-                                    xml_text=raw_text,
-                                    revoke_time=create_time or int(time.time()),
-                                    server_id=str(r["server_id"] or "0"),
-                                    local_id=local_id,
-                                    source_db=db_path.stem,
-                                    source_table=table_name,
-                                )
-                                revoke_original_status = "captured" if revoked is not None else "unresolved"
-                                if revoked is not None:
-                                    revoked_server_id = str(revoked["server_id"] or "")
-                                    revoked_local_id = int(revoked["local_id"] or 0)
-                                    message_revoke_time = int(revoked["revoke_time"])
-                        except Exception as e:
-                            logger.exception("[anti_revoke] process_revocation_event failed account=%s user=%s local_id=%s: %s", account_dir.name, username, local_id, e)
-                            raise
-                elif local_type == 49:
-                    parsed = _parse_app_message(raw_text)
-                    render_type = str(parsed.get("renderType") or "text")
-                    content_text = str(parsed.get("content") or "")
-                    title = str(parsed.get("title") or "")
-                    url = str(parsed.get("url") or "")
-                    from_name = str(parsed.get("from") or "")
-                    from_username = str(parsed.get("fromUsername") or "")
-                    record_item = str(parsed.get("recordItem") or "")
-                    quote_title = str(parsed.get("quoteTitle") or "")
-                    quote_content = str(parsed.get("quoteContent") or "")
-                    quote_thumb_url = str(parsed.get("quoteThumbUrl") or "")
-                    link_type = str(parsed.get("linkType") or "")
-                    link_style = str(parsed.get("linkStyle") or "")
-                    object_id = str(parsed.get("objectId") or "")
-                    object_nonce_id = str(parsed.get("objectNonceId") or "")
-                    quote_username = str(parsed.get("quoteUsername") or "")
-                    quote_server_id = str(parsed.get("quoteServerId") or "")
-                    quote_type = str(parsed.get("quoteType") or "")
-                    quote_voice_length = str(parsed.get("quoteVoiceLength") or "")
-                    amount = str(parsed.get("amount") or "")
-                    cover_url = str(parsed.get("coverUrl") or "")
-                    thumb_url = str(parsed.get("thumbUrl") or "")
-                    file_size = str(parsed.get("size") or "")
-                    pay_sub_type = str(parsed.get("paySubType") or "")
-                    file_md5 = str(parsed.get("fileMd5") or "")
-                    transfer_id = str(parsed.get("transferId") or "")
-
-                    if render_type == "transfer":
-                        # 直接从原始 XML 提取 transferid（可能在 wcpayinfo 内）
-                        if not transfer_id:
-                            transfer_id = _extract_xml_tag_or_attr(raw_text, "transferid") or ""
-                        transfer_status = _infer_transfer_status_text(
-                            is_sent=is_sent,
-                            paysubtype=pay_sub_type,
-                            receivestatus=str(parsed.get("receiveStatus") or ""),
-                            sendertitle=str(parsed.get("senderTitle") or ""),
-                            receivertitle=str(parsed.get("receiverTitle") or ""),
-                            senderdes=str(parsed.get("senderDes") or ""),
-                            receiverdes=str(parsed.get("receiverDes") or ""),
-                        )
-                        if not content_text:
-                            content_text = transfer_status or "转账"
-                elif local_type == 266287972401:
-                    render_type = "system"
-                    template = _extract_xml_tag_text(raw_text, "template")
-                    if template:
-                        # import re
-                        pat_usernames.update({m.group(1) for m in re.finditer(r"\$\{([^}]+)\}", template) if m.group(1)})
-                        content_text = "[拍一拍]"
-                    else:
-                        content_text = "[拍一拍]"
-                elif local_type == 244813135921:
-                    render_type = "quote"
-                    parsed = _parse_app_message(raw_text)
-                    content_text = str(parsed.get("content") or "[引用消息]")
-                    quote_title = str(parsed.get("quoteTitle") or "")
-                    quote_content = str(parsed.get("quoteContent") or "")
-                    quote_thumb_url = str(parsed.get("quoteThumbUrl") or "")
-                    link_type = str(parsed.get("linkType") or "")
-                    link_style = str(parsed.get("linkStyle") or "")
-                    quote_username = str(parsed.get("quoteUsername") or "")
-                    quote_server_id = str(parsed.get("quoteServerId") or "")
-                    quote_type = str(parsed.get("quoteType") or "")
-                    quote_voice_length = str(parsed.get("quoteVoiceLength") or "")
-                elif local_type == 3:
-                    render_type = "image"
-                    image_group_info = _extract_image_group_info(raw_text)
-                    image_group_type = str(image_group_info.get("type") or "")
-                    image_group_id = str(image_group_info.get("id") or "")
-                    image_group_count = int(image_group_info.get("count") or 0)
-                    xml_md5s = _extract_image_md5_candidates(raw_text)
-                    image_md5 = xml_md5s[0] if xml_md5s else ''
-
-                    # Prefer message_resource.db md5 for local files: XML md5 frequently differs from the on-disk *.dat basename
-                    # (especially for *_t.dat thumbnails), causing the media endpoint to 404.
-                    if resource_conn is not None:
-                        try:
-                            resource_md5 = _lookup_resource_md5(
-                                resource_conn,
-                                resource_chat_id,
-                                message_local_type=local_type,
-                                server_id=int(r["server_id"] or 0),
-                                local_id=local_id,
-                                create_time=create_time,
-                            )
-                        except Exception:
-                            resource_md5 = ""
-                        resource_md5 = str(resource_md5 or "").strip().lower()
-                        if len(resource_md5) == 32 and all(c in "0123456789abcdef" for c in resource_md5):
-                            image_md5 = resource_md5
-
-                    packed_md5 = _extract_md5_from_packed_info(r["packed_info_data"])
-                    if packed_md5:
-                        image_md5 = packed_md5
-
-                    image_url, image_file_id, _ = _extract_image_cdn_refs(raw_text)
-                    content_text = "[图片]"
-                elif local_type == 34:
-                    render_type = "voice"
-                    duration = _extract_xml_attr(raw_text, "voicelength")
-                    voice_length = duration
-                    content_text = f"[语音 {duration}秒]" if duration else "[语音]"
-                elif local_type == 43 or local_type == 62:
-                    render_type = "video"
-                    video_md5 = _extract_xml_attr(raw_text, "md5")
-                    video_thumb_md5 = _extract_xml_attr(raw_text, "cdnthumbmd5")
-                    video_thumb_url_or_id = _extract_xml_attr(raw_text, "cdnthumburl") or _extract_xml_tag_text(
-                        raw_text, "cdnthumburl"
-                    )
-                    video_url_or_id = _extract_xml_attr(raw_text, "cdnvideourl") or _extract_xml_tag_text(
-                        raw_text, "cdnvideourl"
-                    )
-
-                    video_thumb_url = (
-                        video_thumb_url_or_id
-                        if str(video_thumb_url_or_id or "").strip().lower().startswith(("http://", "https://"))
-                        else ""
-                    )
-                    video_url = (
-                        video_url_or_id
-                        if str(video_url_or_id or "").strip().lower().startswith(("http://", "https://"))
-                        else ""
-                    )
-                    video_thumb_file_id = "" if video_thumb_url else (str(video_thumb_url_or_id or "").strip() or "")
-                    video_file_id = "" if video_url else (str(video_url_or_id or "").strip() or "")
-                    if (not video_thumb_md5) and resource_conn is not None:
-                        video_thumb_md5 = _lookup_resource_md5(
-                            resource_conn,
-                            resource_chat_id,
-                            message_local_type=local_type,
-                            server_id=int(r["server_id"] or 0),
-                            local_id=local_id,
-                            create_time=create_time,
-                        )
-
-                    if not _is_hex_md5(video_thumb_md5):
-                        packed_md5 = _extract_md5_from_packed_info(r["packed_info_data"])
-                        if packed_md5:
-                            video_thumb_md5 = packed_md5
-                    # Match WeFlow video lookup: packed_info_data may be the local msg/video basename.
-                    # Keep XML md5/file_id as fallback, but prefer the packed token for local playback.
-                    try:
-                        packed_val = r["packed_info_data"]
-                    except Exception:
-                        try:
-                            packed_val = r.get("packed_info_data")  # type: ignore[attr-defined]
-                        except Exception:
-                            packed_val = None
-                    packed_video_token = _extract_md5_from_packed_info(packed_val)
-                    if packed_video_token:
-                        video_md5 = packed_video_token
-                        if not _is_hex_md5(video_thumb_md5):
-                            video_thumb_md5 = packed_video_token
-                            video_thumb_file_id = ""
-                    content_text = "[视频]"
-                elif local_type == 47:
-                    render_type = "emoji"
-                    emoji_md5 = _extract_xml_attr(raw_text, "md5")
-                    if not emoji_md5:
-                        emoji_md5 = _extract_xml_tag_text(raw_text, "md5")
-                    emoji_url = _extract_xml_attr(raw_text, "cdnurl")
-                    if not emoji_url:
-                        emoji_url = _extract_xml_tag_text(raw_text, "cdn_url")
-                    if (not emoji_md5) and resource_conn is not None:
-                        emoji_md5 = _lookup_resource_md5(
-                            resource_conn,
-                            resource_chat_id,
-                            message_local_type=local_type,
-                            server_id=int(r["server_id"] or 0),
-                            local_id=local_id,
-                            create_time=create_time,
-                        )
-                    content_text = "[表情]"
-                elif local_type == 48:
-                    parsed = _parse_location_message(raw_text)
-                    render_type = str(parsed.get("renderType") or "location")
-                    content_text = str(parsed.get("content") or "[Location]")
-                    location_lat = parsed.get("locationLat")
-                    location_lng = parsed.get("locationLng")
-                    location_poiname = str(parsed.get("locationPoiname") or "")
-                    location_label = str(parsed.get("locationLabel") or "")
-                elif local_type == 50:
-                    render_type = "voip"
-                    try:
-                        # import re
-                        block = raw_text
-                        m_voip = re.search(
-                            r"(<VoIPBubbleMsg[^>]*>.*?</VoIPBubbleMsg>)",
-                            raw_text,
-                            flags=re.IGNORECASE | re.DOTALL,
-                        )
-                        if m_voip:
-                            block = m_voip.group(1) or raw_text
-                        room_type = str(_extract_xml_tag_text(block, "room_type") or "").strip()
-                        if room_type == "0":
-                            voip_type = "video"
-                        elif room_type == "1":
-                            voip_type = "audio"
-
-                        voip_msg = str(_extract_xml_tag_text(block, "msg") or "").strip()
-                        content_text = voip_msg or "通话"
-                    except Exception:
-                        content_text = "通话"
-                elif local_type != 1:
-                    if not content_text:
-                        content_text = _infer_message_brief_by_local_type(local_type)
-                    else:
-                        if content_text.startswith("<") or content_text.startswith('"<'):
-                            parsed_special = False
-                            if "<appmsg" in content_text.lower():
-                                parsed = _parse_app_message(content_text)
-                                rt = str(parsed.get("renderType") or "")
-                                if rt and rt != "text":
-                                    parsed_special = True
-                                    render_type = rt
-                                    content_text = str(parsed.get("content") or content_text)
-                                    title = str(parsed.get("title") or title)
-                                    url = str(parsed.get("url") or url)
-                                    from_name = str(parsed.get("from") or from_name)
-                                    from_username = str(parsed.get("fromUsername") or from_username)
-                                    record_item = str(parsed.get("recordItem") or record_item)
-                                    quote_title = str(parsed.get("quoteTitle") or quote_title)
-                                    quote_content = str(parsed.get("quoteContent") or quote_content)
-                                    quote_thumb_url = str(parsed.get("quoteThumbUrl") or quote_thumb_url)
-                                    link_type = str(parsed.get("linkType") or link_type)
-                                    link_style = str(parsed.get("linkStyle") or link_style)
-                                    object_id = str(parsed.get("objectId") or object_id)
-                                    object_nonce_id = str(parsed.get("objectNonceId") or object_nonce_id)
-                                    amount = str(parsed.get("amount") or amount)
-                                    cover_url = str(parsed.get("coverUrl") or cover_url)
-                                    thumb_url = str(parsed.get("thumbUrl") or thumb_url)
-                                    file_size = str(parsed.get("size") or file_size)
-                                    pay_sub_type = str(parsed.get("paySubType") or pay_sub_type)
-                                    file_md5 = str(parsed.get("fileMd5") or file_md5)
-                                    transfer_id = str(parsed.get("transferId") or transfer_id)
-                                    quote_username = str(parsed.get("quoteUsername") or quote_username)
-                                    quote_server_id = str(parsed.get("quoteServerId") or quote_server_id)
-                                    quote_type = str(parsed.get("quoteType") or quote_type)
-                                    quote_voice_length = str(parsed.get("quoteVoiceLength") or quote_voice_length)
-
-                                    if render_type == "transfer":
-                                        # 如果 transferId 仍为空，尝试从原始 XML 提取
-                                        if not transfer_id:
-                                            transfer_id = _extract_xml_tag_or_attr(content_text, "transferid") or ""
-                                        transfer_status = _infer_transfer_status_text(
-                                            is_sent=is_sent,
-                                            paysubtype=pay_sub_type,
-                                            receivestatus=str(parsed.get("receiveStatus") or ""),
-                                            sendertitle=str(parsed.get("senderTitle") or ""),
-                                            receivertitle=str(parsed.get("receiverTitle") or ""),
-                                            senderdes=str(parsed.get("senderDes") or ""),
-                                            receiverdes=str(parsed.get("receiverDes") or ""),
-                                        )
-                                        if not content_text:
-                                            content_text = transfer_status or "转账"
-
-                            if not parsed_special:
-                                t = _extract_xml_tag_text(content_text, "title")
-                                d = _extract_xml_tag_text(content_text, "des")
-                                content_text = t or d or _infer_message_brief_by_local_type(local_type)
-
-                if not content_text:
-                    content_text = _infer_message_brief_by_local_type(local_type)
-
-                if want_types is not None:
-                    rt_key = _normalize_render_type_key(render_type)
-                    if rt_key not in want_types:
-                        continue
-
-                if sender_username:
-                    sender_usernames.append(sender_username)
-                if quote_username:
-                    quote_usernames.append(str(quote_username).strip())
-
-                merged.append(
-                    {
-                        "id": f"{db_path.stem}:{table_name}:{local_id}",
-                        "localId": local_id,
-                        "serverId": int(r["server_id"] or 0),
-                        "serverIdStr": str(int(r["server_id"] or 0)) if int(r["server_id"] or 0) else "",
-                        "type": local_type,
-                        "createTime": create_time,
-                        "sortSeq": sort_seq,
-                        "senderUsername": sender_username,
-                        "isSent": bool(is_sent),
-                        "renderType": render_type,
-                        "content": content_text,
-                        "atUsernames": at_usernames,
-                        "atUsers": [],
-                        "title": title,
-                        "url": url,
-                        "linkType": link_type,
-                        "linkStyle": link_style,
-                        "objectId": object_id,
-                        "objectNonceId": object_nonce_id,
-                        "from": from_name,
-                        "fromUsername": from_username,
-                        "recordItem": record_item,
-                        "imageMd5": image_md5,
-                        "imageFileId": image_file_id,
-                        "imageGroupType": image_group_type,
-                        "imageGroupId": image_group_id,
-                        "imageGroupCount": image_group_count,
-                        "emojiMd5": emoji_md5,
-                        "emojiUrl": emoji_url,
-                        "thumbUrl": thumb_url,
-                        "imageUrl": image_url,
-                        "videoMd5": video_md5,
-                        "videoThumbMd5": video_thumb_md5,
-                        "videoFileId": video_file_id,
-                        "videoThumbFileId": video_thumb_file_id,
-                        "videoUrl": video_url,
-                        "videoThumbUrl": video_thumb_url,
-                        "voiceLength": voice_length,
-                        "voiceTranscript": native_voice_transcript,
-                        "voiceTranscriptStatus": "success" if native_voice_transcript else "idle",
-                        "voiceTranscriptError": "",
-                        "voiceTranscriptLanguage": "",
-                        "voiceTranscriptModel": "wechat-native" if native_voice_transcript else "",
-                        "voipType": voip_type,
-                        "quoteUsername": str(quote_username).strip(),
-                        "quoteServerId": str(quote_server_id).strip(),
-                        "quoteType": str(quote_type).strip(),
-                        "quoteVoiceLength": str(quote_voice_length).strip(),
-                        "quoteTitle": quote_title,
-                        "quoteContent": quote_content,
-                        "quoteThumbUrl": quote_thumb_url,
-                        "amount": amount,
-                        "coverUrl": cover_url,
-                        "fileSize": file_size,
-                        "fileMd5": file_md5,
-                        "paySubType": pay_sub_type,
-                        "transferStatus": transfer_status,
-                        "transferId": transfer_id,
-                        "locationLat": location_lat,
-                        "locationLng": location_lng,
-                        "locationPoiname": location_poiname,
-                        "locationLabel": location_label,
-                        "revokedServerId": revoked_server_id,
-                        "revokedLocalId": revoked_local_id,
-                        "revokeTime": message_revoke_time,
-                        "revokeOriginalStatus": revoke_original_status,
-                        "_rawText": raw_text if local_type in (10000, 266287972401) else "",
-                    }
-                )
+                if not matched_sender:
+                    continue
+                if want_sender is not None and scanned == take:
+                    has_more_any = True
+                    break
+                scanned += 1
+                if parsed_row is not None:
+                    merged.append(parsed_row)
         except sqlite3.DatabaseError as e:
             if contact_conn is not None:
                 contact_conn.close()
@@ -3386,7 +3920,7 @@ def get_chat_message_anchor(
     best_create_time = 0
 
     for db_path in db_paths:
-        conn = sqlite3.connect(str(db_path))
+        conn = open_sqlite_readonly(db_path)
         try:
             try:
                 table_name = _resolve_msg_table_name(conn, username)
@@ -3463,6 +3997,7 @@ def _merge_anti_revoke_into_messages(
     account_dir: Path,
     username: str,
     want_types: Optional[set[str]] = None,
+    want_sender: Optional[str] = None,
 ) -> None:
     try:
         revoked_map = get_revoked_messages_map(account_dir, username)
@@ -3529,6 +4064,16 @@ def _merge_anti_revoke_into_messages(
             rt_key = _normalize_render_type_key(chat_item.get("renderType"))
             if rt_key not in want_types:
                 continue
+        if want_sender is not None:
+            rev_sender = str(chat_item.get("senderUsername") or "").strip()
+            rev_is_sent = bool(chat_item.get("isSent"))
+            if not _matches_sender_filter(
+                rev_sender,
+                want_sender,
+                is_sent=rev_is_sent,
+                db_self_username=resolve_account_self_username(account_dir),
+            ):
+                continue
 
         merged.append(chat_item)
         if rsid and rsid != "0":
@@ -3537,7 +4082,6 @@ def _merge_anti_revoke_into_messages(
             seen_non_system_locals.add(local_identity)
 
 
-@router.get("/api/chat/messages", summary="获取会话消息列表")
 def list_chat_messages(
     request: Request,
     username: str,
@@ -3550,7 +4094,8 @@ def list_chat_messages(
     scan_offset: int = 0,
     scan_limit: int = 320,
     source: Optional[str] = None,
-):
+    sender_username: Optional[str] = None,
+) -> dict[str, Any]:
     handler_started_perf = time.perf_counter()
     handler_started_epoch_ms = time.time_ns() / 1_000_000
     request_perf = get_request_perf_context(request)
@@ -3639,7 +4184,7 @@ def list_chat_messages(
     resource_chat_id: Optional[int] = None
     try:
         if message_resource_db_path.exists():
-            resource_conn = sqlite3.connect(str(message_resource_db_path))
+            resource_conn = open_sqlite_readonly(message_resource_db_path)
             resource_conn.row_factory = sqlite3.Row
             resource_chat_id = _resource_lookup_chat_id(resource_conn, username)
     except Exception:
@@ -3658,6 +4203,7 @@ def list_chat_messages(
     )
 
     want_asc = str(order or "").lower() != "desc"
+    want_sender = str(sender_username or "").strip() or None
 
     want_types: Optional[set[str]] = None
     if render_types is not None:
@@ -3702,36 +4248,60 @@ def list_chat_messages(
                 "messages": [],
                 "message": "No message databases found for this account.",
             }
-    while True:
+    used_two_phase_paging = bool(want_sender is None and (want_types is None or progressive_filter))
+    total_candidates = 0
+    if used_two_phase_paging:
+        slice_start = progressive_scan_offset if progressive_filter else max(0, int(offset))
+        slice_limit = progressive_scan_limit if progressive_filter else max(0, int(limit))
         (
             merged,
             has_more_any,
+            total_candidates,
             sender_usernames,
             quote_usernames,
             pat_usernames,
-        ) = _collect_chat_messages(
+        ) = _collect_chat_messages_page(
             username=username,
             account_dir=account_dir,
             db_paths=db_paths,
             resource_conn=resource_conn,
             resource_chat_id=resource_chat_id,
-            take=scan_take,
-            want_types=None if progressive_filter else want_types,
+            slice_start=slice_start,
+            slice_limit=slice_limit,
+            anti_revoke_want_types=want_types if progressive_filter else None,
         )
+    else:
+        while True:
+            (
+                merged,
+                has_more_any,
+                sender_usernames,
+                quote_usernames,
+                pat_usernames,
+            ) = _collect_chat_messages(
+                username=username,
+                account_dir=account_dir,
+                db_paths=db_paths,
+                resource_conn=resource_conn,
+                resource_chat_id=resource_chat_id,
+                take=scan_take,
+                want_types=None if progressive_filter else want_types,
+                want_sender=want_sender,
+            )
 
-        if progressive_filter:
-            break
+            if progressive_filter:
+                break
 
-        if want_types is None:
-            break
+            if want_types is None and want_sender is None:
+                break
 
-        if (len(merged) >= (int(offset) + int(limit))) or (not has_more_any):
-            break
+            if (len(merged) >= (int(offset) + int(limit))) or (not has_more_any):
+                break
 
-        next_take = scan_take * 2 if scan_take > 0 else (int(limit) + int(offset))
-        if next_take <= scan_take:
-            break
-        scan_take = next_take
+            next_take = scan_take * 2 if scan_take > 0 else (int(limit) + int(offset))
+            if next_take <= scan_take:
+                break
+            scan_take = next_take
 
     trace(
         "messages:collected",
@@ -3757,7 +4327,7 @@ def list_chat_messages(
     has_more_any = False
 
     for db_path in db_paths:
-        conn = sqlite3.connect(str(db_path))
+        conn = open_sqlite_readonly(db_path)
         conn.row_factory = sqlite3.Row
         try:
             table_name = _resolve_msg_table_name(conn, username)
@@ -4204,30 +4774,6 @@ def list_chat_messages(
         except Exception:
             pass
 
-    # Guard against duplicate message ids.
-    # Duplicate ids break Vue list rendering (duplicate keys) and can cause incorrect message display.
-    if merged:
-        seen_ids: set[str] = set()
-        deduped: list[dict[str, Any]] = []
-        for m in merged:
-            mid = str(m.get("id") or "")
-            if not mid:
-                deduped.append(m)
-                continue
-            if mid in seen_ids:
-                continue
-            seen_ids.add(mid)
-            deduped.append(m)
-        merged = deduped
-
-    _postprocess_transfer_messages(merged)
-    _merge_anti_revoke_into_messages(
-        merged,
-        account_dir=account_dir,
-        username=username,
-        want_types=want_types,
-    )
-
     def sort_key(m: dict[str, Any]) -> tuple[int, int, int, int]:
         sseq = int(m.get("sortSeq") or 0)
         cts = int(m.get("createTime") or 0)
@@ -4235,13 +4781,44 @@ def list_chat_messages(
         is_sys = 1 if (m.get("renderType") == "system" or int(m.get("type") or 0) == 10000) else 0
         return (cts, sseq, lid, is_sys)
 
+    if not used_two_phase_paging:
+        # Guard against duplicate message ids.
+        # Duplicate ids break Vue list rendering (duplicate keys) and can cause incorrect message display.
+        if merged:
+            seen_ids: set[str] = set()
+            deduped: list[dict[str, Any]] = []
+            for m in merged:
+                mid = str(m.get("id") or "")
+                if not mid:
+                    deduped.append(m)
+                    continue
+                if mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+                deduped.append(m)
+            merged = deduped
+
+        _postprocess_transfer_messages(merged)
+        _merge_anti_revoke_into_messages(
+            merged,
+            account_dir=account_dir,
+            username=username,
+            want_types=want_types,
+            want_sender=want_sender,
+        )
+
     merged.sort(key=sort_key, reverse=True)
     next_scan_offset: Optional[int] = None
     next_filter_offset: Optional[int] = None
     if progressive_filter:
         raw_start = max(0, int(progressive_scan_offset))
         raw_end = raw_start + int(progressive_scan_limit)
-        raw_window = merged[raw_start:raw_end] if raw_start < len(merged) else []
+        if used_two_phase_paging:
+            raw_window = merged
+            merged_total_count = total_candidates
+        else:
+            raw_window = merged[raw_start:raw_end] if raw_start < len(merged) else []
+            merged_total_count = len(merged)
         filtered_window = [
             m for m in raw_window
             if _normalize_render_type_key(m.get("renderType")) in (want_types or set())
@@ -4249,13 +4826,16 @@ def list_chat_messages(
         match_offset = max(0, int(offset))
         page = filtered_window[match_offset: match_offset + int(limit)]
         has_more_matches_in_window = (match_offset + int(limit)) < len(filtered_window)
-        has_more_global = bool(has_more_matches_in_window or has_more_any or (len(merged) > raw_end))
+        has_more_global = bool(has_more_matches_in_window or has_more_any or (merged_total_count > raw_end))
         if has_more_matches_in_window:
             next_scan_offset = raw_start
             next_filter_offset = match_offset + int(limit)
         else:
             next_scan_offset = raw_end
             next_filter_offset = 0
+    elif used_two_phase_paging:
+        has_more_global = bool(has_more_any or (total_candidates > (int(offset) + int(limit))))
+        page = merged[: int(limit)] if len(merged) > int(limit) else merged
     else:
         has_more_global = bool(has_more_any or (len(merged) > (int(offset) + int(limit))))
         page = merged[int(offset) : int(offset) + int(limit)]
@@ -4281,6 +4861,7 @@ def list_chat_messages(
             "status": "success",
             "account": account_dir.name,
             "username": username,
+            "senderUsername": want_sender or "",
             "source": source_norm,
 
             "total": int(offset) + (1 if has_more_global else 0),
@@ -4353,33 +4934,39 @@ def list_chat_messages(
             ]
         )
     )
-    sender_contact_rows = _load_contact_rows(contact_db_path, uniq_senders)
-    local_sender_avatars = _query_head_image_usernames(head_image_db_path, uniq_senders)
-    trace(
-        "senders:loaded",
-        uniqSenderCount=len(uniq_senders),
-        senderContactRowCount=len(sender_contact_rows),
-        localSenderAvatarCount=len(local_sender_avatars),
-    )
+    msg_contact_conn: Optional[sqlite3.Connection] = None
+    if contact_db_path.exists():
+        msg_contact_conn = open_sqlite_readonly(contact_db_path)
+    try:
+        sender_contact_rows = _load_contact_rows(contact_db_path, uniq_senders, conn=msg_contact_conn)
+        local_sender_avatars = _query_head_image_usernames(head_image_db_path, uniq_senders)
+        trace(
+            "senders:loaded",
+            uniqSenderCount=len(uniq_senders),
+            senderContactRowCount=len(sender_contact_rows),
+            localSenderAvatarCount=len(local_sender_avatars),
+        )
 
+        group_nicknames = _load_group_nickname_map(
+            account_dir=account_dir,
+            contact_db_path=contact_db_path,
+            chatroom_id=username,
+            sender_usernames=uniq_senders,
+            conn=msg_contact_conn,
+        )
+        trace(
+            "sender-fallbacks:loaded",
+            groupNicknameCount=len(group_nicknames),
+        )
 
-
-    group_nicknames = _load_group_nickname_map(
-        account_dir=account_dir,
-        contact_db_path=contact_db_path,
-        chatroom_id=username,
-        sender_usernames=uniq_senders,
-
-    )
-    trace(
-        "sender-fallbacks:loaded",
-        groupNicknameCount=len(group_nicknames),
-    )
-
-    enterprise_contacts = _load_enterprise_contact_info(
-        contact_db_path, sender_usernames_in_page,
-
-    )
+        enterprise_contacts = _load_enterprise_contact_info(
+            contact_db_path,
+            sender_usernames_in_page,
+            conn=msg_contact_conn,
+        )
+    finally:
+        if msg_contact_conn is not None:
+            msg_contact_conn.close()
     for m in messages_window:
         # If appmsg doesn't provide sourcedisplayname, try mapping sourceusername to display name.
         if (not str(m.get("from") or "").strip()) and str(m.get("fromUsername") or "").strip():
@@ -4442,8 +5029,6 @@ def list_chat_messages(
             elif rt == "emoji":
                 md5 = str(m.get("emojiMd5") or "")
                 if md5:
-                    existing_local: Optional[Path] = None
-
                     # Preserve the remote URL only for the user's explicit download.
                     try:
                         # import re
@@ -4536,6 +5121,7 @@ def list_chat_messages(
         "status": "success",
         "account": account_dir.name,
         "username": username,
+        "senderUsername": want_sender or "",
         "source": source_norm,
 
         "total": int(offset) + len(page) + (1 if has_more_global else 0),
@@ -4545,6 +5131,39 @@ def list_chat_messages(
         "nextFilterOffset": next_filter_offset,
         "messages": page,
     }
+
+
+@router.get("/api/chat/messages", summary="获取会话消息列表")
+def list_chat_messages_endpoint(
+    request: Request,
+    username: str,
+    account: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+    order: str = "asc",
+    render_types: Optional[str] = None,
+    filter_mode: Optional[str] = None,
+    scan_offset: int = 0,
+    scan_limit: int = 320,
+    source: Optional[str] = None,
+    sender_username: Optional[str] = None,
+):
+    return JSONResponse(
+        content=list_chat_messages(
+            request=request,
+            username=username,
+            account=account,
+            limit=limit,
+            offset=offset,
+            order=order,
+            render_types=render_types,
+            filter_mode=filter_mode,
+            scan_offset=scan_offset,
+            scan_limit=scan_limit,
+            source=source,
+            sender_username=sender_username,
+        )
+    )
 
 
 def _chat_search_env_int(name: str, default: int, *, min_value: int, max_value: int) -> int:
@@ -4637,25 +5256,23 @@ async def _search_chat_messages_via_fts(request: Request, *, q: str, account: Op
 
     session_type_norm = _normalize_session_type(session_type)
     trace_id = f"msg-search-{int(time.time() * 1000)}-{threading.get_ident()}"
+    scope = "conversation" if username else "global"
     logger.info(
-        "[%s] chat search start account=%s scope=%s username=%s sender=%s q_len=%s token_count=%s limit=%s offset=%s start_time=%s end_time=%s render_types=%s include_hidden=%s include_official=%s",
+        "[%s] chat search start scope=%s sender_filter=%s q_len=%s token_count=%s limit=%s offset=%s time_filter=%s type_count=%s include_hidden=%s include_official=%s",
         trace_id,
-        str(account or "").strip(),
-        "conversation" if username else "global",
-        str(username or "").strip(),
-        str(sender or "").strip(),
+        scope,
+        bool(sender),
         len(str(q or "")),
         len(tokens),
         int(limit),
         int(offset),
-        "" if start_ts is None else int(start_ts),
-        "" if end_ts is None else int(end_ts),
-        str(render_types or "").strip(),
+        start_ts is not None or end_ts is not None,
+        len(want_types) if want_types else 0,
         bool(include_hidden),
         bool(include_official),
     )
 
-    source_requested = _normalize_chat_source(source)
+    _normalize_chat_source(source)  # rejects unsupported sources with 400
     # 搜索索引恢复为旧模式：索引只从 output/databases/{account} 下的解密 SQLite
 
     index_source = "decrypted"
@@ -4682,20 +5299,13 @@ async def _search_chat_messages_via_fts(request: Request, *, q: str, account: Op
         index_ready = bool(index.get("ready"))
 
     if build_status == "error":
-        logger.warning(
-            "[%s] chat search index_error account=%s scope=%s username=%s message=%s",
-            trace_id,
-            account_dir.name,
-            "conversation" if username else "global",
-            str(username or "").strip(),
-            str(build.get("error") or "Search index build failed."),
-        )
+        logger.warning("[%s] chat search index_error scope=%s", trace_id, scope)
         return {
             "status": "index_error",
             "account": account_dir.name,
             "q": q,
             "tokens": tokens,
-            "scope": "conversation" if username else "global",
+            "scope": scope,
             "username": username,
             "offset": int(offset),
             "limit": int(limit),
@@ -4708,20 +5318,13 @@ async def _search_chat_messages_via_fts(request: Request, *, q: str, account: Op
         }
 
     if not index_ready:
-        logger.info(
-            "[%s] chat search index_building account=%s scope=%s username=%s build_status=%s",
-            trace_id,
-            account_dir.name,
-            "conversation" if username else "global",
-            str(username or "").strip(),
-            build_status,
-        )
+        logger.info("[%s] chat search index_building scope=%s build_status=%s", trace_id, scope, build_status)
         return {
             "status": "index_building",
             "account": account_dir.name,
             "q": q,
             "tokens": tokens,
-            "scope": "conversation" if username else "global",
+            "scope": scope,
             "username": username,
             "offset": int(offset),
             "limit": int(limit),
@@ -4738,7 +5341,7 @@ async def _search_chat_messages_via_fts(request: Request, *, q: str, account: Op
         raise HTTPException(status_code=400, detail="Missing q.")
 
     index_db_path = get_chat_search_index_db_path(account_dir)
-    conn = sqlite3.connect(str(index_db_path))
+    conn = open_sqlite_readonly(index_db_path)
     conn.row_factory = sqlite3.Row
     index_query_mode = "fts"
     try:
@@ -4806,7 +5409,7 @@ async def _search_chat_messages_via_fts(request: Request, *, q: str, account: Op
                     ORDER BY
                         m.create_time DESC,
                         m.sort_seq DESC,
-                        m.local_id DESC
+                        m.local_id DESC, m.rowid DESC
                     LIMIT ? OFFSET ?
                     """,
                     params + [int(limit) + 1, int(offset)],
@@ -4869,7 +5472,7 @@ async def _search_chat_messages_via_fts(request: Request, *, q: str, account: Op
                     ORDER BY
                         CAST(create_time AS INTEGER) DESC,
                         CAST(sort_seq AS INTEGER) DESC,
-                        CAST(local_id AS INTEGER) DESC
+                        CAST(local_id AS INTEGER) DESC, rowid DESC
                     LIMIT ? OFFSET ?
                     """,
                     params + [int(limit) + 1, int(offset)],
@@ -4878,19 +5481,14 @@ async def _search_chat_messages_via_fts(request: Request, *, q: str, account: Op
             rows = rows_probe[: int(limit)]
             total = int(offset) + len(rows) + (1 if has_more_index else 0)
         except Exception as e:
-            logger.exception(
-                "[%s] chat search index query failed account=%s scope=%s username=%s",
-                trace_id,
-                account_dir.name,
-                "conversation" if username else "global",
-                str(username or "").strip(),
-            )
+            logger.error("[%s] chat search index query failed scope=%s error_type=%s",
+                         trace_id, scope, type(e).__name__)
             return {
                 "status": "index_error",
                 "account": account_dir.name,
                 "q": q,
                 "tokens": tokens,
-                "scope": "conversation" if username else "global",
+                "scope": scope,
                     "username": username,
                 "offset": int(offset),
                 "limit": int(limit),
@@ -4949,11 +5547,11 @@ async def _search_chat_messages_via_fts(request: Request, *, q: str, account: Op
         if not uniq_local_ids:
             continue
 
-        msg_conn = sqlite3.connect(str(db_path))
+        msg_conn = open_sqlite_readonly(db_path)
         msg_conn.row_factory = sqlite3.Row
         msg_conn.text_factory = bytes
         try:
-            my_rowid, _matched_self_username = _resolve_message_self_rowid(
+            my_rowid, _matched_self_username = resolve_message_self_rowid(
                 msg_conn,
                 account_dir,
             )
@@ -5030,8 +5628,6 @@ async def _search_chat_messages_via_fts(request: Request, *, q: str, account: Op
         h = hit_by_key.get(k)
         if h is not None:
             hits.append(h)
-
-    scope = "conversation" if username else "global"
 
     if username:
         system_usernames = [
@@ -5193,12 +5789,10 @@ async def _search_chat_messages_via_fts(request: Request, *, q: str, account: Op
         "hits": hits,
     }
     logger.info(
-        "[%s] chat search done account=%s scope=%s username=%s sender=%s total=%s hits=%s has_more=%s rows=%s",
+        "[%s] chat search done scope=%s sender_filter=%s total=%s hits=%s has_more=%s rows=%s",
         trace_id,
-        account_dir.name,
         scope,
-        str(username or "").strip(),
-        str(sender or "").strip(),
+        bool(sender),
         int(total),
         len(hits),
         bool(response["hasMore"]),
@@ -5307,6 +5901,8 @@ async def get_chat_messages_around(
     before: int = 20,
     after: int = 20,
     source: Optional[str] = None,
+    pin_server_id: Optional[str] = None,
+    pin_generation: Optional[str] = None,
 ):
     if not username:
         raise HTTPException(status_code=400, detail="Missing username.")
@@ -5324,11 +5920,8 @@ async def get_chat_messages_around(
 
     trace_id = f"msg-around-{int(time.time() * 1000)}-{threading.get_ident()}"
     logger.info(
-        "[%s] chat messages around start account=%s username=%s anchor_id=%s before=%s after=%s",
+        "[%s] chat messages around start before=%s after=%s",
         trace_id,
-        str(account or "").strip(),
-        str(username or "").strip(),
-        str(anchor_id or "").strip(),
         int(before),
         int(after),
     )
@@ -5336,12 +5929,21 @@ async def get_chat_messages_around(
     try:
         anchor_db_stem, anchor_table_name_in, anchor_local_id = _parse_message_anchor_local_id(anchor_id)
     except HTTPException:
-        logger.warning("[%s] chat messages around invalid anchor format anchor_id=%s", trace_id, str(anchor_id or "").strip())
+        logger.warning("[%s] chat messages around invalid anchor format", trace_id)
         raise
 
-    account_dir = _resolve_account_dir(account)
+    pin_jump = pin_server_id is not None or pin_generation is not None
+    if pin_jump:
+        account_dir = chat_pins.resolve_group(account, username)
+        await account_to_thread(
+            account_dir, chat_pins.validate_jump, account_dir, username, anchor_id, pin_server_id, pin_generation
+        )
+    else:
+        account_dir = _resolve_account_dir(account)
     database_dir = resolve_account_database_dir(account_dir)
     snapshot_generation = database_dir.parents[1].name if database_dir != account_dir else "legacy"
+    if pin_jump and snapshot_generation != pin_generation:
+        raise HTTPException(409, "快照已切换，请刷新群置顶列表。")
     contact_db_path = resolve_account_database_dir(account_dir) / "contact.db"
     head_image_db_path = resolve_account_database_dir(account_dir) / "head_image.db"
     message_resource_db_path = resolve_account_database_dir(account_dir) / "message_resource.db"
@@ -5358,13 +5960,7 @@ async def get_chat_messages_around(
             anchor_db_path = p
             break
     if anchor_db_path is None:
-        logger.warning(
-            "[%s] chat messages around anchor db missing account=%s username=%s anchor_db=%s",
-            trace_id,
-            account_dir.name,
-            username,
-            anchor_db_stem,
-        )
+        logger.warning("[%s] chat messages around anchor db missing", trace_id)
         raise HTTPException(status_code=404, detail="Anchor database not found.")
 
     # Open resource DB once (optional), and reuse for all message DBs.
@@ -5372,7 +5968,7 @@ async def get_chat_messages_around(
     resource_chat_id: Optional[int] = None
     try:
         if message_resource_db_path.exists():
-            resource_conn = sqlite3.connect(str(message_resource_db_path))
+            resource_conn = open_sqlite_readonly(message_resource_db_path)
             resource_conn.row_factory = sqlite3.Row
             resource_chat_id = _resource_lookup_chat_id(resource_conn, username)
     except Exception:
@@ -5392,7 +5988,7 @@ async def get_chat_messages_around(
     anchor_packed_select = "NULL AS packed_info_data, "
     anchor_source_select = "NULL AS msg_source, "
     try:
-        conn_a = sqlite3.connect(str(anchor_db_path))
+        conn_a = open_sqlite_readonly(anchor_db_path)
         conn_a.row_factory = sqlite3.Row
         try:
             if not anchor_table_name:
@@ -5479,7 +6075,7 @@ async def get_chat_messages_around(
     for db_path in db_paths:
         conn: Optional[sqlite3.Connection] = None
         try:
-            conn = sqlite3.connect(str(db_path))
+            conn = open_sqlite_readonly(db_path)
             conn.row_factory = sqlite3.Row
 
             table_name = ""
@@ -5490,10 +6086,10 @@ async def get_chat_messages_around(
                     table_name = _resolve_msg_table_name(conn, username) or ""
                 except Exception:
                     table_name = ""
-            if not table_name:
+            if not table_name or (pin_jump and table_name.lower() not in chat_pins.group_table_names(username)):
                 continue
 
-            my_rowid, _matched_self_username = _resolve_message_self_rowid(
+            my_rowid, _matched_self_username = resolve_message_self_rowid(
                 conn,
                 account_dir,
             )
@@ -5738,8 +6334,7 @@ async def get_chat_messages_around(
                 continue
 
     if anchor_index_all < 0:
-        # Should not happen because we always include the anchor row, but keep defensive.
-        anchor_index_all = 0
+        raise HTTPException(status_code=404, detail="未找到定位的原消息。")
 
     start = max(0, int(anchor_index_all) - int(before))
     end = min(len(merged), int(anchor_index_all) + int(after) + 1)
@@ -5776,13 +6371,15 @@ async def get_chat_messages_around(
         head_image_db_path=head_image_db_path,
     )
 
+    if pin_jump:
+        await account_to_thread(
+            account_dir, chat_pins.check_jump_result, account_dir, username, pin_generation,
+            pin_server_id, anchor_id, return_messages[anchor_index],
+        )
+
     logger.info(
-        "[%s] chat messages around done account=%s username=%s anchor_id=%s canonical_anchor=%s anchor_index=%s returned=%s merged_total=%s",
+        "[%s] chat messages around done anchor_index=%s returned=%s merged_total=%s",
         trace_id,
-        account_dir.name,
-        username,
-        str(anchor_id or "").strip(),
-        anchor_id_canon,
         int(anchor_index),
         len(return_messages),
         len(merged),
@@ -5796,35 +6393,18 @@ async def get_chat_messages_around(
         "source": source_norm,
 
         "anchorId": anchor_id_canon,
+        "anchorServerId": str(return_messages[anchor_index]["serverId"]),
         "anchorIndex": anchor_index,
         "messages": return_messages,
     }
 
 
-@router.get("/api/chat/chat_history/resolve", summary="解析嵌套合并转发聊天记录（通过 server_id）")
-async def resolve_nested_chat_history(
-    request: Request,
-    server_id: int,
-    account: Optional[str] = None,
-):
-    """Resolve a nested merged-forward chat history item (datatype=17) to its full recordItem XML.
-
-    Some nested records inside a merged-forward recordItem only carry pointers like `fromnewmsgid` (server_id),
-    while the full recordItem exists in the original app message (local_type=49, appmsg type=19) stored elsewhere.
-    WeChat can open it by looking up the original message; we do the same here.
-    """
-    if not server_id:
-        raise HTTPException(status_code=400, detail="Missing server_id.")
-
-    account_dir = _resolve_account_dir(account)
-    db_paths = _iter_message_db_paths(account_dir)
-    base_url = str(request.base_url).rstrip("/")
-    found_appmsg = False
-
-    for db_path in db_paths:
+def _iter_parsed_appmsg_by_server_id(account_dir: Path, server_id: int):
+    """Yield `(parsed_appmsg_or_none)` for each matching base local_type=49 row across message shards."""
+    for db_path in _iter_message_db_paths(account_dir):
         conn: Optional[sqlite3.Connection] = None
         try:
-            conn = sqlite3.connect(str(db_path))
+            conn = open_sqlite_readonly(db_path)
             conn.row_factory = sqlite3.Row
             conn.text_factory = bytes
 
@@ -5862,9 +6442,9 @@ async def resolve_nested_chat_history(
                 if row is None:
                     continue
 
-                found_appmsg = True
                 raw_text = _decode_message_content(row["compress_content"], row["message_content"]).strip()
                 if not raw_text:
+                    yield None
                     continue
 
                 # If the stored payload is a zstd frame but we couldn't decode it into XML, it's
@@ -5886,25 +6466,7 @@ async def resolve_nested_chat_history(
                     pass
 
                 parsed = _parse_app_message(raw_text)
-                if not isinstance(parsed, dict):
-                    continue
-
-                if str(parsed.get("renderType") or "") != "chatHistory":
-                    # Found an app message, but not a merged-forward chat history.
-                    continue
-
-                record_item = str(parsed.get("recordItem") or "").strip()
-                if not record_item:
-                    continue
-
-                return {
-                    "status": "success",
-                    "serverId": int(server_id),
-                    "title": str(parsed.get("title") or "").strip(),
-                    "content": str(parsed.get("content") or "").strip(),
-                    "recordItem": record_item,
-                    "baseUrl": base_url,
-                }
+                yield parsed if isinstance(parsed, dict) else None
         finally:
             if conn is not None:
                 try:
@@ -5912,13 +6474,52 @@ async def resolve_nested_chat_history(
                 except Exception:
                     pass
 
+
+@router.get("/api/chat/chat_history/resolve", summary="解析嵌套合并转发聊天记录（通过 server_id）")
+def resolve_nested_chat_history(
+    request: Request,
+    server_id: int,
+    account: Optional[str] = None,
+):
+    """Resolve a nested merged-forward chat history item (datatype=17) to its full recordItem XML.
+
+    Some nested records inside a merged-forward recordItem only carry pointers like `fromnewmsgid` (server_id),
+    while the full recordItem exists in the original app message (local_type=49, appmsg type=19) stored elsewhere.
+    WeChat can open it by looking up the original message; we do the same here.
+    """
+    if not server_id:
+        raise HTTPException(status_code=400, detail="Missing server_id.")
+
+    account_dir = _resolve_account_dir(account)
+    base_url = str(request.base_url).rstrip("/")
+    found_appmsg = False
+
+    for parsed in _iter_parsed_appmsg_by_server_id(account_dir, int(server_id)):
+        found_appmsg = True
+        if not parsed:
+            continue
+        if str(parsed.get("renderType") or "") != "chatHistory":
+            # Found an app message, but not a merged-forward chat history.
+            continue
+        record_item = str(parsed.get("recordItem") or "").strip()
+        if not record_item:
+            continue
+        return {
+            "status": "success",
+            "serverId": int(server_id),
+            "title": str(parsed.get("title") or "").strip(),
+            "content": str(parsed.get("content") or "").strip(),
+            "recordItem": record_item,
+            "baseUrl": base_url,
+        }
+
     if found_appmsg:
         raise HTTPException(status_code=404, detail="Target message is not a chat history.")
     raise HTTPException(status_code=404, detail="Message not found for server_id.")
 
 
 @router.get("/api/chat/appmsg/resolve", summary="解析卡片/小程序等 App 消息（通过 server_id）")
-async def resolve_app_message(
+def resolve_app_message(
     request: Request,
     server_id: int,
     account: Optional[str] = None,
@@ -5933,94 +6534,32 @@ async def resolve_app_message(
         raise HTTPException(status_code=400, detail="Missing server_id.")
 
     account_dir = _resolve_account_dir(account)
-    db_paths = _iter_message_db_paths(account_dir)
     base_url = str(request.base_url).rstrip("/")
-
     found_appmsg = False
-    for db_path in db_paths:
-        conn: Optional[sqlite3.Connection] = None
-        try:
-            conn = sqlite3.connect(str(db_path))
-            conn.row_factory = sqlite3.Row
-            conn.text_factory = bytes
 
-            try:
-                table_rows = conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND lower(name) LIKE 'msg_%'"
-                ).fetchall()
-            except Exception:
-                table_rows = []
-
-            table_names = [_decode_sqlite_text(r[0]).strip() for r in table_rows if r and r[0]]
-            for table_name in table_names:
-                quoted = _quote_ident(table_name)
-                try:
-                    row = conn.execute(
-                        f"""
-                        SELECT local_id, server_id, local_type, create_time, message_content, compress_content
-                        FROM {quoted}
-                        WHERE server_id = ? AND (local_type & 4294967295) = 49
-                        LIMIT 1
-                        """,
-                        (int(server_id),),
-                    ).fetchone()
-                except Exception:
-                    row = None
-
-                if row is None:
-                    continue
-
-                found_appmsg = True
-                raw_text = _decode_message_content(row["compress_content"], row["message_content"]).strip()
-                if not raw_text:
-                    continue
-
-                # Same zstd guard as chat_history/resolve.
-                try:
-                    blob = row["message_content"]
-                    if isinstance(blob, memoryview):
-                        blob = blob.tobytes()
-                    if isinstance(blob, (bytes, bytearray)) and bytes(blob).startswith(b"\x28\xb5\x2f\xfd"):
-                        lower = raw_text.lower()
-                        if "<appmsg" not in lower and "<msg" not in lower:
-                            raise HTTPException(
-                                status_code=500,
-                                detail="Failed to decode zstd-compressed message_content. Please install `zstandard` and restart the backend.",
-                            )
-                except HTTPException:
-                    raise
-                except Exception:
-                    pass
-
-                parsed = _parse_app_message(raw_text)
-                if not isinstance(parsed, dict):
-                    continue
-
-                # Return a stable, explicit shape for the frontend.
-                return {
-                    "status": "success",
-                    "serverId": int(server_id),
-                    "renderType": str(parsed.get("renderType") or "text"),
-                    "title": str(parsed.get("title") or "").strip(),
-                    "content": str(parsed.get("content") or "").strip(),
-                    "url": str(parsed.get("url") or "").strip(),
-                    "thumbUrl": str(parsed.get("thumbUrl") or "").strip(),
-                    "coverUrl": str(parsed.get("coverUrl") or "").strip(),
-                    "from": str(parsed.get("from") or "").strip(),
-                    "fromUsername": str(parsed.get("fromUsername") or "").strip(),
-                    "linkType": str(parsed.get("linkType") or "").strip(),
-                    "linkStyle": str(parsed.get("linkStyle") or "").strip(),
-                    "objectId": str(parsed.get("objectId") or "").strip(),
-                    "objectNonceId": str(parsed.get("objectNonceId") or "").strip(),
-                    "size": str(parsed.get("size") or "").strip(),
-                    "baseUrl": base_url,
-                }
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+    for parsed in _iter_parsed_appmsg_by_server_id(account_dir, int(server_id)):
+        found_appmsg = True
+        if not parsed:
+            continue
+        # Return a stable, explicit shape for the frontend.
+        return {
+            "status": "success",
+            "serverId": int(server_id),
+            "renderType": str(parsed.get("renderType") or "text"),
+            "title": str(parsed.get("title") or "").strip(),
+            "content": str(parsed.get("content") or "").strip(),
+            "url": str(parsed.get("url") or "").strip(),
+            "thumbUrl": str(parsed.get("thumbUrl") or "").strip(),
+            "coverUrl": str(parsed.get("coverUrl") or "").strip(),
+            "from": str(parsed.get("from") or "").strip(),
+            "fromUsername": str(parsed.get("fromUsername") or "").strip(),
+            "linkType": str(parsed.get("linkType") or "").strip(),
+            "linkStyle": str(parsed.get("linkStyle") or "").strip(),
+            "objectId": str(parsed.get("objectId") or "").strip(),
+            "objectNonceId": str(parsed.get("objectNonceId") or "").strip(),
+            "size": str(parsed.get("size") or "").strip(),
+            "baseUrl": base_url,
+        }
 
     if found_appmsg:
         raise HTTPException(status_code=404, detail="App message decode failed.")
@@ -6078,7 +6617,7 @@ def get_chat_message_raw(
 
     conn: Optional[sqlite3.Connection] = None
     try:
-        conn = sqlite3.connect(str(db_path))
+        conn = open_sqlite_readonly(db_path)
         conn.row_factory = sqlite3.Row
         conn.text_factory = bytes
         table_name = _normalize_table_name_case(conn, table_name_in)

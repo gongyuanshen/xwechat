@@ -151,6 +151,7 @@ def iter_message_pages(account, username, start, end, count=None, checkpoint=Non
                          material_budget=byte_limit, bytes=output_bytes if byte_limit is not None else None,
                          reason_code='oversized_message' if byte_limit is not None and output_bytes > byte_limit else 'page_ready')
         return {"username": username, "name": name, "messages": messages, "source": "decrypted", "warning": "",
+                **({'offset': committed_offset - len(messages)} if descending else {}),
                 **({'has_more': has_more, 'next_offset': committed_offset if has_more else None} if page_offset is not None else {}),
                 **({'cursor': saved_cursor} if track_cursor else {})}
 

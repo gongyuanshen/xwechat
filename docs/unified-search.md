@@ -1,8 +1,12 @@
 # Search: Content and Attachments
 
-The sidebar has a single "Search" entry. "All Content" and "Attachments" on the page share the account, keywords, and dates, preserving these criteria when switching views.
+Type above the chat list to filter conversations. Press Enter or click **Search** to see the seven groups in the conversation pane. Focusing the input still opens existing search records; they are not additional results. Ctrl+K switches conversations. Ctrl+F opens search scoped to the current conversation, including date positioning and message type filters.
 
-- **All Content**: Queries chat records, attachment text, OCR text, and folder contents together. Select sources and click "Search"; each source independently displays results, coverage, errors, and pagination.
+**Files** opens the attachment browser directly. The existing `/search` page and chat use the same workspace. All Content and Attachments share the account, keywords and dates. For accounts with only restored materials, use Files → All Content and select the account.
+
+Use **More → Edit pinned items** to reorder, add or remove entries, including Annual summary. The local setting `ui.sidebar.pinned` stores only ordered feature IDs. Chat, Contacts, Moments, Favorites, Agent and Files are the defaults for a missing setting. An empty list is valid. A damaged setting requires an explicit reset. Account, More, Privacy and Settings remain available outside the scrollable list.
+
+- **All Content**: Queries all seven sources by default. Select Files only or choose a subset. A group initially shows up to three matches, then the rest of the first 20. Each group has its own coverage, errors, retry and pagination.
 - **Attachments**: Allows browsing with an empty keyword and offers name/body, type, conversation, and sender filters. The original attachment center's preview, download, original-message navigation, attachment saving, text extraction, OCR, batch stopping, full-text viewing/copying/export, and recognized-text saving are all available here.
 
 The attachment text/OCR groups in All Content offer "View and Process Attachments", which opens the attachment view with the same query criteria. After extraction finishes, switch back to All Content and search again to find the new text. Switching views cancels old requests and clears old results; it does not duplicate attachment or OCR caches. The historical `/attachments` address explicitly redirects to `/search?view=attachments`.
@@ -14,11 +18,15 @@ Keywords in both views are space-separated, with at most 8 terms, and all terms 
 | Source | Searched content | Time filter | Open result |
 |---|---|---|---|
 | Chat records | Bodies, titles, links, quotes, and amounts in the local message index | Message time | Locate the original message |
-| Attachment text | Saved document extraction text with valid source verification | Associated message time | Locate the attachment's original message |
-| OCR text | Saved local OCR text with valid source verification | Associated message time | Locate the image or file's original message |
+| Files | Filename and verified extracted text, including recognized text. Terms may span both fields. | Associated message time | Locate the file's original message |
+| Contacts | Nickname, remark, alias, username, region and source in the default Friends scope | Not applicable | Open the contact by username, not display name |
+| Image text | Verified local OCR of image messages. Without Files, also includes images and PDFs sent as files. | Associated message time | Locate the image or file's original message |
 | Folder contents and notes | Titles, bodies, notes, and tags of current materials, including saved reports and text copies | Material update time | Open the corresponding material |
+| WeChat favorites | Titles, text, tags and attachment metadata | Favorite update time | Match both local and server identifiers |
+| Moments | Local post text and shared titles, not cover history | Post time | Open the exact post by its unsigned decimal string ID |
 
 - Dates include the entire selected end day, including fractional material-update timestamps in its final second.
+- Files are merged by account, conversation and message anchor **before** pagination. File cards appear under Files, not in Chat. A separate chat message mentioning the filename still matches. When both Files and Image text are selected, each file appears only under Files.
 - Chats and attachments exclude hidden conversations and public accounts. Revocation archives retained by the chat index show a revocation marker; attachment text does not cover messages present only in revocation archives.
 - "In Scope" is the record count within the current account, dates, and source scope. "Searchable Content" is the count of valid records in that source with existing text, not the total keyword match count. The page shows only loaded matches and does not estimate the complete result count.
 - Complete extraction, partial extraction, no extracted text, not yet extracted, and changed sources are counted separately for attachments. Document extraction and OCR are a separate set of method counts and must not be added to status counts. A document text layer does not mean its images have undergone OCR.
@@ -30,15 +38,19 @@ Keywords in both views are space-separated, with at most 8 terms, and all terms 
 
 ## Implementation and Lifecycle
 
-All Content uses `GET /api/search` with `account`, `q`, `source=chat|documents|ocr|notes`, `offset`, and `limit`, plus optional integer-second `start_time` and `end_time`. The start second is inclusive, and the entire end second is inclusive. A page contains at most 100 items. The attachment view reuses `/api/attachments` and its existing file, text, and extraction endpoints; its queries likewise apply exact keyword filtering before pagination. Endpoints allow local-machine access only.
+All Content uses `GET /api/search` with `account`, `q`, `source=chat|documents|contacts|ocr|notes|favorites|sns`, `offset`, and `limit`, plus optional integer-second `start_time` and `end_time`. The start second is inclusive, and the entire end second is inclusive. A page contains at most 100 items. Only OCR accepts `images_only=true`; the client sets it when Files is also selected. Standalone OCR requests retain file coverage. The attachment view reuses `/api/attachments` and its existing file, text, and extraction endpoints; its queries likewise apply exact keyword filtering before pagination. Endpoints allow local-machine access only.
 
-Changes to the account, criteria, or restored version cancel old requests and invalidate old results. The four request groups do not substitute for one another; a pagination failure in one group retains its previous results. Query terms are not added to navigation URLs, persistent storage, or new debug logs; the service retains existing query-parameter redaction.
+Changes to the account, criteria, or restored version cancel old requests and invalidate old results. The seven request groups do not substitute for one another; a pagination failure in one group retains its previous results. Query terms are not added to navigation URLs, persistent storage, or new debug logs; the service retains existing query-parameter redaction.
 
 The implementation reuses message SQLite FTS, AIStore attachment caches, and material records without adding a vector database, index dependency, or cross-request result cache. Chat search uses FTS candidates, sorts by time, checks each literally, and paginates actual matches. Pure-symbol queries explicitly use a literal scan rather than switching algorithms after catching a failure. Attachment search fully checks in-scope sources and extraction metadata to obtain actual coverage counts. Material dates are filtered during SQLite reads.
+
+**Back to search results** restores the current visit from memory: criteria, selected sources, expanded results, loaded pages and next offsets. Attachments use 40 items per page. The opened row is identified by its source identity, not row number. The client restores relative scroll position, keyboard focus and highlighting. Opening an original checks the account and snapshot generation. Missing or changed targets produce an error, never a neighboring match. Account switches, application-data restore, lock and backend changes invalidate the visit. No global page cache is added.
 
 Message search holds existing account and snapshot work leases; material search uses the application-data account lease. Restoration, account deletion, original-message navigation, and material-draft confirmation continue to reuse existing flows.
 
 ## Measurements and Acceptance
+
+See [UI search QA](ui-search-qa.md) for the current fixtures, desktop checks and verification boundary. The following measurements are historical, not acceptance of the seven-source UI.
 
 ### Content and Attachment Integration Acceptance (2026-10-13)
 
@@ -69,7 +81,7 @@ Chat improvements come from stopping unnecessary body decoding once exact matchi
 
 The full set of 104 scenarios checked fixed match identities, ordering, fields, pagination, and coverage. A snippet fix for letter case produced expected ellipsis changes for 81 results across 5 scenarios. Field-by-field comparisons confirmed complete equality apart from snippets. The original strict digest-comparison failures were retained rather than suppressed. The final end-second and malformed-type fixes have additional boundary tests, and final code was used in serial measurements.
 
-Reproduce the benchmark:
+Run the current four-source benchmark (fixture v3, with file cards separated from chat). Compare runs only within the same fixture version. Contacts, favorites and Moments have separate SQLite/HTTP tests:
 
 ```powershell
 .venv/Scripts/python tools/benchmark_unified_search.py --output .work/unified-search-before --sizes 1000 10000 --iterations 5

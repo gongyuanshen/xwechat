@@ -5,11 +5,10 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
-import sqlite3
 import time
 
 from verify_deepagents_matrix import MatrixTools
+from ai_validation import agent_model, agent_options
 
 
 class ObservedClient:
@@ -41,49 +40,14 @@ async def main(args):
     os.environ['WECHAT_TOOL_OUTPUT_DIR'] = str(output / 'output')
     from wechat_decrypt_tool.ai.storage import AIStore
     from wechat_decrypt_tool.ai.service import AIService
-    from wechat_decrypt_tool.ai.providers import ModelService, public_profile
     from wechat_decrypt_tool.ai.agent_service import AgentService
     from wechat_decrypt_tool.ai.agent_references import valid_answer_references
-    from wechat_decrypt_tool.ai.model_catalog import ModelCatalog
-
-    with sqlite3.connect(args.database.resolve().as_uri() + '?mode=ro', uri=True) as db:
-        row = db.execute("SELECT body FROM records WHERE kind='selected_model' AND id='global'").fetchone()
-        if row is None:
-            raise ValueError('尚未选择 Agent 模型，请先在现有 AI 服务中选择模型')
-        choice = json.loads(row[0])
-        if not choice.get('profile_id'):
-            raise ValueError('现有模型选择无效，验收不会自动改用其他服务')
-        row = db.execute("SELECT body FROM records WHERE kind='profile' AND id=?", (choice['profile_id'],)).fetchone()
-        if row is None:
-            raise ValueError('所选 AI 服务已不存在')
-        profile = json.loads(row[0])
-        capabilities = []
-        for model in {profile['model'], choice['model_id']}:
-            key = ModelCatalog.upstream_key(profile, model)
-            row = db.execute("SELECT body FROM records WHERE kind='model_capabilities' AND id=?", (key,)).fetchone()
-            if row is not None:
-                capabilities.append(json.loads(row[0]))
-
     store = AIStore(output / 'state')
-    store.put('profile', public_profile(profile), id=profile['id'])
-    store.put('selected_model', choice, id='global')
-    for capability in capabilities:
-        store.put('model_capabilities', capability, id=capability['id'])
-    catalog = args.database.resolve().parent / 'models-dev.json'
-    if catalog.exists():
-        shutil.copy2(catalog, store.root / catalog.name)
-    models = ModelService(store)
-    original_resolve, original_client = models.resolve, models.client
+    models, profile, selection = agent_model(args, store, 'standalone-acceptance')
+    choice = selection['selected_model']
+    original_client = models.client
     observations, forbidden = [], []
-
-    def resolve(*values, **kwargs):
-        resolved = original_resolve(*values, **kwargs)
-        if resolved['id'] == profile['id']:
-            resolved['api_key'] = profile.get('api_key', '')
-        return resolved
-
-    models.resolve = resolve
-    models.client = lambda config: ObservedClient(original_client(config), forbidden, observations)
+    models.client = lambda config, **kw: ObservedClient(original_client(config, **kw), forbidden, observations)
     tools = MatrixTools()
     service = AgentService(AIService(store, models), tools)
     (output / 'fixture.json').write_text(json.dumps(tools.rows, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -107,7 +71,7 @@ async def main(args):
                     selected_thread = thread
             started = time.monotonic()
             run = await service.submit(thread['id'], 'standalone-acceptance',
-                {'text': question, 'request_id': 'acceptance:' + str(time.time_ns()), **choice})
+                {'text': question, 'request_id': 'acceptance:' + str(time.time_ns()), **selection})
             worker = service.workers[run['id']]
             while not worker.done():
                 await asyncio.wait([worker], timeout=10)
@@ -152,7 +116,7 @@ async def main(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--database', type=Path, required=True, help='现有 AI 配置数据库，仅只读访问')
+    agent_options(parser)
     parser.add_argument('--output', type=Path, required=True, help='隔离验收输出目录')
     parser.add_argument('--timeout', type=float, default=300, help='每个受控用例的等待秒数')
     asyncio.run(main(parser.parse_args()))

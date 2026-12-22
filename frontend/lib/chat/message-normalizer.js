@@ -229,8 +229,6 @@ export const createMessageNormalizer = ({
     ) ? msg.emojiUrl : ''
 
     const emojiRemoteUrl = remoteFromServer || remoteFromEmojiUrl
-    const emojiIsLocal = typeof normalizedEmojiUrl === 'string' && /\/api\/chat\/media\/emoji\b/i.test(normalizedEmojiUrl)
-    const emojiDownloaded = !!emojiRemoteUrl && !!emojiIsLocal
 
     const replyText = String(msg.content || '').trim()
     let quoteContent = String(msg.quoteContent || '')
@@ -287,6 +285,7 @@ export const createMessageNormalizer = ({
       serverId: msg.serverId || 0,
       serverIdStr,
       type: Number(msg.type || 0),
+      subType: msg.subType ?? msg.subtype ?? msg.appMsgType,
       sender,
       senderUsername: rawSenderUsername,
       senderDisplayName,
@@ -315,7 +314,7 @@ export const createMessageNormalizer = ({
       emojiUrl: normalizedEmojiUrl || '',
       emojiLocalUrl: localEmojiUrl || '',
       emojiRemoteUrl,
-      _emojiDownloaded: !!emojiDownloaded,
+      _emojiDownloaded: msg._emojiDownloaded === true,
       thumbUrl: msg.thumbUrl || '',
       imageUrl: normalizedImageUrl || '',
       videoMd5: msg.videoMd5 || '',

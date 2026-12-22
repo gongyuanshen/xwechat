@@ -1,6 +1,8 @@
+import { monthSlots } from '~/utils/monthSlots'
 import { snapshotSearchCriteria, searchBoundDate } from './savedSearchCriteria'
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import { showErrorAlert } from '~/composables/useErrorNotice'
+import { appAlert } from '~/composables/useAppDialog'
 import { createAnchorContextCache } from '~/utils/anchorContextCache'
 import { useAiApi } from '../useAiApi'
 import {
@@ -37,6 +39,8 @@ export const useChatSearch = ({
   messagesMeta,
   messages,
   messageContainerRef,
+  messageWindow,
+  positioningMessage,
   messagePageSize,
   hasMoreMessages,
   isLoadingMessages,
@@ -46,25 +50,80 @@ export const useChatSearch = ({
   flashMessage,
   highlightMessageId,
   searchContext,
+  senderFilter: externalSenderFilter,
   selectContact,
   loadMoreMessages,
   refreshSelectedMessages,
+  blockStaleSnapshotPaging,
   invalidateSnapshotMessages,
+  showJumpToBottom: externalShowJumpToBottom,
+  hasPendingSnapshotUpdate,
+  onApplyPendingSnapshotUpdate,
   onSnapshotChanged
 }) => {
+const senderFilter = externalSenderFilter ?? ref(null)
+const senderFilterUsername = computed(() => String(senderFilter.value?.username || '').trim())
+const senderFilterDisplayName = computed(() => {
+  const username = senderFilterUsername.value
+  if (!username) return ''
+  return String(senderFilter.value?.displayName || username).trim() || username
+})
+const senderFilterAvatar = computed(() => {
+  if (!senderFilterUsername.value) return ''
+  return String(senderFilter.value?.avatar || '').trim()
+})
+const senderFilterActive = computed(() => !!senderFilterUsername.value)
+
+const normalizeSenderFilterPayload = (payload) => {
+  if (!payload) return null
+  if (typeof payload === 'string') {
+    const username = payload.trim()
+    return username ? { username, displayName: username, avatar: '' } : null
+  }
+  if (typeof payload !== 'object') return null
+  const username = String(payload.username || payload.memberId || '').trim()
+  if (!username) return null
+  const displayName = String(payload.displayName || username).trim() || username
+  const avatar = String(payload.avatar || '').trim()
+  return { username, displayName, avatar }
+}
+
+const setSenderFilter = (payload) => {
+  const next = normalizeSenderFilterPayload(payload)
+  senderFilter.value = next
+  return next
+}
+
+const toggleSenderFilter = (payload) => {
+  const next = normalizeSenderFilterPayload(payload)
+  if (!next || next.username === senderFilterUsername.value) {
+    senderFilter.value = null
+    return null
+  }
+  senderFilter.value = next
+  return next
+}
+
+const clearSenderFilter = () => {
+  senderFilter.value = null
+}
+
+watch(
+  [selectedAccount, () => selectedContact?.value?.username],
+  ([nextAccount, nextContact], [prevAccount, prevContact]) => {
+    if (nextAccount !== prevAccount || nextContact !== prevContact) {
+      senderFilter.value = null
+    }
+  },
+  { flush: 'sync' }
+)
+
 const isDesktopRenderer = () => {
 if (!process.client || typeof window === 'undefined') return false
 return !!window.wechatDesktop?.__brand
 }
 
-const logSearchPhase = (phase, details = {}) => {
-const payload = {
-  account: String(selectedAccount.value || '').trim(),
-  selectedUsername: String(selectedContact.value?.username || '').trim(),
-  contextUsername: String(searchContext.value?.username || '').trim(),
-  ...details
-}
-
+const logSearchPhase = (phase, payload = {}) => {
 if (isDesktopRenderer()) {
   try {
     window.wechatDesktop?.logDebug?.('chat-search', phase, payload)
@@ -93,12 +152,7 @@ return `${nodeName}.${cls}`.slice(0, 120)
 
 const summarizeHitForLog = (hit, idx) => ({
 index: Number(idx ?? -1),
-hitId: String(hit?.id || '').trim(),
-hitUsername: String(hit?.username || '').trim(),
-conversationName: String(hit?.conversationName || '').trim(),
-senderUsername: String(hit?.senderUsername || '').trim(),
 renderType: String(hit?.renderType || '').trim(),
-createTime: Number(hit?.createTime || 0),
 isSent: !!hit?.isSent
 })
 
@@ -109,8 +163,8 @@ return {
   reset: !!reset,
   scope: String(messageSearchScope.value || 'conversation'),
   queryLength: q.length,
-  selectedContactUsername: String(selectedContact.value?.username || '').trim(),
-  sender: String(messageSearchSender.value || '').trim(),
+  hasSelectedContact: !!selectedContact.value?.username,
+  hasSenderFilter: !!messageSearchSender.value,
   sessionType: String(messageSearchSessionType.value || '').trim(),
   rangeDays: String(messageSearchRangeDays.value || '').trim(),
   startDate: String(messageSearchStartDate.value || '').trim(),
@@ -177,12 +231,28 @@ let senderFacetRequestId = 0
 let searchFilterVersion = 0
 let savedSearchApplicationId = 0
 let messageSearchReqId = 0
+const minutesSearchProof = ref(null)
+const minutesSearchSelection = computed(() => {
+  if (!minutesSearchProof.value || !messageSearchOpen.value || messageSearchLoading.value ||
+    messageSearchError.value || messageSearchBackendStatus.value !== 'success') return null
+  const username = selectedContact.value?.username
+  const hits = []
+  const seen = new Set()
+  for (const hit of messageSearchResults.value) {
+    if (hit.username !== username || typeof hit.id !== 'string' || !hit.id || seen.has(hit.id)) continue
+    hits.push({ username, id: hit.id })
+    seen.add(hit.id)
+    if (hits.length === 80) break
+  }
+  return hits.length ? { ...minutesSearchProof.value, hits } : null
+})
 watch([selectedAccount, () => selectedContact.value?.username, messageSearchScope, messageSearchQuery,
   messageSearchMode, messageSearchRenderType, messageSearchRangeDays, messageSearchSessionType, messageSearchSender,
   messageSearchStartDate, messageSearchEndDate], () => {
   ++searchFilterVersion
   ++senderFacetRequestId
   ++messageSearchReqId
+  minutesSearchProof.value = null
   messageSearchLoading.value = false
   messageSearchHasMore.value = false
   messageSearchRequestBounds = null
@@ -194,6 +264,22 @@ const messageSearchLimit = 50
 const messageSearchTotal = ref(0)
 const messageSearchSelectedIndex = ref(-1)
 const messageSearchInputRef = ref(null)
+let pendingMessageSearchFocus = false
+const focusMessageSearchInput = () => {
+  const inputEl = messageSearchInputRef.value
+  if (!inputEl || !messageSearchOpen.value) return false
+  pendingMessageSearchFocus = false
+  try {
+    inputEl.focus?.()
+    inputEl.select?.()
+  } catch {}
+  return true
+}
+watch(messageSearchInputRef, (el) => {
+  if (el && messageSearchOpen.value && pendingMessageSearchFocus) {
+    focusMessageSearchInput()
+  }
+}, { flush: 'post' })
 let messageSearchDebounceTimer = null
 let messageSearchIndexPollTimer = null
 
@@ -417,7 +503,8 @@ try {
   return messageSearchIndexInfo.value
 } catch (e) {
   logSearchPhase('search-index-status:error', {
-    error: String(e?.message || e || '')
+    status: e?.status,
+    errorType: e?.name
   })
   return null
 }
@@ -497,8 +584,7 @@ if (scope === 'global') {
 messageSearchSenderLoading.value = true
 logSearchPhase('search-senders:start', {
   scope,
-  queryLength: msgQ.length,
-  username: String(params.username || '').trim()
+  queryLength: msgQ.length
 })
 try {
   const resp = await api.listChatSearchSenders(params)
@@ -508,8 +594,7 @@ try {
     logSearchPhase('search-senders:non-success', {
       scope,
       status,
-      queryLength: msgQ.length,
-      message: String(resp?.message || '')
+      queryLength: msgQ.length
     })
     if (status !== 'index_building') {
       messageSearchSenderError.value = String(resp?.message || '加载发送者失败')
@@ -528,7 +613,6 @@ try {
   logSearchPhase('search-senders:end', {
     scope,
     queryLength: msgQ.length,
-    username: String(params.username || '').trim(),
     optionCount: list.length
   })
   return list
@@ -540,7 +624,8 @@ try {
   logSearchPhase('search-senders:error', {
     scope,
     queryLength: msgQ.length,
-    error: String(e?.message || e || '')
+    status: e?.status,
+    errorType: e?.name
   })
   return []
 } finally {
@@ -548,20 +633,42 @@ try {
 }
 }
 
+let messageSearchIndexPollToken = 0
+let messageSearchIndexPollingActive = false
+
 const stopMessageSearchIndexPolling = () => {
-if (messageSearchIndexPollTimer) clearInterval(messageSearchIndexPollTimer)
+messageSearchIndexPollingActive = false
+messageSearchIndexPollToken += 1
+if (messageSearchIndexPollTimer) clearTimeout(messageSearchIndexPollTimer)
 messageSearchIndexPollTimer = null
 }
 
 const ensureMessageSearchIndexPolling = () => {
-if (messageSearchIndexPollTimer) return
-messageSearchIndexPollTimer = setInterval(async () => {
-  if (!messageSearchOpen.value) {
-    stopMessageSearchIndexPolling()
+if (messageSearchIndexPollingActive || messageSearchIndexPollTimer) return
+messageSearchIndexPollingActive = true
+const token = ++messageSearchIndexPollToken
+const pollOnce = async () => {
+  messageSearchIndexPollTimer = null
+  if (token !== messageSearchIndexPollToken || !messageSearchOpen.value) {
+    if (token === messageSearchIndexPollToken) stopMessageSearchIndexPolling()
     return
   }
 
-  const info = await fetchMessageSearchIndexStatus()
+  let info = null
+  try {
+    info = await fetchMessageSearchIndexStatus()
+  } catch {
+    if (token === messageSearchIndexPollToken && messageSearchOpen.value) {
+      messageSearchIndexPollTimer = setTimeout(() => { void pollOnce() }, 1200)
+    } else if (token === messageSearchIndexPollToken) {
+      stopMessageSearchIndexPolling()
+    }
+    return
+  }
+  if (token !== messageSearchIndexPollToken || !messageSearchOpen.value) {
+    if (token === messageSearchIndexPollToken) stopMessageSearchIndexPolling()
+    return
+  }
   const exists = !!info?.exists
   const ready = !!info?.ready
   const bs = String(info?.build?.status || '')
@@ -574,8 +681,15 @@ messageSearchIndexPollTimer = setInterval(async () => {
     if (messageSearchHasCriteria.value) {
       await runMessageSearch({ reset: true, source: 'index-poll-ready' })
     }
+    return
   }
-}, 1200)
+  if (token === messageSearchIndexPollToken && messageSearchOpen.value) {
+    messageSearchIndexPollTimer = setTimeout(() => { void pollOnce() }, 1200)
+  } else if (token === messageSearchIndexPollToken) {
+    stopMessageSearchIndexPolling()
+  }
+}
+messageSearchIndexPollTimer = setTimeout(() => { void pollOnce() }, 1200)
 }
 
 const onMessageSearchIndexAction = async () => {
@@ -656,7 +770,7 @@ if (String(selectedContact.value?.username || '').trim() === u) return selectedC
 return buildTransientSearchTargetContact({ username: u, displayName, avatar, isGroup })
 }
 // 回到最新按钮
-const showJumpToBottom = ref(false)
+const showJumpToBottom = externalShowJumpToBottom ?? ref(false)
 
 // 时间侧边栏（按日期定位）
 const timeSidebarOpen = ref(false)
@@ -730,23 +844,15 @@ const timeSidebarCalendarCells = computed(() => {
   const m = Number(timeSidebarMonth.value || 0) // 1-12
   if (!y || !m) return []
 
-  const daysInMonth = new Date(y, m, 0).getDate()
-  const firstDow = new Date(y, m - 1, 1).getDay() // 0=Sun..6=Sat
-  const offset = (firstDow + 6) % 7 // Monday=0
-
   const maxV = Math.max(0, Number(timeSidebarMax.value || 0))
   const counts = timeSidebarCounts.value || {}
   const selected = String(timeSidebarSelectedDate.value || '').trim()
 
   const out = []
-  for (let i = 0; i < 42; i++) {
-    const dayNum = i - offset + 1
-    const inMonth = dayNum >= 1 && dayNum <= daysInMonth
-    if (!inMonth) {
+  for (const { key, day, dateStr } of monthSlots(y, m)) {
+    if (!dateStr) {
       out.push({
-        key: `e:${y}-${m}:${i}`,
-        day: '',
-        dateStr: '',
+        key, day, dateStr,
         count: 0,
         countText: '',
         disabled: true,
@@ -757,7 +863,6 @@ const timeSidebarCalendarCells = computed(() => {
       continue
     }
 
-    const dateStr = `${y}-${_pad2(m)}-${_pad2(dayNum)}`
     const count = Math.max(0, Number(counts[dateStr] || 0))
     const known = timeSidebarReady.value && !timeSidebarLoading.value && !timeSidebarError.value
     const disabled = !known || count <= 0
@@ -772,9 +877,7 @@ const timeSidebarCalendarCells = computed(() => {
     ].filter(Boolean).join(' ')
 
     out.push({
-      key: dateStr,
-      day: String(dayNum),
-      dateStr,
+      key, day, dateStr,
       count,
       countText: known ? String(count) : '—',
       disabled,
@@ -785,6 +888,25 @@ const timeSidebarCalendarCells = computed(() => {
   }
   return out
 })
+const isViewingSearchResults = () => Boolean(
+  messageSearchOpen.value
+  && (
+    messageSearchLoading.value
+    || messageSearchResults.value.length > 0
+    || String(messageSearchQuery.value || '').trim().length > 0
+  )
+)
+
+const isBrowsingHistoryOrSearch = () => {
+  if (searchContext.value?.active) return true
+  if (showJumpToBottom?.value) return true
+  const container = messageContainerRef.value
+  if (container && (Number(container.scrollHeight || 0) - Number(container.scrollTop || 0) - Number(container.clientHeight || 0)) > 160) {
+    return true
+  }
+  return isViewingSearchResults()
+}
+
 const closeMessageSearch = (reason = 'manual') => {
 logSearchPhase('message-search:close', {
   reason: String(reason || 'manual'),
@@ -793,6 +915,8 @@ logSearchPhase('message-search:close', {
   selectedIndex: Number(messageSearchSelectedIndex.value ?? -1)
 })
 messageSearchOpen.value = false
+pendingMessageSearchFocus = false
+minutesSearchProof.value = null
 closeMessageSearchSenderDropdown()
 messageSearchError.value = ''
 messageSearchLoading.value = false
@@ -800,6 +924,9 @@ messageSearchBackendStatus.value = ''
 stopMessageSearchIndexPolling()
 if (messageSearchDebounceTimer) clearTimeout(messageSearchDebounceTimer)
 messageSearchDebounceTimer = null
+if (hasPendingSnapshotUpdate?.() && !isBrowsingHistoryOrSearch()) {
+  void onApplyPendingSnapshotUpdate?.()
+}
 }
 
 let timeSidebarReqId = 0
@@ -1027,13 +1154,12 @@ if (!messageSearchOpen.value) {
   return
 }
 closeTimeSidebar()
+pendingMessageSearchFocus = true
 await nextTick()
-try {
-  messageSearchInputRef.value?.focus?.()
-} catch {}
+focusMessageSearchInput()
 logSearchPhase('message-search:open:ready', {
   scope: String(messageSearchScope.value || 'conversation'),
-  selectedContactUsername: String(selectedContact.value?.username || '').trim()
+  hasSelectedContact: !!selectedContact.value?.username
 })
 await fetchMessageSearchIndexStatus()
 await fetchMessageSearchSenders()
@@ -1043,6 +1169,7 @@ if (messageSearchHasCriteria.value) {
 }
 
 const runMessageSearch = async ({ reset, source = 'unknown' } = {}) => {
+minutesSearchProof.value = null
 if (!selectedAccount.value) {
   logSearchPhase('runMessageSearch:skip:no-account', buildRunSearchLogDetails({ source, reset }))
   return
@@ -1191,8 +1318,7 @@ try {
     logSearchPhase('runMessageSearch:response:index-error', {
       ...buildRunSearchLogDetails({ source, reset }),
       reqId,
-      status,
-      message: String(resp?.message || '')
+      status
     })
     if (reset) {
       messageSearchResults.value = []
@@ -1209,8 +1335,7 @@ try {
     logSearchPhase('runMessageSearch:response:non-success', {
       ...buildRunSearchLogDetails({ source, reset }),
       reqId,
-      status,
-      message: String(resp?.message || '')
+      status
     })
     if (reset) {
       messageSearchResults.value = []
@@ -1232,6 +1357,15 @@ try {
   }
   messageSearchHasMore.value = !!resp?.hasMore
   messageSearchTotal.value = Number(resp?.total ?? resp?.totalInScan ?? 0)
+  if (scope === 'conversation' && params.retrieval_mode === 'keyword' && (q || params.render_types)) {
+    minutesSearchProof.value = {
+      keyword: q,
+      ...(params.start_time !== undefined ? { start_time: params.start_time } : {}),
+      ...(params.end_time !== undefined ? { end_time: params.end_time } : {}),
+      ...(params.render_types ? { render_types: params.render_types } : {}),
+      ...(params.sender ? { sender: params.sender } : {})
+    }
+  }
   stopMessageSearchIndexPolling()
 
   if (messageSearchSelectedIndex.value < 0 && messageSearchResults.value.length) {
@@ -1245,8 +1379,7 @@ try {
     hitsCount: hits.length,
     total: Number(resp?.total ?? resp?.totalInScan ?? 0),
     hasMore: !!resp?.hasMore,
-    backendScope: String(resp?.scope || '').trim(),
-    backendUsername: String(resp?.username || '').trim()
+    backendScope: String(resp?.scope || '').trim()
   })
 
   // 保存搜索历史（仅在有结果时保存）
@@ -1259,7 +1392,8 @@ try {
   logSearchPhase('runMessageSearch:error', {
     ...buildRunSearchLogDetails({ source, reset }),
     reqId,
-    error: String(e?.message || e || '')
+    status: e?.status,
+    errorType: e?.name
   })
 } finally {
   if (reqId === messageSearchReqId) {
@@ -1268,7 +1402,7 @@ try {
       ...buildRunSearchLogDetails({ source, reset }),
       reqId,
       loading: !!messageSearchLoading.value,
-      error: String(messageSearchError.value || '')
+      hasError: Boolean(messageSearchError.value)
     })
   }
 }
@@ -1281,16 +1415,22 @@ messageSearchOffset.value = Number(messageSearchOffset.value || 0) + messageSear
 await runMessageSearch({ reset: false, source: 'load-more' })
 }
 
-const exitSearchContext = async () => {
+let snapshotWindowRefreshSeq = 0
+let lastSnapshotWindowRefresh = { seq: 0, username: '', status: '' }
+
+const exitSearchContext = async ({ applyPending = true } = {}) => {
 if (!searchContext.value?.active) return
+const accountAtExit = selectedAccount.value
 const u = String(searchContext.value.username || '').trim()
+const targetUsername = u || String(selectedContact.value?.username || '').trim()
 const saved = searchContext.value.savedMessages
 const savedMeta = searchContext.value.savedMeta
+const pendingRefresh = Boolean(hasPendingSnapshotUpdate?.())
 
-if (u && saved) {
+if (!pendingRefresh && u && saved) {
   allMessages.value = { ...allMessages.value, [u]: saved }
 }
-if (u && savedMeta) {
+if (!pendingRefresh && u && savedMeta) {
   messagesMeta.value = { ...messagesMeta.value, [u]: savedMeta }
 }
 
@@ -1309,6 +1449,41 @@ searchContext.value = {
   savedMeta: null
 }
 highlightMessageId.value = ''
+if (pendingRefresh && applyPending) {
+  const beforeSeq = snapshotWindowRefreshSeq
+  try {
+    await onApplyPendingSnapshotUpdate?.()
+  } catch (error) {
+    console.warn('[chat-search] 退出定位应用待更新快照失败，回退常规刷新:', error)
+  }
+  if (
+    selectedAccount.value !== accountAtExit
+    || !targetUsername
+    || selectedContact.value?.username !== targetUsername
+    || searchContext.value?.active
+  ) {
+    return
+  }
+  if (
+    lastSnapshotWindowRefresh.seq > beforeSeq
+    && lastSnapshotWindowRefresh.username === targetUsername
+  ) {
+    return
+  }
+  await refreshSelectedMessages()
+  return
+}
+if (
+  !pendingRefresh
+  && applyPending
+  && saved === null
+  && targetUsername
+  && selectedAccount.value === accountAtExit
+  && selectedContact.value?.username === targetUsername
+) {
+  await refreshSelectedMessages()
+  return
+}
 await nextTick()
 updateJumpToBottomState()
 }
@@ -1316,16 +1491,11 @@ updateJumpToBottomState()
 const locateSearchHit = async (hit) => {
 if (!process.client) return
 if (!selectedAccount.value) {
-  logSearchPhase('locateSearchHit:skip:no-account', {
-    hitId: String(hit?.id || '').trim(),
-    hitUsername: String(hit?.username || '').trim()
-  })
+  logSearchPhase('locateSearchHit:skip:no-account')
   return
 }
 if (!hit?.id) {
-  logSearchPhase('locateSearchHit:skip:missing-hit-id', {
-    hitKeys: Object.keys(hit || {})
-  })
+  logSearchPhase('locateSearchHit:skip:missing-hit-id')
   return
 }
 
@@ -1333,20 +1503,12 @@ const targetUsername = String(hit?.username || selectedContact.value?.username |
 const account = selectedAccount.value
 const version = ++anchorNavigationVersion
 if (!targetUsername) {
-  logSearchPhase('locateSearchHit:skip:missing-target-username', {
-    hitId: String(hit?.id || '').trim(),
-    hitUsername: String(hit?.username || '').trim(),
-    selectedUsernameFallback: String(selectedContact.value?.username || '').trim()
-  })
+  logSearchPhase('locateSearchHit:skip:missing-target-username', { version })
   return
 }
 
-logSearchPhase('locateSearchHit:start', {
-  hitId: String(hit?.id || '').trim(),
-  hitUsername: String(hit?.username || '').trim(),
-  targetUsername,
-  conversationName: String(hit?.conversationName || '').trim()
-})
+// Correlate navigation steps without recording the contact or message identifier.
+logSearchPhase('locateSearchHit:start', { version })
 
 const targetContact = resolveSearchTargetContact({
   username: targetUsername,
@@ -1355,31 +1517,21 @@ const targetContact = resolveSearchTargetContact({
   isGroup: targetUsername.endsWith('@chatroom')
 })
 logSearchPhase('locateSearchHit:target-resolved', {
-  hitId: String(hit?.id || '').trim(),
-  targetUsername,
+  version,
   contactResolved: !!targetContact,
   contactSource: targetContact
     ? (contacts.value.find((c) => String(c?.username || '').trim() === targetUsername) ? 'contacts' : 'transient')
     : 'none'
 })
 if (targetContact && selectedContact.value?.username !== targetUsername) {
-  logSearchPhase('locateSearchHit:selectContact:start', {
-    hitId: String(hit?.id || '').trim(),
-    targetUsername
-  })
+  logSearchPhase('locateSearchHit:selectContact:start', { version })
   await selectContact(targetContact, { skipLoadMessages: true })
-  logSearchPhase('locateSearchHit:selectContact:done', {
-    hitId: String(hit?.id || '').trim(),
-    targetUsername
-  })
+  logSearchPhase('locateSearchHit:selectContact:done', { version })
 }
 
 if (searchContext.value?.active && searchContext.value.username !== targetUsername) {
-  await exitSearchContext()
-  logSearchPhase('locateSearchHit:exitSearchContext:done', {
-    hitId: String(hit?.id || '').trim(),
-    targetUsername
-  })
+  await exitSearchContext({ applyPending: false })
+  logSearchPhase('locateSearchHit:exitSearchContext:done', { version })
 }
 
 if (account !== selectedAccount.value || version !== anchorNavigationVersion) return
@@ -1410,16 +1562,14 @@ if (!searchContext.value?.active) {
 const context = searchContext.value
 const current = () => account === selectedAccount.value && version === anchorNavigationVersion && searchContext.value === context && context.active
 logSearchPhase('locateSearchHit:search-context:ready', {
-  hitId: String(hit?.id || '').trim(),
-  targetUsername,
+  version,
   contextActive: !!searchContext.value?.active,
   savedMessagesCount: Number(searchContext.value?.savedMessages?.length || 0)
 })
 
 try {
   logSearchPhase('locateSearchHit:messagesAround:start', {
-    hitId: String(hit?.id || '').trim(),
-    targetUsername,
+    version,
     before: 35,
     after: 35
   })
@@ -1438,10 +1588,8 @@ try {
   allMessages.value = { ...allMessages.value, [targetUsername]: mapped }
   messagesMeta.value = { ...messagesMeta.value, [targetUsername]: { total: mapped.length, hasMore: false, snapshotGeneration: resp.snapshotGeneration } }
   logSearchPhase('locateSearchHit:messagesAround:end', {
-    hitId: String(hit?.id || '').trim(),
-    targetUsername,
+    version,
     messageCount: mapped.length,
-    anchorId: String(resp?.anchorId || hit?.id || '').trim(),
     anchorIndex: Number(resp?.anchorIndex ?? -1)
   })
 
@@ -1449,25 +1597,21 @@ try {
   searchContext.value.anchorIndex = Number(resp?.anchorIndex ?? -1)
 
   logSearchPhase('locateSearchHit:scroll:start', {
-    hitId: String(hit?.id || '').trim(),
-    targetUsername,
-    anchorId: String(searchContext.value.anchorId || '').trim(),
+    version,
     messageCount: mapped.length
   })
   const ok = await scrollToMessageId(searchContext.value.anchorId)
   logSearchPhase('locateSearchHit:scroll:end', {
-    hitId: String(hit?.id || '').trim(),
-    targetUsername,
-    anchorId: String(searchContext.value.anchorId || '').trim(),
+    version,
     scrollFound: !!ok
   })
   if (ok) flashMessage(searchContext.value.anchorId)
 } catch (e) {
   if (!current()) return
   logSearchPhase('locateSearchHit:error', {
-    hitId: String(hit?.id || '').trim(),
-    targetUsername,
-    error: String(e?.message || e || '')
+    version,
+    status: e?.status,
+    errorType: e?.name
   })
   showErrorAlert(e?.message || '定位失败')
 }
@@ -1494,7 +1638,7 @@ const prepareAnchorContext = ({ targetUsername, anchorId } = {}) => {
   }
   return anchorContextCache.read(anchorParams(account, username, anchor))
 }
-const locateByAnchorId = async ({ targetUsername, anchorId, kind, label, throwOnError = false, signal } = {}) => {
+const locateByAnchorId = async ({ targetUsername, anchorId, kind, label, throwOnError = false, signal, snapshotGeneration, notification, pinServerId } = {}) => {
 if (!process.client) return false
 if (!selectedAccount.value) {
   if (throwOnError) throw new Error('请先选择聊天账号')
@@ -1508,6 +1652,33 @@ if (!u || !anchor) {
 }
 const account = selectedAccount.value, navigationVersion = ++anchorNavigationVersion
 const stillCurrent = () => !signal?.aborted && navigationVersion === anchorNavigationVersion && selectedAccount.value === account && selectedContact.value?.username === u
+
+// Verify alerts and current pins before changing the conversation or its message window.
+const params = { ...anchorParams(account, u, anchor), signal }
+let verified
+if (kind === 'pin') {
+  if (!stillCurrent()) return false
+  const context = searchContext.value
+  // The server rechecks membership and uniqueness in the same snapshot as the anchor lookup.
+  verified = await api.getChatMessagesAround({ ...params, pinServerId, pinGeneration: snapshotGeneration })
+  if (!stillCurrent() || searchContext.value !== context) return false
+  if (verified.account !== account || verified.username !== u || verified.snapshotGeneration !== snapshotGeneration ||
+      verified.anchorServerId !== pinServerId || verified.anchorId !== anchor || verified.messages[verified.anchorIndex]?.id !== anchor) {
+    throw new Error('置顶消息或原文已变化，请刷新置顶消息后重试。')
+  }
+} else if (notification) {
+  const previous = selectedContact.value
+  verified = await api.getChatMessagesAround(params)
+  if (signal?.aborted || navigationVersion !== anchorNavigationVersion || selectedAccount.value !== account ||
+      previous !== selectedContact.value) return false
+  const row = verified.messages[verified.anchorIndex]
+  if (verified.account !== account || verified.username !== u || verified.anchorId !== anchor ||
+      row?.id !== anchor || row.createTime !== notification.createTime || row.isSent !== false ||
+      !notification.serverId || verified.anchorServerId !== notification.serverId ||
+      (notification.serverId === '0' && verified.snapshotGeneration !== notification.generation)) {
+    throw new Error('通知对应的原消息已变化或无法核实。')
+  }
+}
 
 // 已显示的消息直接滚动并高亮，避免相同引用反复读取数据库。
 if (kind === 'ai' && selectedContact.value?.username === u && allMessages.value[u]?.some(message => String(message.id) === anchor)) {
@@ -1525,18 +1696,19 @@ if (kind === 'ai' && selectedContact.value?.username === u && allMessages.value[
 
 const targetContact = resolveSearchTargetContact({
   username: u,
-  displayName: String(selectedContact.value?.name || u).trim(),
-  avatar: String(selectedContact.value?.avatar || '').trim(),
+  displayName: notification ? u : String(selectedContact.value?.name || u).trim(),
+  avatar: notification ? '' : String(selectedContact.value?.avatar || '').trim(),
   isGroup: u.endsWith('@chatroom')
 })
 if (targetContact && selectedContact.value?.username !== u) {
-  await selectContact(targetContact, { skipLoadMessages: true })
+  await selectContact(targetContact, { skipLoadMessages: true, ...(notification && { reason: 'desktop-notification', expectedAccount: account }) })
 }
 
 if (!stillCurrent()) return false
 
 if (searchContext.value?.active && searchContext.value.username !== u) {
-  await exitSearchContext()
+  await exitSearchContext({ applyPending: false })
+  if (!stillCurrent()) return false
 }
 
 const kindNorm = String(kind || 'search').trim() || 'search'
@@ -1573,13 +1745,17 @@ if (!searchContext.value?.active) {
 let applied = false
 const context = searchContext.value
 try {
-  const params = { ...anchorParams(account, u, anchor), signal }
-  const resp = await (kindNorm === 'ai' ? anchorContextCache.read(params) : api.getChatMessagesAround(params))
+  const resp = notification || kind === 'pin' ? verified : await (kindNorm === 'ai' ? anchorContextCache.read(params) : api.getChatMessagesAround(params))
   // 切换账号、会话或退出定位后，旧请求不得覆盖当前聊天。
   if (!stillCurrent() || searchContext.value !== context || !context.active || context.anchorId !== anchor) return false
 
   const raw = resp?.messages || []
   if (!raw.length) throw new Error('未找到原消息，记录可能已更新或移除')
+  if (kind === 'search' && (resp.account !== account || resp.username !== u ||
+      resp.anchorId !== anchor || raw[resp.anchorIndex]?.id !== anchor ||
+      resp.snapshotGeneration !== snapshotGeneration)) {
+    throw new Error('原消息或资料版本已变化，请返回查找结果后重新查询。')
+  }
   const mapped = raw.map(normalizeMessage)
   allMessages.value = { ...allMessages.value, [u]: mapped }
   messagesMeta.value = { ...messagesMeta.value, [u]: { total: mapped.length, hasMore: false, snapshotGeneration: resp.snapshotGeneration } }
@@ -1597,7 +1773,7 @@ try {
     if (firstMessageId) flashMessage(firstMessageId)
   } else {
     const ok = await scrollToMessageId(searchContext.value.anchorId)
-    if (!stillCurrent()) return false
+    if (!stillCurrent() || searchContext.value !== context || !context.active) return false
     if (ok) flashMessage(searchContext.value.anchorId)
     else throw new Error('原消息暂未显示，请重试定位')
   }
@@ -1611,8 +1787,24 @@ try {
 }
 }
 
+const deferSnapshotWindow = () => {
+  anchorContextCache.clear()
+  timeSidebarCache.clear()
+  if (searchContext.value?.active) {
+    searchContext.value = {
+      ...searchContext.value,
+      hasMoreBefore: false,
+      hasMoreAfter: false,
+      savedMessages: null,
+      savedMeta: null,
+    }
+  }
+  blockStaleSnapshotPaging?.()
+}
+
 const refreshSnapshotWindow = async ({ signal } = {}) => {
-  const username = selectedContact.value?.username
+  const account = selectedAccount.value
+  const username = selectedContact.value?.username || ''
   ++anchorNavigationVersion
   ++messageSearchReqId
   messageSearchLoading.value = false
@@ -1631,7 +1823,25 @@ const refreshSnapshotWindow = async ({ signal } = {}) => {
   messageSearchOffset.value = 0
   invalidateSnapshotMessages()
   if (!username) return
-  await refreshSelectedMessages({ throwOnError: true, signal })
+  try {
+    await refreshSelectedMessages({ throwOnError: true, signal })
+    if (!signal?.aborted && account === selectedAccount.value && selectedContact.value?.username === username) {
+      lastSnapshotWindowRefresh = {
+        seq: ++snapshotWindowRefreshSeq,
+        username,
+        status: 'loaded'
+      }
+    }
+  } catch (error) {
+    if (!signal?.aborted && account === selectedAccount.value && selectedContact.value?.username === username) {
+      lastSnapshotWindowRefresh = {
+        seq: ++snapshotWindowRefreshSeq,
+        username,
+        status: 'failed'
+      }
+    }
+    throw error
+  }
 }
 
 const locateByDate = async (dateStr) => {
@@ -1654,7 +1864,7 @@ try {
   const status = String(resp?.status || '')
   const anchorId = String(resp?.anchorId || '').trim()
   if (status !== 'success' || !anchorId) {
-    window.alert('当日暂无聊天记录')
+    void appAlert('当日暂无聊天记录')
     return
   }
   await locateByAnchorId({ targetUsername: selectedContact.value.username, anchorId, kind: 'date', label: ds })
@@ -1663,34 +1873,45 @@ try {
 }
 }
 
-const jumpToConversationFirst = async () => {
-if (!process.client) return
-if (!selectedAccount.value) return
-if (!selectedContact.value?.username) return
-if (isJumpingToFirst.value) return
-
-isJumpingToFirst.value = true
-try {
-  const resp = await api.getChatMessageAnchor({
-    account: selectedAccount.value,
-    username: selectedContact.value.username,
-    kind: 'first',
-    source: DEFAULT_CHAT_SOURCE
-  })
-  const status = String(resp?.status || '')
-  const anchorId = String(resp?.anchorId || '').trim()
-  if (status !== 'success' || !anchorId) {
-    window.alert('暂无聊天记录')
-    return
-  }
-  const ds = _dateStrFromEpochSeconds(Number(resp?.createTime || 0))
-  if (ds) await _applyTimeSidebarSelectedDate(ds, { syncMonth: true })
-  await locateByAnchorId({ targetUsername: selectedContact.value.username, anchorId, kind: 'first', label: '' })
-} catch (e) {
-  showErrorAlert(e?.message || '定位失败')
-} finally {
+let firstJumpController = null
+const cancelFirstJump = () => {
+  firstJumpController?.abort()
+  firstJumpController = null
   isJumpingToFirst.value = false
 }
+watch([selectedAccount, () => selectedContact.value?.username], cancelFirstJump, { flush: 'sync' })
+onDeactivated(cancelFirstJump)
+onUnmounted(cancelFirstJump)
+
+const jumpToConversationFirst = async () => {
+  const account = selectedAccount.value
+  const username = selectedContact.value?.username
+  if (!process.client || !account || !username || isJumpingToFirst.value) return
+  const controller = firstJumpController = new AbortController()
+  const { signal } = controller
+  const navigationVersion = ++anchorNavigationVersion
+  const current = () => !signal.aborted && navigationVersion === anchorNavigationVersion
+  isJumpingToFirst.value = true
+  try {
+    const resp = await api.getChatMessageAnchor({ account, username, kind: 'first', source: DEFAULT_CHAT_SOURCE, signal })
+    if (!current()) return
+    const anchorId = String(resp?.anchorId || '').trim()
+    if (resp?.status !== 'success' || !anchorId) {
+      void appAlert('暂无聊天记录')
+      return
+    }
+    const ds = _dateStrFromEpochSeconds(Number(resp?.createTime || 0))
+    if (ds) await _applyTimeSidebarSelectedDate(ds, { syncMonth: true })
+    if (!current()) return
+    await locateByAnchorId({ targetUsername: username, anchorId, kind: 'first', label: '', signal })
+  } catch (error) {
+    if (current()) showErrorAlert(error.message)
+  } finally {
+    if (firstJumpController === controller) {
+      firstJumpController = null
+      isJumpingToFirst.value = false
+    }
+  }
 }
 
 const onTimeSidebarDayClick = async (cell) => {
@@ -1804,6 +2025,7 @@ if (!anchorId) {
 const c = messageContainerRef.value
 const beforeScrollHeight = c ? c.scrollHeight : 0
 const beforeScrollTop = c ? c.scrollTop : 0
+const beforeWindowed = messageWindow?.value?.controlsScroll()
 
 const ctxUsername = u
 const context = searchContext.value, account = selectedAccount.value, version = anchorNavigationVersion
@@ -1848,7 +2070,7 @@ try {
 
   await nextTick()
   const c2 = messageContainerRef.value
-  if (c2) {
+  if (c2 && !beforeWindowed && !messageWindow?.value?.controlsScroll()) {
     const afterScrollHeight = c2.scrollHeight
     c2.scrollTop = beforeScrollTop + (afterScrollHeight - beforeScrollHeight)
   }
@@ -1916,11 +2138,9 @@ try {
 } catch {}
 const senderUsername = String(hit?.senderUsername || '').trim()
 if (!senderUsername) return
-logSearchPhase('search-result-sender:click', {
-  hitId: String(hit?.id || '').trim(),
-  senderUsername
-})
-if (String(messageSearchSender.value || '').trim() === senderUsername) {
+const alreadySelected = String(messageSearchSender.value || '').trim() === senderUsername
+logSearchPhase('search-result-sender:click', { alreadySelected })
+if (alreadySelected) {
   if (messageSearchHasCriteria.value) {
     await runMessageSearch({ reset: true, source: 'result-sender-click-same' })
   }
@@ -1959,15 +2179,14 @@ await locateSearchHit(messageSearchResults.value[prev])
 const openMessageSearch = async () => {
 closeTimeSidebar()
 messageSearchOpen.value = true
+pendingMessageSearchFocus = true
 ensureMessageSearchScopeValid()
 logSearchPhase('message-search:open:start', {
   scope: String(messageSearchScope.value || 'conversation'),
   queryLength: String(messageSearchQuery.value || '').trim().length
 })
 await nextTick()
-try {
-  messageSearchInputRef.value?.focus?.()
-} catch {}
+focusMessageSearchInput()
 await fetchMessageSearchIndexStatus()
 if (messageSearchHasCriteria.value) await runMessageSearch({ reset: true, source: 'open-search' })
 logSearchPhase('message-search:open:end', {
@@ -2070,8 +2289,8 @@ if (messageSearchHasCriteria.value) {
 
 watch(messageSearchSender, async (next, prev) => {
 logSearchPhase('message-search-sender:change', {
-  previous: String(prev || '').trim(),
-  next: String(next || '').trim(),
+  hadSender: !!prev,
+  hasSender: !!next,
   open: !!messageSearchOpen.value,
   queryLength: String(messageSearchQuery.value || '').trim().length
 })
@@ -2124,7 +2343,7 @@ async () => {
   logSearchPhase('message-search-selected-contact:change', {
     open: !!messageSearchOpen.value,
     scope: String(messageSearchScope.value || '').trim(),
-    selectedContactUsername: String(selectedContact.value?.username || '').trim()
+    hasSelectedContact: !!selectedContact.value?.username
   })
   if (applyingSavedSearch || !messageSearchOpen.value) return
   if (String(messageSearchScope.value || '') !== 'conversation') return
@@ -2156,7 +2375,6 @@ const prevList = Array.isArray(prev) ? prev : []
 logSearchPhase('message-search-results:change', {
   previousCount: prevList.length,
   nextCount: nextList.length,
-  firstHitId: String(nextList[0]?.id || '').trim(),
   selectedIndex: Number(messageSearchSelectedIndex.value ?? -1)
 })
 })
@@ -2231,9 +2449,16 @@ if (!selectedContact.value) return
 
 // Keep the time sidebar selection in sync with the current viewport.
 syncTimeSidebarSelectedDateFromScroll()
+if (positioningMessage?.value) return
 
 if (searchContext.value?.active) {
   await onMessageScrollInContextMode()
+  return
+}
+
+const distanceFromBottom = Number(c.scrollHeight || 0) - Number(c.scrollTop || 0) - Number(c.clientHeight || 0)
+if (hasPendingSnapshotUpdate?.() && distanceFromBottom <= 160 && !isViewingSearchResults()) {
+  await onApplyPendingSnapshotUpdate?.()
   return
 }
 
@@ -2245,6 +2470,11 @@ if (c.scrollTop > 300) {
 if (c.scrollTop <= 240 && autoLoadReady.value && hasMoreMessages.value && !isLoadingMessages.value) {
   autoLoadReady.value = false
   await loadMoreMessages()
+  await nextTick()
+  const nextContainer = messageContainerRef.value
+  if (nextContainer && nextContainer.scrollHeight <= nextContainer.clientHeight + 300) {
+    autoLoadReady.value = true
+  }
 }
 }
 
@@ -2316,6 +2546,7 @@ if (c.scrollTop <= 240 && autoLoadReady.value && hasMoreMessages.value && !isLoa
     messageSearchIndexInfo.value = null
     messageSearchSelectedIndex.value = -1
     searchContext.value = createEmptySearchContext()
+    clearSenderFilter()
     highlightMessageId.value = ''
   }
 
@@ -2339,6 +2570,14 @@ if (c.scrollTop <= 240 && autoLoadReady.value && hasMoreMessages.value && !isLoa
     getSavedSearchCriteria,
     applySavedSearch,
     savedSearchFixedBounds,
+    senderFilter,
+    senderFilterUsername,
+    senderFilterDisplayName,
+    senderFilterAvatar,
+    senderFilterActive,
+    setSenderFilter,
+    toggleSenderFilter,
+    clearSenderFilter,
     messageSearchOpen,
     messageSearchMode,
     messageSearchRenderType,
@@ -2362,6 +2601,7 @@ if (c.scrollTop <= 240 && autoLoadReady.value && hasMoreMessages.value && !isLoa
     messageSearchStartDate,
     messageSearchEndDate,
     messageSearchResults,
+    minutesSearchSelection,
     messageSearchLoading,
     messageSearchError,
     messageSearchBackendStatus,
@@ -2429,6 +2669,9 @@ if (c.scrollTop <= 240 && autoLoadReady.value && hasMoreMessages.value && !isLoa
     exitSearchContext,
     locateSearchHit,
     locateByAnchorId,
+    isViewingSearchResults,
+    isBrowsingHistoryOrSearch,
+    deferSnapshotWindow,
     refreshSnapshotWindow,
     prepareAnchorContext,
     locateByDate,

@@ -32,6 +32,16 @@ describe('会话栏自动同步状态', () => {
     expect(state.retry).not.toHaveBeenCalled()
     wrapper.unmount()
   })
+  it('数据库占用显示等待但不显示失败，恢复等待变化后还原', async () => {
+    const { wrapper, state } = setup({ status: ref({ phase: 'source_busy', enabled: true, running: false }) })
+    expect(wrapper.get('[role="status"]').text()).toBe('微信数据库暂时被占用，正在等待继续同步。')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.find('button').exists()).toBe(false)
+    state.status.value = { phase: 'waiting' }
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[role="status"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
   it('失败保留原始错误，只由明确的重试操作恢复', async () => {
     const error = 'publish · OSError · disk full'
     const { wrapper, state } = setup({ error: ref(error), paused: ref(true) })

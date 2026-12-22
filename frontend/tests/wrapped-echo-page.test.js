@@ -5,10 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import WrappedPage from '../pages/wrapped/index.vue'
 import { ECHO_KINDS, periodDayCount } from '../lib/wrapped-echo-model'
 
-let api, store, privacy, route, router, navigation, wrapper, selection, prepareCapture, restoredSelection, selectionFailure
+let api, store, privacy, suspended, route, router, navigation, wrapper, selection, prepareCapture, restoredSelection, selectionFailure
 vi.mock('pinia', () => ({ storeToRefs: value => value }))
 vi.mock('~/stores/chatAccounts', () => ({ useChatAccountsStore: () => store }))
 vi.mock('~/stores/privacy', () => ({ usePrivacyStore: () => privacy }))
+vi.mock('~/composables/useDesktopSuspended', () => ({ useDesktopSuspended: () => suspended }))
 vi.mock('~/composables/useApi', () => ({ useApi: () => api }))
 vi.mock('~/composables/useApiBase', () => ({ useApiBase: () => '/api' }))
 vi.mock('~/components/wrapped/echo/EchoExperience.vue', () => ({ default: defineComponent({
@@ -28,7 +29,7 @@ vi.mock('~/components/wrapped/shared/WrappedFrameMenu.vue', () => ({ default: de
 }) }))
 
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b }); return { resolve, reject, promise } }
-const meta = (account = 'a', year = 2024) => ({ account, year, contractVersion: 1, availableYears: [year], cards: ECHO_KINDS.map((kind, id) => ({ id, kind, title: `类别 ${id}` })) })
+const meta = (account = 'a', year = 2024) => ({ account, year, contractVersion: 1, exclusionVersion: 'a'.repeat(64), excludedCount: 0, availableYears: [year], cards: ECHO_KINDS.map((kind, id) => ({ id, kind, title: `类别 ${id}` })) })
 const card = (id, account = 'a', year = 2024) => {
   const data = [
     { year, totalMessages: 0, activeDays: 0, messagesPerDay: 0, sentMediaCount: 0, sentStickerCount: 0, addedFriends: 0, annualHeatmap: { dailyCounts: Array(periodDayCount(year)).fill(0) } },
@@ -39,16 +40,17 @@ const card = (id, account = 'a', year = 2024) => {
     { topStickers: [], topWechatEmojis: [], topTextEmojis: [], topUnicodeEmojis: [], sentStickerCount: 0, uniqueStickerTypeCount: 0, revivedStickerCount: 0 },
     { keywords: [] }, {},
   ][id]
-  return { id, account, year, kind: ECHO_KINDS[id], contractVersion: 1, status: 'ok', data }
+  return { id, account, year, kind: ECHO_KINDS[id], contractVersion: 1, exclusionVersion: 'a'.repeat(64), excludedCount: 0, status: 'ok', data }
 }
 const experience = () => wrapper.findComponent({ name: 'EchoExperience' })
 const open = async () => { wrapper = mount(WrappedPage, { attachTo: document.body, global: { stubs: { WrappedYearSelector: true, ErrorNotice: true } } }); await flushPromises(); return wrapper }
 beforeEach(() => {
   store = { selectedAccount: ref('a'), accounts: ref(['a', 'b']), loading: ref(false), error: '', ensureLoaded: vi.fn(async () => {}), setSelectedAccount: value => { store.selectedAccount.value = value } }
+  suspended = ref(false)
   privacy = { privacyMode: ref(false), init: vi.fn(), toggle: () => { privacy.privacyMode.value = !privacy.privacyMode.value } }
   route = reactive({ query: { year: '2024' } })
   router = { options: { history: { state: {} } }, back: vi.fn(), push: vi.fn(async () => {}), replace: vi.fn(async value => { route.query = value.query }) }
-  api = { getWrappedAnnualMeta: vi.fn(async ({ account, year }) => meta(account, year)), getWrappedAnnualCard: vi.fn(async (id, { account, year }) => card(id, account, year)), getWrappedAnnualDetail: vi.fn() }
+  api = { getWrappedExclusions: vi.fn(async ({ account }) => ({ account, exclusionVersion: 'a'.repeat(64), excludedCount: 0 })), getWrappedScopeSessions: vi.fn(async ({ account }) => ({ account, exclusionVersion: 'a'.repeat(64), excludedCount: 0, items: [{ username: 'wxid_alice', displayName: '秘密联系人Alice', maskedName: '******', isGroup: false, chatType: 'private' }, { username: '12345@chatroom', displayName: '秘密项目群', maskedName: '*****', isGroup: true, chatType: 'group' }] })), getWrappedAnnualMeta: vi.fn(async ({ account, year, startDate, endDate, username }) => ({ ...meta(account, startDate && endDate ? Number(endDate.slice(0, 4)) : year), ...(startDate && endDate ? { startDate, endDate, days: 90, isCustomDateRange: true, timeRange: { startDate, endDate, days: 90, isCustom: true } } : {}), ...(username ? { scope: 'chat', username, chatScope: { username, displayName: username.endsWith('@chatroom') ? '秘密项目群' : '秘密联系人Alice', maskedName: '******', isGroup: username.endsWith('@chatroom'), chatType: username.endsWith('@chatroom') ? 'group' : 'private' } } : {}) })), getWrappedAnnualCard: vi.fn(async (id, { account, year, startDate, endDate, username }) => { const base = card(id, account, year); if (startDate && endDate) { base.startDate = startDate; base.endDate = endDate; base.isCustomDateRange = true; if (id === 0) base.data.annualHeatmap = { year, startDate, endDate, days: 90, dailyCounts: Array(90).fill(0) } } if (username) { base.scope = 'chat'; base.username = username } return base }), getWrappedAnnualDetail: vi.fn() }
   navigation = ref(null); selection = { month: 2, phrase: 0, metric: 'voice', gather: true }; restoredSelection = null; selectionFailure = null; prepareCapture = vi.fn(async () => document.createElement('canvas'))
   vi.stubGlobal('useRoute', () => route); vi.stubGlobal('useRouter', () => router); vi.stubGlobal('useHead', vi.fn()); vi.stubGlobal('useState', () => navigation)
   for (const name of ['ref', 'computed', 'provide', 'watch', 'onMounted', 'onBeforeUnmount', 'nextTick']) vi.stubGlobal(name, vue[name])
@@ -59,6 +61,62 @@ beforeEach(() => {
 afterEach(() => { wrapper?.unmount(); wrapper = null; vi.restoreAllMocks(); vi.unstubAllGlobals(); delete window.wechatDesktop })
 
 describe('年度回声生产页面 controller', () => {
+  it('saves only the selected IDs, removes stale views and allows recovery from an empty report', async () => {
+    const version = 'a'.repeat(64)
+    const saved = { account: 'a', exclusionVersion: 'b'.repeat(64), excludedCount: 1 }
+    api.getWrappedExclusions.mockResolvedValueOnce({ account: 'a', exclusionVersion: version, excludedCount: 0,
+      items: [{ username: 'peer', displayName: '排除对象', selected: false, available: true }] })
+    api.saveWrappedExclusions = vi.fn(async () => saved)
+    await open()
+    await wrapper.get('.echo-exclusions').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.getComponent({ name: 'EchoExclusions' })
+    await dialog.get('.contacts input').setValue(true)
+    api.getWrappedAnnualMeta.mockResolvedValueOnce({ ...meta(), ...saved, availableYears: [] })
+    api.getWrappedAnnualCard.mockClear()
+    await dialog.get('form').trigger('submit')
+    await flushPromises()
+    expect(api.saveWrappedExclusions).toHaveBeenCalledWith({ account: 'a', version, usernames: ['peer'] })
+    expect(api.getWrappedAnnualCard).not.toHaveBeenCalled()
+    expect(wrapper.get('.echo-exclusions').text()).toContain('1')
+    expect(wrapper.get('.echo-page-share').element.disabled).toBe(true)
+    expect(wrapper.text()).toContain('当前范围没有可统计的消息')
+    expect(experience().exists()).toBe(false)
+    expect(wrapper.get('.echo-exclusions').element.disabled).toBe(false)
+    privacy.privacyMode.value = true; await flushPromises()
+    expect(wrapper.get('.echo-exclusions').element.disabled).toBe(true)
+    expect(wrapper.html()).not.toContain('排除对象')
+  })
+
+  it('revokes the settings dialog, pending reads and current scenes at desktop suspension', async () => {
+    const settings = deferred()
+    await open()
+    api.getWrappedExclusions.mockReturnValueOnce(settings.promise)
+    await wrapper.get('.echo-exclusions').trigger('click')
+    suspended.value = true; await flushPromises()
+    expect(api.getWrappedExclusions.mock.calls[0][0].signal.aborted).toBe(true)
+    expect(document.querySelector('#exclusion-title')).toBeNull()
+    expect(experience().exists()).toBe(false)
+    settings.reject(new Error('旧账号姓名')); await flushPromises()
+    expect(wrapper.text()).not.toContain('旧账号姓名')
+    suspended.value = false; await flushPromises()
+    expect(api.getWrappedAnnualMeta).toHaveBeenCalledTimes(2)
+    expect(experience().exists()).toBe(true)
+  })
+
+  it('stops a ZIP if the exclusion version changes after the last capture', async () => {
+    const bridge = { wrappedBatchBegin: vi.fn(async () => ({ ok: true, batchId: 'batch' })), wrappedBatchCapture: vi.fn(async () => ({ ok: true })), wrappedBatchFinish: vi.fn(), wrappedBatchAbort: vi.fn(async () => ({ ok: true })) }
+    window.wechatDesktop = bridge
+    await open()
+    api.getWrappedExclusions.mockResolvedValueOnce({ account: 'a', exclusionVersion: 'b'.repeat(64), excludedCount: 1 })
+    await wrapper.get('[data-batch]').trigger('click')
+    await vi.waitFor(() => expect(bridge.wrappedBatchAbort).toHaveBeenCalledWith({ batchId: 'batch' }))
+    expect(bridge.wrappedBatchBegin).toHaveBeenCalledWith(expect.objectContaining({ account: 'a', exclusionVersion: 'a'.repeat(64) }))
+    expect(bridge.wrappedBatchCapture).toHaveBeenCalledTimes(10)
+    expect(bridge.wrappedBatchFinish).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('范围已变更')
+  })
+
   it('keeps initial directory wording stable until the shared account store finishes', async () => {
     const pending = deferred()
     store.accounts.value = []; store.selectedAccount.value = null
@@ -148,7 +206,7 @@ describe('年度回声生产页面 controller', () => {
   it('publishes only the scoped source anchor to chat and shares only successfully loaded details', async () => {
     await open()
     const item = { username: 'friend', dbStem: 'message_0', table: 'Msg_real', localId: 27, timestamp: 1704067200, isSent: true, text: '已展开正文' }
-    api.getWrappedAnnualDetail.mockImplementation(async query => ({ ...query, contractVersion: 1, status: 'ok', items: [item], summary: { sent: 1, received: 0, messageCount: 1, conversationCount: 1 }, total: 1, hasMore: false, offset: 0, limit: 40 }))
+    api.getWrappedAnnualDetail.mockImplementation(async query => ({ ...query, contractVersion: 1, exclusionVersion: 'a'.repeat(64), excludedCount: 0, status: 'ok', items: [item], summary: { sent: 1, received: 0, messageCount: 1, conversationCount: 1 }, total: 1, hasMore: false, offset: 0, limit: 40 }))
     experience().vm.$emit('detail', { kind: 'phrase', value: '已展开正文', period: 'all' }); await flushPromises()
     const detail = wrapper.findComponent({ name: 'EchoDetailPanel' })
     expect(detail.props('title')).not.toContain('已展开正文')
@@ -169,7 +227,7 @@ describe('年度回声生产页面 controller', () => {
   it('removes this navigation target when the router rejects the source request', async () => {
     await open()
     const item = { username: 'friend', dbStem: 'message_0', table: 'Msg_real', localId: 27, timestamp: 1704067200, isSent: true, text: '消息' }
-    api.getWrappedAnnualDetail.mockImplementation(async query => ({ ...query, contractVersion: 1, status: 'ok', items: [item], summary: { sent: 1, received: 0, messageCount: 1, conversationCount: 1, conversations: [{ username: 'friend', displayName: '好友', messageCount: 1 }] }, total: 1, hasMore: false, offset: 0, limit: 40 }))
+    api.getWrappedAnnualDetail.mockImplementation(async query => ({ ...query, contractVersion: 1, exclusionVersion: 'a'.repeat(64), excludedCount: 0, status: 'ok', items: [item], summary: { sent: 1, received: 0, messageCount: 1, conversationCount: 1, conversations: [{ username: 'friend', displayName: '好友', messageCount: 1 }] }, total: 1, hasMore: false, offset: 0, limit: 40 }))
     experience().vm.$emit('detail', { kind: 'day', value: '2024-01-01' }); await flushPromises()
     router.push.mockResolvedValueOnce(false)
     wrapper.findComponent({ name: 'EchoDetailPanel' }).vm.$emit('source', item); await flushPromises()
@@ -318,5 +376,90 @@ describe('年度回声生产页面 controller', () => {
     expect(captureRegion).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain('图片解码失败')
     expect(experience().props('exportMode')).toBe(false)
+  })
+
+  it('applies custom 90-day range & single-chat scope, hides real names in privacy mode, and clears scope on account switch and lock screen', async () => {
+    await open()
+    await wrapper.get('[data-scope-trigger]').trigger('click')
+    await flushPromises()
+    const scopeDialog = wrapper.getComponent({ name: 'EchoScopeDialog' })
+    await scopeDialog.get('[data-time-mode="custom"]').trigger('click')
+    await scopeDialog.get('[data-scope-start]').setValue('2025-03-01')
+    await scopeDialog.get('[data-scope-end]').setValue('2025-05-29')
+    await scopeDialog.get('[data-chat-mode="single"]').trigger('click')
+    await flushPromises()
+    expect(api.getWrappedScopeSessions).toHaveBeenCalledWith(expect.objectContaining({ account: 'a' }))
+    await scopeDialog.get('input[type="radio"][value="wxid_alice"]').setValue(true)
+    await scopeDialog.get('form').trigger('submit')
+    await flushPromises()
+
+    expect(api.getWrappedAnnualMeta.mock.lastCall[0]).toMatchObject({
+      account: 'a',
+      startDate: '2025-03-01',
+      endDate: '2025-05-29',
+      username: 'wxid_alice',
+    })
+    expect(wrapper.text()).toContain('2025-03-01 ~ 2025-05-29')
+    expect(wrapper.text()).toContain('秘密联系人Alice')
+
+    // Turning privacyMode ON hides real contact name & wxid from toolbar DOM immediately
+    privacy.privacyMode.value = true
+    await flushPromises()
+    expect(wrapper.html()).not.toContain('秘密联系人Alice')
+    expect(wrapper.html()).not.toContain('wxid_alice')
+    expect(wrapper.get('[data-scope-trigger]').text()).toContain('单聊')
+
+    // Switching account clears custom range & single-chat scope so Account A chat never leaks to Account B
+    privacy.privacyMode.value = false
+    await flushPromises()
+    store.selectedAccount.value = 'b'
+    await flushPromises()
+    expect(api.getWrappedAnnualMeta.mock.lastCall[0].account).toBe('b')
+    expect(api.getWrappedAnnualMeta.mock.lastCall[0].startDate).toBeUndefined()
+    expect(api.getWrappedAnnualMeta.mock.lastCall[0].username).toBeUndefined()
+    expect(wrapper.find('[data-scope-clear]').exists()).toBe(false)
+
+    // Re-apply scope on account b, then trigger desktop lock screen -> aborts in-flight session read & clears scope/state
+    const pendingSessions = deferred()
+    api.getWrappedScopeSessions.mockReturnValueOnce(pendingSessions.promise)
+    await wrapper.get('[data-scope-trigger]').trigger('click')
+    await flushPromises()
+    const dlg2 = wrapper.getComponent({ name: 'EchoScopeDialog' })
+    await dlg2.get('[data-chat-mode="single"]').trigger('click')
+    suspended.value = true
+    await flushPromises()
+    expect(api.getWrappedScopeSessions.mock.lastCall[0].signal.aborted).toBe(true)
+    expect(document.querySelector('#echo-scope-title')).toBeNull()
+    expect(experience().exists()).toBe(false)
+    pendingSessions.reject(new Error('旧锁屏泄露名称'))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('旧锁屏泄露名称')
+    suspended.value = false
+    await flushPromises()
+    expect(api.getWrappedAnnualMeta.mock.lastCall[0].username).toBeUndefined()
+    expect(experience().exists()).toBe(true)
+  })
+
+  it('clears query-provided scope state immediately when desktop locks before account initialization finishes', async () => {
+    const accountsReady = deferred()
+    store.ensureLoaded = vi.fn(() => accountsReady.promise)
+    route.query = { start_date: '2025-03-01', end_date: '2025-05-29', username: 'wxid_alice' }
+    wrapper = mount(WrappedPage, { attachTo: document.body })
+    await flushPromises()
+    // Desktop locks while account list is still loading
+    suspended.value = true
+    await flushPromises()
+    expect(api.getWrappedAnnualMeta).not.toHaveBeenCalled()
+    // Account init resolves while locked -> still must not load report or retain pre-lock scope
+    accountsReady.resolve()
+    await flushPromises()
+    expect(api.getWrappedAnnualMeta).not.toHaveBeenCalled()
+    // Unlocking reloads with clean global annual scope (no stale query range/username)
+    suspended.value = false
+    await flushPromises()
+    expect(api.getWrappedAnnualMeta).toHaveBeenCalledTimes(1)
+    expect(api.getWrappedAnnualMeta.mock.lastCall[0].startDate).toBeUndefined()
+    expect(api.getWrappedAnnualMeta.mock.lastCall[0].endDate).toBeUndefined()
+    expect(api.getWrappedAnnualMeta.mock.lastCall[0].username).toBeUndefined()
   })
 })

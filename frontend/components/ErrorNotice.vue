@@ -1,29 +1,46 @@
 <template>
   <div class="error-notice" :class="{ 'error-notice--compact': compact }" role="alert">
-    <div class="error-notice__message">{{ normalizedMessage }}</div>
+    <div class="error-notice__message" :class="{ 'privacy-blur': maskMessage }">{{ normalizedMessage }}</div>
     <div class="error-notice__guidance">
       <span>{{ guidance }}</span>
-      <button
-        v-if="!manual"
-        type="button"
-        class="error-notice__action"
-        @click="openLogSettings"
-      >
-        打开设置
-      </button>
+      <div class="error-notice__actions">
+        <button
+          type="button"
+          class="error-notice__action"
+          data-testid="error-notice-guide-btn"
+          @click="openTroubleshootingGuide"
+        >
+          查看排查指南
+        </button>
+        <button
+          v-if="!manual && settingsDialog"
+          type="button"
+          class="error-notice__action"
+          data-testid="error-notice-settings-btn"
+          @click="settingsDialog.openDialog('diagnostics')"
+        >
+          诊断与性能
+        </button>
+      </div>
     </div>
   </div>
 </template>
 
 <script setup>
+import { computed } from 'vue'
 import {
   ERROR_LOG_GUIDANCE,
   ERROR_LOG_MANUAL_GUIDANCE,
 } from '~/composables/useErrorNotice'
+import { useErrorReference } from '~/composables/useErrorReference'
 
 const props = defineProps({
   message: {
     type: [String, Number],
+    default: '',
+  },
+  code: {
+    type: String,
     default: '',
   },
   compact: {
@@ -34,12 +51,18 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  maskMessage: Boolean,
 })
 
-const { openDialog } = useSettingsDialog()
+const settingsDialog = typeof useSettingsDialog === 'function' ? useSettingsDialog() : null
+const { openErrorReference } = useErrorReference()
+
 const normalizedMessage = computed(() => String(props.message || '').trim() || '操作失败')
 const guidance = computed(() => props.manual ? ERROR_LOG_MANUAL_GUIDANCE : ERROR_LOG_GUIDANCE)
-const openLogSettings = () => openDialog('log-file')
+
+const openTroubleshootingGuide = () => {
+  openErrorReference(props.code, normalizedMessage.value)
+}
 </script>
 
 <style scoped>
@@ -79,6 +102,13 @@ const openLogSettings = () => openDialog('log-file')
   margin-top: 8px;
   color: currentColor;
   opacity: 0.88;
+}
+
+.error-notice__actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .error-notice__action {

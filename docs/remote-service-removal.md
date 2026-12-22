@@ -20,7 +20,7 @@ At the end of the 2026-09-30 cleanup, these implementations still remained:
 
 - `native_core_lease.py`: the production licensing service at `https://license.fqyw.love/v1/leases` and lease-renewal heartbeats.
 - `native_core_telemetry.py`: telemetry configured with native licensing.
-- `desktop/src/source-native-core-bootstrap.cjs` and its Windows module: downloading and verifying pinned native components from the original project's GitHub releases.
+- The former native-core bootstrap module under `desktop/src/` and its Windows module (subsequently removed): downloading and verifying pinned native components from the original project's GitHub releases.
 
 Disconnecting these paths completely at that stage could have broken database reading and export that required online authorization or missing native components. That stage neither fabricated licenses nor bypassed native validation, so its result could not be described as completely offline or as having removed all networking to the original project's services. As of 2026-10-08, those leases, telemetry, and component downloaders had been removed from current source during the subsequent independent-data changes. The current implementation and verification boundaries are described in [Windows source development and execution](development-windows.md). WeChat media URLs, user-configured AI services, and public model downloads are outside the original project's own services removed by this work.
 
@@ -31,7 +31,7 @@ The following is the historical verification record for that stage, rather than 
 - Frontend `npm test`: all 75 Node tests and 483 Vitest tests passed, totaling 558 tests with a 100% pass rate.
 - `npm run generate` / `build:ui`: 34 routes were prerendered successfully, and static output was synchronized to `desktop/resources/ui`. Source and static output no longer contained WxCDN, the key service, update checks, remote image recovery, or any macOS key-capture routes (`/api/macos-key-capture`, `macos_lldb_fallback`).
 - Python backend and complete macOS cleanup:
-  - All macOS/Darwin-specific modules from the original project were removed: 7 modules, including `macos_db_key_capture.py` and `macos_native_capture.py`; 20 macOS-specific test files; the standalone `macos-key-extractor/` tool; and `src/wechat_decrypt_tool/native/macos/`.
+  - All macOS/Darwin-specific modules from the original project were removed: 7 modules (including macOS DB key capture and native capture modules); 20 macOS-specific test files; the standalone macOS key-extractor tool; and the former macOS subdirectory under `src/wechat_decrypt_tool/native/`.
   - All `darwin`/`macos` platform branches and LLDB debugging fallback logic were removed from shared modules. The system was restricted to Windows (`win32`), using Windows DPAPI and CNG.
   - All 68 core unit regression tests, including platform support, WeChat process detection, memory scanning, and key validation, passed with a 100% pass rate.
   - Integration tests involving actual export, such as `test_account_archive_cross_platform.py`, depended on the native `wechatdb_broker.exe` component described in the preceding section. If that binary was absent, the relevant export tests explicitly failed as expected with `wechatdb native broker executable was not found.`; no fake result or silent bypass was introduced.

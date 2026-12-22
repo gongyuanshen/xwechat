@@ -1,10 +1,10 @@
 # Local Folders, Saved Searches, and Attachments
 
-These features organize frequently used queries, original chat text, attachments, and Agent reports within the current WeChat account. Materials stay on the local computer, and editing a material copy does not change the original WeChat record. The sidebar's "Local Folders" and "Search" entries belong to the application and are separate from the "Favorites" page that reads existing WeChat favorites.
+These features organize frequently used queries, original chat text, attachments, and Agent reports within the current WeChat account. Materials stay on the local computer, and editing a material copy does not change the original WeChat record. Use **More → Local Folders** for application copies. The separate **Favorites** page reads existing WeChat favorites.
 
 ## Save and Reuse Search Criteria
 
-1. Open message search on the chat page and set keywords, message types, and other filters.
+1. Open **Search this conversation** (Ctrl+F) on the chat page and set keywords, message types, and other filters.
 2. Expand **"Saved Searches"** in the search sidebar, enter a name, and click **"Save Current"**.
 3. Click a saved name to restore its criteria and search current data again from the first page. You can rename or delete it using the adjacent controls.
 
@@ -16,7 +16,7 @@ Saved combinations currently include keywords, keyword/smart search mode, messag
 
 1. Open the context menu on an original chat message and select **"Save Original Text to Folder"**. Files, images, and videos also offer **"Save Attachment Copy to Folder"**.
 2. Select an existing folder or create one in the dialog. You can enter a title, notes, and comma-separated tags.
-3. Click **"Save Copy"** or **"Save Attachment Copy"**, then view the result in **"Local Folders"** in the sidebar.
+3. Click **"Save Copy"** or **"Save Attachment Copy"**, then view the result in **More → Local Folders**.
 
 When saving, the application checks the original message against the current account, conversation, and message location identifiers, then saves the original text and source information such as sender, time, and type. Entries without verifiable original-message locations, such as subrecords in merged forwards or synthetic records in floating windows, do not show this entry point. The original message must be readable on the first save; source verification failures produce an explicit error.
 
@@ -32,7 +32,7 @@ Attachment materials retain the filename, size, SHA-256 digest, and original mes
 
 ## Find and Process Attachments Across Chats
 
-1. Open **"Search"** from the sidebar, switch to **"Attachments"**, and select an account to browse files, images, and videos. Keywords and dates are shared with "All Content"; an empty keyword lets you browse attachments.
+1. Open **Files** and choose an account. The initial type is file; switch to images, videos, or all attachments as needed. Keywords and dates are shared with "All Content"; an empty keyword lets you browse attachments.
 2. Filter by name, type, conversation, sender, and start/end dates. Names and bodies can be searched separately or together. The existing local message index must be ready on first use, and the page shows its status.
 3. Click **"Original Message"** to return to the source. Images and videos can be previewed; all supported attachments can be downloaded or added to a folder. Attachments not downloaded locally show a read failure and are not automatically fetched externally.
 4. For ordinary document text, click **"Extract Text"** on one item or **"Extract Text from Files on This Page"**.
@@ -52,7 +52,7 @@ Text parsing and OCR have a per-file limit of 200 MB; the Office decompressed-co
 ## Save, Edit, and Export Agent Reports
 
 1. Once an Agent answer is complete and has a body, click **"Save Report"** below it, choose a folder, and save a copy. "Conversation" mode in the in-chat AI panel uses the same entry point.
-2. Select the report in **"Local Folders"** in the sidebar. You can edit its title, report body, notes, tags, and folder, then click **"Save Changes"**.
+2. Select the report in **More → Local Folders**. You can edit its title, report body, notes, tags, and folder, then click **"Save Changes"**.
 3. After saving changes, select **"Export Markdown"** or **"Export HTML"** to obtain a file readable across machines.
 
 Saving a report retains the original answer, original citation evidence, and available scope, time, coverage, and model metadata. Editing the body affects only the material copy; the original answer and citations remain. The page lets you view the original answer and sources. Exports include source information and, when the body has been edited, the original answer as well. If the report's original task or required citation evidence is missing, a successful save cannot be fabricated.
@@ -81,7 +81,7 @@ Automated verification covers before/after comparisons, independent historical c
 
 - **Account isolation**: Folders, materials, and saved searches belong to the WeChat account used at creation; switching accounts shows only that account's contents.
 - **Material management**: The material page can search titles, notes, and tags, move materials to other folders, rename folders, or delete copies. Original chat text and attachment-source bodies cannot be edited; report bodies can.
-- **Cross-source retrieval**: Sidebar [Search](unified-search.md) queries chats, attachment extraction text, OCR text, and current material bodies/notes/tags together and shows actual coverage per source. Accounts with only restored materials and no chat database can also search saved contents.
+- **Cross-source retrieval**: The [search box above the chat list](unified-search.md) queries messages, files, contacts, image text, current materials, WeChat favorites, and Moments together and shows actual coverage per source. Accounts with only restored materials and no chat database can also search saved contents.
 - **Deletion scope**: Deleting a material copy does not delete the original WeChat message or file; materials and attachments referenced by historical versions are retained. Deleting a folder also deletes its current materials, all historical versions, and attachments no longer referenced by other materials/versions. Deleting a local account clears that account's materials, folders, topic versions, saved searches, and attachment copies.
 - **Concurrency and failure**: While an attachment is downloading or being previewed, deleting its final material/historical-version reference is explicitly rejected; finish reading before deleting. If a record has been deleted but disk-copy cleanup fails, the interface explains both states rather than showing ordinary success.
 - **Archive boundary**: Material records are stored in the application's AIStore and attachment copies in its library directory. The existing home-page "Export Archive" account database/resource archive does not contain these materials or saved searches; reimporting an account archive does not restore them.

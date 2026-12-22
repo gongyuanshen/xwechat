@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { compileStyle, parse } from '@vue/compiler-sfc';
 import { createMemoryHistory, createRouter } from 'vue-router';
+import { appDialog } from '~/composables/useAppDialog';
 import ApplicationBackupSettings from '../components/ApplicationBackupSettings.vue';
 import SettingsDialog from '../components/SettingsDialog.vue';
 
@@ -12,13 +13,14 @@ const state = vi.hoisted(() => ({ accounts: null, privacy: null }));
 vi.mock('~/stores/chatAccounts', () => ({ useChatAccountsStore: () => state.accounts }));
 vi.mock('~/stores/applicationAccounts', () => ({ useApplicationAccountsStore: () => state.accounts }));
 vi.mock('~/stores/privacy', () => ({ usePrivacyStore: () => state.privacy }));
+vi.mock('~/stores/theme', () => ({ useThemeStore: () => ({ isDark: false, toggle: vi.fn() }) }));
 vi.mock('pinia', () => ({ storeToRefs: store => toRefs(store) }));
 let wrapper, request, click, createObjectURL, revokeObjectURL, closeDialog;
-const report = () => ({ status: 'restored', account: 'backup-account', data_path: 'D:\\output\\ai',
-  added: { matters:1, folders:1, items:2, versions:5, searches:3, attachments:4, pending_reminders:2 },
-  kept: { matters:0, folders:1, items:1, versions:3, searches:2, attachments:3, pending_reminders:2 },
+const report = () => ({ status: 'restored', manifest_version: 2, account: 'backup-account', data_path: 'D:\\output\\ai',
+  added: { matters:1, folders:1, items:2, versions:5, searches:3, attachments:4, pending_reminders:2, knowledge_registries:1, specialists:2, reply_styles:3, referral_policies:1 },
+  kept: { matters:0, folders:1, items:1, versions:3, searches:2, attachments:3, pending_reminders:2, knowledge_registries:0, specialists:1, reply_styles:1, referral_policies:0 },
   skipped:[{kind:'library_item',id:'local-copy',reason:'local_record_kept'}],
-  counts: { matters: 1, folders: 2, items: 3, versions: 8, searches: 5, notes: 2, reports: 1, attachments: 7, pending_reminders: 4 },
+  counts: { matters: 1, folders: 2, items: 3, versions: 8, searches: 5, notes: 2, reports: 1, attachments: 7, pending_reminders: 4, knowledge_registries: 1, specialists: 3, reply_styles: 4, referral_policies: 1 },
   attachment_bytes: 2048, content_sha256: 'a'.repeat(64) });
 const button = label => wrapper.findAll('button').find(item => item.text() === label);
 const open = async () => { wrapper = mount(ApplicationBackupSettings); await flushPromises(); };
@@ -65,8 +67,59 @@ it('restores a ZIP without imported accounts and shows complete verified results
   expect(wrapper.text()).toContain(report().data_path); expect(wrapper.text()).toContain(report().account);
   expect(wrapper.text()).toContain(report().content_sha256); expect(wrapper.text()).toContain('2.00 KB');
   const counts = Object.fromEntries(wrapper.findAll('.backup-counts > div').map(row => [row.get('dt').text(), row.get('dd').text()]));
-  expect(counts).toEqual({ '事项': '1', '资料夹': '2', '当前资料': '3', '历史版本': '8', '保存的搜索': '5', '当前笔记': '2', '当前报告': '1', '附件': '7', '未投递提醒': '4' });
+  expect(counts).toEqual({
+    '事项': '1', '资料夹': '2', '当前资料': '3', '历史版本': '8', '保存的搜索': '5', '当前笔记': '2', '当前报告': '1', '附件': '7', '未投递提醒': '4',
+    '知识卡片配置': '1', '沟通专员': '3', '表达风格偏好': '4', '转介绍规则': '1',
+  });
+  expect(wrapper.get('.backup-result-version').text()).toBe('v2');
   expect(wrapper.text()).toContain('笔记、报告只统计当前资料'); expect(wrapper.text()).toContain('历史内容计入版本');
+});
+
+it('declares Phase D local config coverage and explicit sensitive exclusions in scope copy', async () => {
+  await open();
+  const scope = wrapper.get('.backup-scope').text();
+  expect(scope).toContain('知识卡片配置');
+  expect(scope).toContain('沟通专员');
+  expect(scope).toContain('表达风格偏好');
+  expect(scope).toContain('已保存转介绍规则');
+  expect(scope).toContain('不打包 API 密钥、模型授权、自动发送开关、MCP 凭据及加密联系人记忆（.xwmem）');
+});
+
+it('renders Phase D conflict skip labels and supports backward-compatible v1 restore reports', async () => {
+  await open(); await chooseFile('v2.zip');
+  request.mockResolvedValueOnce({
+    ...report(),
+    skipped: [
+      { kind: 'knowledge_registry', id: 'backup-account', reason: 'local_record_kept' },
+      { kind: 'agent_specialist', id: 'spec-1', reason: 'local_record_kept' },
+      { kind: 'reply_style', id: 'style-1', reason: 'local_record_kept' },
+      { kind: 'referral_policy', id: 'backup-account', reason: 'local_record_kept' },
+    ],
+  });
+  await button('恢复缺失资料，保留本机版本').trigger('click'); await flushPromises();
+  const skippedText = wrapper.get('.backup-skipped').text();
+  expect(skippedText).toContain('知识卡片配置 · backup-account：已保留本机已有资料');
+  expect(skippedText).toContain('沟通专员 · spec-1：已保留本机已有资料');
+  expect(skippedText).toContain('表达风格偏好 · style-1：已保留本机已有资料');
+  expect(skippedText).toContain('转介绍规则 · backup-account：已保留本机已有资料');
+
+  // Backward-compatible v1 report renders v1 and zeros for Phase D rows.
+  await chooseFile('v1.zip');
+  request.mockResolvedValueOnce({
+    status: 'restored', manifest_version: 1, account: 'backup-account', data_path: 'D:\\output\\ai',
+    added: { matters: 1, folders: 1, items: 1, versions: 0, searches: 0, attachments: 0, pending_reminders: 0 },
+    kept: { matters: 0, folders: 0, items: 0, versions: 0, searches: 0, attachments: 0, pending_reminders: 0 },
+    skipped: [],
+    counts: { matters: 1, folders: 1, items: 1, versions: 0, searches: 0, notes: 0, reports: 0, attachments: 0, pending_reminders: 0 },
+    attachment_bytes: 0, content_sha256: 'b'.repeat(64),
+  });
+  await button('恢复缺失资料，保留本机版本').trigger('click'); await flushPromises();
+  expect(wrapper.get('.backup-result-version').text()).toBe('v1');
+  const counts = Object.fromEntries(wrapper.findAll('.backup-counts > div').map(row => [row.get('dt').text(), row.get('dd').text()]));
+  expect(counts['知识卡片配置']).toBe('0');
+  expect(counts['沟通专员']).toBe('0');
+  expect(counts['表达风格偏好']).toBe('0');
+  expect(counts['转介绍规则']).toBe('0');
 });
 
 it('does not submit files until requested and blocks non-ZIP files at the picker boundary', async () => {
@@ -185,7 +238,7 @@ it('opens restored application data without replacing the report or pretending i
 it('keeps the completed report open if navigation to restored data is rejected', async () => {
   state.accounts.accounts.push('backup-account'); await open(); await chooseFile(); request.mockResolvedValueOnce(report());
   await button('恢复缺失资料，保留本机版本').trigger('click'); await flushPromises();
-  vi.spyOn(window,'confirm').mockReturnValue(true);
+  vi.spyOn(appDialog,'confirm').mockResolvedValue(true);
   navigateTo.mockResolvedValue(false); await button('查看资料').trigger('click'); await flushPromises();
   expect(closeDialog).not.toHaveBeenCalled(); expect(wrapper.text()).toContain('资料已恢复');
   expect(wrapper.get('[role="alert"]').text()).toContain('打开页面失败');
@@ -231,7 +284,7 @@ it('accepts an authoritative restored report attached to an HTTP cleanup failure
 it('does not discard another account draft by switching accounts without the user choosing to proceed', async () => {
   await open(); await chooseFile(); state.accounts.accounts.push('backup-account'); request.mockResolvedValueOnce(report());
   await button('恢复缺失资料，保留本机版本').trigger('click'); await flushPromises();
-  vi.spyOn(window,'confirm').mockReturnValue(false); await button('查看资料').trigger('click'); await flushPromises();
+  vi.spyOn(appDialog,'confirm').mockResolvedValue(false); await button('查看资料').trigger('click'); await flushPromises();
   expect(state.accounts.setSelectedAccount).not.toHaveBeenCalled(); expect(navigateTo).not.toHaveBeenCalled();
   expect(wrapper.text()).toContain('资料已恢复');
 });
@@ -257,13 +310,13 @@ it('releases the generated URL if starting the browser download fails', async ()
 it('makes backups reachable from settings navigation and the focus target', async () => {
   for (const [name, value] of Object.entries({ computed, nextTick, onBeforeUnmount, onMounted, ref, watch, useApi: () => ({}) })) vi.stubGlobal(name, value);
   wrapper = shallowMount(SettingsDialog, { props: { open: true }, global: { stubs: { ErrorNotice: true, AiSettings: true, LocalAccelerationSettings: true } } }); await flushPromises();
-  await button('资料备份').trigger('click');
-  expect(wrapper.get('header h2').text()).toBe('资料备份');
+  await button('备份应用资料').trigger('click');
+  expect(wrapper.get('header h2').text()).toBe('备份应用资料');
   expect(wrapper.findComponent(ApplicationBackupSettings).exists()).toBe(true);
   await wrapper.setProps({ focusTarget: 'storage' }); await flushPromises();
   expect(wrapper.get('header h2').text()).toBe('磁盘占用');
   await wrapper.setProps({ focusTarget: 'data-backup' }); await flushPromises();
-  expect(wrapper.get('header h2').text()).toBe('资料备份');
+  expect(wrapper.get('header h2').text()).toBe('备份应用资料');
   await wrapper.setProps({ open: false }); expect(wrapper.findComponent(ApplicationBackupSettings).exists()).toBe(false);
 });
 

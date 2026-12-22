@@ -28,9 +28,15 @@ export const nowPerfMs = () => {
   return Date.now()
 }
 
+// Media URLs, session names and backend error strings are not measurements.
+const PERF_LABELS = new Set(['traceId', 'kind', 'action', 'reason', 'initiatorType', 'errorName', 'lazyTriggerReason'])
+
 export const logPerfChannel = (channel, phase, details = {}) => {
   if (!isChatPerfLoggingEnabled()) return
-  const payload = { ...details }
+  const payload = Object.fromEntries(Object.entries(details).filter(([key, value]) =>
+    typeof value === 'boolean' || (Number.isFinite(value) && !/id$/i.test(key)) ||
+    (typeof value === 'string' && PERF_LABELS.has(key))
+  ))
   if (isDesktopShell()) {
     try {
       window.wechatDesktop?.logDebug?.(channel, phase, payload)
@@ -39,6 +45,7 @@ export const logPerfChannel = (channel, phase, details = {}) => {
   try {
     console.info(`[${channel}] ${phase}`, payload)
   } catch {}
+  return payload
 }
 
 export const createPerfTrace = (channel, baseDetails = {}) => {
@@ -64,8 +71,7 @@ export const createPerfTrace = (channel, baseDetails = {}) => {
         deltaMs: roundPerfMs(now - lastAt)
       }
       lastAt = now
-      logPerfChannel(channel, phase, payload)
-      return payload
+      return logPerfChannel(channel, phase, payload)
     }
   }
 }

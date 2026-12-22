@@ -30,7 +30,7 @@ Sender conditions are applied before SQL pagination. Query identity and hybrid-r
 
 ## Standalone AI Assistant (2026-10-07)
 
-The sidebar's "AI assistant" opens `/agent` without selecting a contact first. Model, API address, key, reasoning capabilities, and usage reuse "Settings → AI services". Missing model configuration produces an explicit message and settings entry point. The existing assistant on the chat page's right side remains available.
+Both the sidebar assistant (`/agent`) and the chat panel use the Agent selection in [AI services](unified-ai-services.md); saved topics use the separate library selection. Select a saved model, not an endpoint or key. Changing the Agent does not change portrait, minutes or default settings. A missing or stale selection must be resolved in settings.
 
 - The initial input is centered and moves to the bottom after conversation begins. Answers, process display, supplemental requirements, stopping, and continuing reuse existing components and the DeepAgents path.
 - `@Chats` defaults to all readable private and group chats in the current WeChat account, with search and multiple selection. Selected actual conversation IDs are the server's read boundary; the model cannot expand it.
@@ -49,7 +49,7 @@ Existing keyword and semantic retrieval, coverage explanations, and failure expl
 - Browser: real components with synthetic APIs checked 1440px, 900px, 420px, light/dark themes, empty/running/completed/failed states, scope keyboard operation, history lists, and source previews. Chrome's composition-input protocol confirmed that Chinese composition confirmation does not send; this does not establish acceptance of Windows native input methods or desktop installers.
 - Real model: reused the selected Xiaomi MiMo `mimo-v2.6-pro`, reading 13 messages from 2 fictional chats in an independent directory. All 3 cases passed: cross-chat rescheduling lookup, a scoped activity timeline, and a same-thread settlement follow-up. Final successful rounds made 9 API calls with 45,740 input / 2,340 output Tokens. An earlier failed acceptance adapter missing an interface caused another 2 calls with 6,470 input / 175 output Tokens, excluded from the successful-round totals. Answers and citations were checked individually; these results do not establish large-scale private-chat recall or real WeChat operation acceptance.
 
-Reproduction script: `tools/verify_standalone_agent.py --database <existing-AI-database> --output <new-isolated-directory>`, run through the project's Python environment. It reads only current model configuration; chats come from fictional in-memory samples. Credentials are used only in memory and are not written to the acceptance directory. The script's out-of-scope text check matches complete sample text and must be combined with server-scope tests and manual answer review; it alone cannot prove that every summary fragment is free of leakage.
+Run `tools/verify_standalone_agent.py` with `--model-config` (a credential-free test profile under `tmp`), `--approve-recipient` (the exact normalized service URL), and `--output` (a fresh isolated directory). Use `--api-key-env` only with an explicitly designated test key. This sends fictional samples and may incur charges. The complete-text check alone does not prove that summaries never leak fragments. Combine it with server-scope tests and answer review.
 
 Synthetic browser entry: `frontend/tests/fixtures/agent-standalone.html` (existing Vite acceptance configuration). Results and screenshots are stored locally in `.work/standalone-agent/`, rather than as user data intended for publication.
 
@@ -65,8 +65,8 @@ AI at the top right of the chat page enters conversation mode by default; origin
 - Questions may be consecutive. Content sent during processing is recorded as a supplement and applied before the next action. Input-method confirmation does not send; Shift+Enter inserts a newline.
 - Search defaults to all readable history. People, conversations, and dates are per-turn query conditions. Follow-ups retain valid conditions, which the user may explicitly cancel. Read-scope selection and fixed/follow controls are no longer used.
 - History supports creation, renaming, and deletion; it is stored separately from WeChat history and isolated between accounts.
-- The Agent no longer limits tool calls, model requests, media-analysis counts, or total run duration; historical quota settings no longer apply. AI service settings retain only model services, local retrieval, and usage records.
-- After manual stop or application restart, "Continue searching" retains existing evidence and usage records. Cached pages do not require another vision-model call.
+- The Agent no longer limits tool calls, model requests, media-analysis counts, or total run duration; historical quota settings no longer apply.
+- After manual stop or application restart, "Continue searching" retains existing evidence and usage records. Cached pages do not require another vision-model call. Continuation verifies the original model revision, account and current permission before dispatch. A rerun is a new request.
 - Usage is associated with each run ID. Missing upstream usage is marked unknown without cost estimates. Background compaction of long conversations also counts toward model usage.
 - Models are grouped by service configuration, and native thinking levels appear only after capabilities are confirmed. New questions use the current selection; supplements during execution and continuation after stop retain the startup configuration. Enter submits a supplement during execution; the main button always stops.
 
@@ -84,7 +84,7 @@ Specific-information searches reuse hybrid keyword/semantic retrieval; unavailab
 
 ## Verification
 
-- Backend tests: `tests/test_ai_agent.py`, plus existing AI service, endpoint, and provider tests.
+- Backend: `tools/tests/test_agent_studio.py` and `tools/tests/test_ai_plan_graph.py` exercise the graph with synthetic inputs. The historical private `tests/test_ai_agent.py` suite is not distributed here.
 - Frontend tests: `frontend/tests/chat-agent.test.js`, plus existing AI panel and custom-selector tests.
 - All automated tests use simulated responses. Real-model acceptance should use user-specified questions and conversations and inspect the current usage record.
 
@@ -124,9 +124,9 @@ Each completed segment and merge step saves a checkpoint. After stopping, restar
 
 Earlier messages in the current conversation are organized by volume while retaining goals, subjects, dates, corrections, and citations; original user and assistant messages remain local. "The second thing" is understood from recent answers and the current goal; "What about last week?" lets the model update dates. Oversized user inputs first segment and merge requirements. Both frontend and backend enforce 1 MiB UTF-8, and this change adds no upload entry point.
 
-Context windows, output capability, and image capability are matched by provider and model ID through the [models.dev public API](https://models.dev/api.json). Custom endpoints accept only a unique exact-name match, with the UI identifying original-provider reference parameters. Fetching upstream model lists also reads explicitly supplied context, output, modality, and capability fields and caches them locally; missing fields are supplemented by models.dev. Priority: manual settings > upstream response > models.dev. After automatic filling, context, image capability, and expanded maximum-output/tool/structured-output capabilities remain editable. Manual values are saved separately and survive refresh/reopening; "Restore automatic detection" clears them. Changing model or endpoint triggers detection again without retaining the previous model's manual values.
+For ordinary endpoints, model limits and capabilities use explicit overrides, provider metadata and exact [models.dev](https://models.dev/api.json) matches, in that order. Check each saved model separately. A ChatGPT connection uses the authenticated official catalog; its models and capabilities cannot be entered manually.
 
-Model configuration shows input/output modalities, tools, reasoning, structured output, temperature, attachments, open weights, pricing, dates, and provider logos, with parameter provenance. Catalogs are cached for one day and retain the last successful data offline; unlisted models may still be configured manually.
+Model configuration shows input/output modalities, tools, reasoning, structured output, temperature, attachments, open weights, pricing, dates, and provider logos, with parameter provenance. Catalogs are cached for one day and retain the last successful data offline; manual entry is limited to ordinary services.
 
 The configurable 12,000-input total-run quota is no longer used. Each request reserves output and wrapper space within the model window. Unknown windows start with 32,768-byte segments, reduced if upstream reports insufficient context. For unknown tokenizers, UTF-8 byte upper bounds conservatively meter text; images reserve space separately rather than counting Base64 as text Tokens. Actual Tokens remain based on server usage. Explicit upstream context-limit errors or truncated segment outputs shrink unfinished segments; insufficient capacity retains progress and raises an explicit error.
 
@@ -134,7 +134,7 @@ The configurable 12,000-input total-run quota is no longer used. Each request re
 
 Automated acceptance is in `tests/test_ai_agent_context.py` and `tests/test_ai_message_pages.py`, covering multiple conversations/pages, scope changes, original citations, long attachment text, restart resumption, over-limit reduction, 8K windows, endpoint isolation, and one hundred thousand synthetic messages. Frontend reading-summary regressions are in `frontend/tests/agent-run-reading-summary.test.js`. The one-hundred-thousand-message stream includes duplicates; tests assert peak Python allocation below 8 MiB and resident-memory growth below 32 MiB after the first batch. Storage of one hundred thousand originals is also compared with a deterministic count baseline. These figures constrain the working set for test inputs, not every attachment parser's memory usage.
 
-Real acceptance uses `tools/verify_agent_context.py`, which reads existing model configuration and saves tasks/usage in an independent state directory. It supports `--resume-run` and consecutive `--followup`, without copying keys into acceptance records or modifying the user's automatic AI tasks.
+Use `tools/verify_agent_context.py` with the same explicit model arguments, a synthetic account under the checkout’s `tmp` folder and separate `--state-dir`. It supports `--resume-run` and `--followup`. Combining `--resume-run` and `--refresh-answer` explicitly starts a new run for the old question; it does not mark the old answer interrupted.
 
 ### Acceptance Results
 
@@ -154,11 +154,11 @@ Source is pinned to commit `ad4818f6081a2fe6e5b7bb53cebc5a66d9a24148`; see `fron
 
 Layout follows Codex: user messages use compact rounded bubbles, answers use direct text layout, and execution shows tools and progress chronologically. Tool icons align left with the body; names and expanded details are indented 26px. Adjacent calls with the same tool, conversation, query, and scope merge into one row, while expanded results, duration, and reuse remain individually visible. Usage and coverage appear below answers; failure, pause, and unread material remain explicit. The compact process remains by default, and completion/scrolling does not alter the user's expansion choice.
 
-The sidebar's left edge supports mouse/touch dragging, locally remembered width, and double-click reset to 440 pixels. With the separator focused, left/right arrows adjust width, Shift accelerates, Home/End reach boundaries, and Enter restores the default. Width adjusts to the window and other sidebars; collapsing the large view restores the original width. Tests are in `assistant-thread.test.js`, `agent-panel-resize.test.js`, and existing Agent interaction tests. Preview `tests/fixtures/agent-redesign.html` supports streaming demonstrations without model calls.
+The sidebar's left edge supports mouse/touch dragging, locally remembered width, and double-click reset to 440 pixels. With the separator focused, left/right arrows adjust width, Shift accelerates, Home/End reach boundaries, and Enter restores the default. Width adjusts to the window and other sidebars; collapsing the large view restores the original width. Tests are in `frontend/tests/assistant-thread.test.js`, `frontend/tests/agent-panel-resize.test.js`, and existing Agent interaction tests. Preview `frontend/tests/fixtures/agent-redesign.html` supports streaming demonstrations without model calls.
 
 The large view shows AI conversations for the current account, with search, creation, switching, renaming, deletion, and load-failure retry; deletion requires confirmation. Drafts are saved by AI conversation. Old conversations' chat association is compatibility information only and does not limit read authorization for new questions. Asynchronous reads are isolated by account and request version.
 
-See `docs/ai-chat-ui-validation.md` for this UI and Vue integration acceptance.
+The historical UI validation note previously kept under `docs/` was retired during documentation cleanup; active Agent UI and Vue integration regressions are maintained in `frontend/tests/chat-agent.test.js`, `frontend/tests/assistant-thread.test.js`, and `frontend/tests/agent-panel-resize.test.js`.
 
 ## Agent Dynamic Read Window
 

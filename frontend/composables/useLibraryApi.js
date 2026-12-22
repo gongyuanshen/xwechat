@@ -36,8 +36,14 @@ export const useLibraryApi = () => {
         method: "DELETE",
       });
   }
+  api.archiveAttachment = (account, body, signal) =>
+    request("attachment-archive", account, { method: "POST", retry: 0, body, signal });
   api.getItem = (account, id) =>
     request(`items/${encodeURIComponent(id)}`, account);
+  api.bindTopicSearch = (account, folderId, searchId, signal) =>
+    request(`folders/${encodeURIComponent(folderId)}/search`, account, { method: 'PUT', body: { search_id: searchId }, retry: 0, signal });
+  api.checkTopic = (account, folderId, body, signal) =>
+    request(`folders/${encodeURIComponent(folderId)}/matches`, account, { method: 'POST', body, retry: 0, signal });
   api.getDossier = (account, folderId) =>
     request(`folders/${encodeURIComponent(folderId)}/dossier`, account);
   api.saveVersion = (account, folderId, body) =>

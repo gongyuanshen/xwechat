@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hmac
 import os
 import sys
 from pathlib import Path
@@ -10,12 +9,11 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from ..mcp.protocol import handle_jsonrpc_payload, parse_error_response
-from ..mcp.registry import McpToolContext
+from ..mcp.registry import McpToolContext, bind_mcp_context
 from ..mcp.tools import MCP_REGISTRY
-from ..path_fix import PathFixRoute
-from ..runtime_settings import ensure_mcp_token
+from ..mcp_clients import McpClientScope, authenticate_mcp_token
 
-router = APIRouter(route_class=PathFixRoute)
+router = APIRouter()
 
 SKILL_NAME = "wechat-mcp-copilot"
 ENV_SKILL_ROOT = "WECHAT_TOOL_SKILL_ROOT"
@@ -96,12 +94,13 @@ def _mcp_unauthorized() -> JSONResponse:
     )
 
 
-def _verify_mcp_token(request: Request) -> bool:
-    expected, _ = ensure_mcp_token()
+def _authenticate_mcp_request(request: Request) -> McpClientScope | None:
     provided = _extract_mcp_token(request)
-    if not expected or not provided:
-        return False
-    return hmac.compare_digest(provided, expected)
+    return authenticate_mcp_token(provided)
+
+
+def _verify_mcp_token(request: Request) -> bool:
+    return _authenticate_mcp_request(request) is not None
 
 
 def _read_skill_bundle() -> dict[str, Any]:
@@ -147,14 +146,14 @@ def _read_skill_bundle() -> dict[str, Any]:
 
 
 @router.get("/mcp", summary="MCP endpoint")
-async def mcp_get(request: Request):
+def mcp_get(request: Request):
     if not _verify_mcp_token(request):
         return _mcp_unauthorized()
     return PlainTextResponse("Use POST with JSON-RPC 2.0.", status_code=405, headers={"Allow": "POST"})
 
 
 @router.get("/mcp/skill/bundle", summary="MCP skill bundle")
-async def mcp_skill_bundle(request: Request):
+def mcp_skill_bundle(request: Request):
     if not _verify_mcp_token(request):
         return _mcp_unauthorized()
     payload = _read_skill_bundle()
@@ -163,7 +162,7 @@ async def mcp_skill_bundle(request: Request):
 
 
 @router.get("/mcp/skill", summary="MCP skill text")
-async def mcp_skill_text(request: Request):
+def mcp_skill_text(request: Request):
     if not _verify_mcp_token(request):
         return _mcp_unauthorized()
     payload = _read_skill_bundle()
@@ -174,7 +173,8 @@ async def mcp_skill_text(request: Request):
 
 @router.post("/mcp", summary="MCP JSON-RPC endpoint")
 async def mcp_post(request: Request):
-    if not _verify_mcp_token(request):
+    client_scope = _authenticate_mcp_request(request)
+    if client_scope is None:
         return _mcp_unauthorized()
 
     try:
@@ -182,7 +182,10 @@ async def mcp_post(request: Request):
     except Exception:
         return JSONResponse(parse_error_response(), status_code=400)
 
-    result = await handle_jsonrpc_payload(payload, MCP_REGISTRY, McpToolContext(request=request))
+    context = McpToolContext(request=request, client_scope=client_scope)
+    scoped_registry = MCP_REGISTRY.scoped(context)
+    with bind_mcp_context(context):
+        result = await handle_jsonrpc_payload(payload, scoped_registry, context)
     if result is None:
         return PlainTextResponse("", status_code=202)
     return JSONResponse(result)

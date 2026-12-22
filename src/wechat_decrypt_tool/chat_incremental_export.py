@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import os
 import re
 import shutil
 import tempfile
@@ -12,10 +11,16 @@ import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
+from urllib.parse import quote
 
+from .chat_export_layout import (
+    DIRECTORY_LAYOUTS, TYPE_DIRECTORIES, DirectoryLayout, document_path, is_flat_document, is_type_media, media_path,
+)
+from .chat_export_queue import managed_path
+from .chat_native_folder_commit import RESERVED_LOCK, STATE_FILE_NAME, apply_native_folder, bind_native_target
+from .snapshot_registry import _check_ancestors
 
-STATE_FILE_NAME = ".wechat-chat-export.json"
 SCHEMA_VERSION = 1
 ARTIFACT_TYPE = "wechat-chat-incremental-folder"
 PENDING_MEDIA_STATES = {
@@ -69,9 +74,14 @@ def _require_managed_path(value: Any) -> str:
 
 
 def _validate_baseline_paths(value: dict[str, Any]) -> None:
+    config = value.get("config")
+    if not isinstance(config, dict) or config_fingerprint(config) != value.get("configFingerprint") or (
+        "directoryLayout" in config and config["directoryLayout"] not in DIRECTORY_LAYOUTS
+    ):
+        raise ChatIncrementalError("incremental_baseline_invalid", "增量基线的导出配置损坏，请选择新目录。")
     files = value.get("files") if isinstance(value.get("files"), dict) else {}
     for path, metadata in files.items():
-        _require_managed_path(path)
+        managed_path(path, layout=config.get("directoryLayout"))
         if not isinstance(metadata, dict):
             raise ChatIncrementalError("incremental_baseline_invalid", "增量基线文件摘要损坏，请选择新目录。")
         digest = str(metadata.get("sha256") or "")
@@ -82,7 +92,7 @@ def _validate_baseline_paths(value: dict[str, Any]) -> None:
         if size < 0 or not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise ChatIncrementalError("incremental_baseline_invalid", "增量基线文件摘要损坏，请选择新目录。")
     conversations = value.get("conversations") if isinstance(value.get("conversations"), dict) else {}
-    for state in conversations.values():
+    for key, state in conversations.items():
         if not isinstance(state, dict):
             raise ChatIncrementalError("incremental_baseline_invalid", "增量基线会话信息损坏，请选择新目录。")
         directory = _require_managed_path(state.get("directory"))
@@ -93,6 +103,18 @@ def _validate_baseline_paths(value: dict[str, Any]) -> None:
             raise ChatIncrementalError("incremental_baseline_invalid", "增量基线会话信息损坏，请选择新目录。")
         for path in managed_files:
             _require_managed_path(path)
+        links = state.get("mediaLinks", {})
+        if not isinstance(links, dict):
+            raise ChatIncrementalError("incremental_baseline_invalid", "增量基线的媒体引用无效。")
+        directories = {
+            media_path(config.get("directoryLayout"), directory, kind, "").rstrip("/") for kind in TYPE_DIRECTORIES
+        }
+        for path in links.values():
+            if not isinstance(path, str) or path not in files or path.rpartition("/")[0] not in directories:
+                raise ChatIncrementalError("incremental_baseline_invalid", "增量基线的媒体引用无效。")
+            owners = files[path].get("owners")
+            if not isinstance(owners, list) or key not in owners:
+                raise ChatIncrementalError("incremental_baseline_invalid", "增量基线的媒体不属于当前会话。")
 
 
 def _canonical_json(value: Any) -> bytes:
@@ -116,6 +138,7 @@ def build_config(
     html_page_size: int,
     privacy_mode: bool,
     transcribe_voice: bool,
+    directory_layout: DirectoryLayout | None = None,
 ) -> dict[str, Any]:
     return {
         "format": str(export_format or "").strip().lower(),
@@ -128,6 +151,7 @@ def build_config(
         "htmlPageSize": int(html_page_size) if str(export_format or "").lower() == "html" else None,
         "privacyMode": bool(privacy_mode),
         "transcribeVoice": bool(transcribe_voice),
+        **({"directoryLayout": directory_layout} if directory_layout is not None else {}),
     }
 
 
@@ -201,12 +225,18 @@ def normalize_pending_media(
             state = state_default
         repairable = bool(raw.get("repairable")) or state in {"recoverable_local", "recoverable_remote"}
         reason_code = str(raw.get("reasonCode") or default_reason or "").strip()
+        references = raw.get("references")
+        if references is None:
+            references = [{k: raw[k] for k in ("messageId", "createTime", "serverId", "stage", "errorCode", "errorText", "reasonCode") if k in raw}]
+        if not isinstance(references, list) or any(not isinstance(ref, dict) for ref in references):
+            raise ChatIncrementalError("incremental_baseline_invalid", "增量基线的缺件来源记录无效。")
         existing = grouped.get(key)
         if existing is None:
             existing = {
                 "kind": kind,
                 "id": ident,
                 "occurrenceCount": occurrences,
+                "references": list(references),
                 "state": state,
                 "reasonCode": reason_code,
                 "repairable": repairable,
@@ -216,6 +246,7 @@ def normalize_pending_media(
                 existing["messageId"] = message_id
             grouped[key] = existing
             continue
+        existing["references"].extend(references)
         existing["occurrenceCount"] = int(existing.get("occurrenceCount") or 0) + occurrences
         # 只要任一来源已确认可恢复，就不能被另一个旧的不可用记录覆盖。
         if repairable and not bool(existing.get("repairable")):
@@ -275,20 +306,22 @@ class ChatFolderContext:
     unresolved_media_conversations: list[dict[str, Any]] = field(default_factory=list)
     unresolved_missing_owner_keys: set[str] = field(default_factory=set)
     metadata_changed: bool = False
+    native_target: Optional[dict[str, Any]] = None
 
     @property
     def export_runtime_id(self) -> str:
         return str(self.old_state.get("runtimeId") or hashlib.sha256(self.salt.encode("utf-8")).hexdigest()[:12])
 
 
-def _read_json_file(path: Path) -> dict[str, Any]:
+def _read_json_file(path: Path) -> tuple[dict[str, Any], str]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        payload = path.read_bytes()
+        value = json.loads(payload.decode("utf-8"))
     except Exception as exc:
         raise ChatIncrementalError("incremental_baseline_invalid", "增量基线损坏，请选择新目录。") from exc
     if not isinstance(value, dict):
         raise ChatIncrementalError("incremental_baseline_invalid", "增量基线损坏，请选择新目录。")
-    return value
+    return value, hashlib.sha256(payload).hexdigest()
 
 
 def _baseline_is_owned(value: dict[str, Any]) -> bool:
@@ -301,11 +334,7 @@ def _baseline_is_owned(value: dict[str, Any]) -> bool:
 
 
 def _directory_has_user_files(path: Path) -> bool:
-    try:
-        return path.is_dir() and any(path.iterdir())
-    except Exception:
-        # 无法检查时按非空处理，避免在未知目录中覆盖用户文件。
-        return True
+    return path.is_dir() and any(item.name != RESERVED_LOCK for item in path.iterdir())
 
 
 def prepare_folder_context(
@@ -326,12 +355,19 @@ def prepare_folder_context(
     )
     if privacy_mode:
         folder_name = f"微信聊天记录_隐私_{privacy_account_token(account)}"
-    exports_root = Path(exports_root).resolve()
-    nested_root = (exports_root / folder_name).resolve()
+    exports_root = Path(exports_root) if desktop_output else Path(exports_root).resolve()
+    if desktop_output:
+        if not exports_root.is_absolute() or ".." in exports_root.parts:
+            raise ValueError("增量导出需要已选择的绝对目录。")
+        _check_ancestors(exports_root)
+    nested_root = exports_root / folder_name
     direct_state_path = exports_root / STATE_FILE_NAME
     direct_state: dict[str, Any] = {}
-    if desktop_output and direct_state_path.is_file():
-        direct_state = _read_json_file(direct_state_path)
+    direct_digest = None
+    if desktop_output:
+        _check_ancestors(direct_state_path)
+        if direct_state_path.is_file():
+            direct_state, direct_digest = _read_json_file(direct_state_path)
 
     direct_matches = bool(
         exports_root.name == folder_name
@@ -347,10 +383,15 @@ def prepare_folder_context(
     target_root = exports_root if desktop_output and direct_matches else (nested_root if desktop_output else None)
 
     old_state: dict[str, Any] = {}
+    old_sha256 = None
     if desktop_output and target_root is not None:
         disk_state_path = target_root / STATE_FILE_NAME
+        _check_ancestors(disk_state_path)
         if disk_state_path.is_file():
-            old_state = direct_state if disk_state_path == direct_state_path and direct_state else _read_json_file(disk_state_path)
+            old_state, old_sha256 = (
+                (direct_state, direct_digest) if disk_state_path == direct_state_path and direct_digest is not None
+                else _read_json_file(disk_state_path)
+            )
     elif isinstance(supplied_baseline, dict):
         old_state = dict(supplied_baseline)
 
@@ -360,7 +401,6 @@ def prepare_folder_context(
     if owned:
         _validate_baseline_paths(old_state)
 
-    desired_hash = config_fingerprint(config)
     if owned:
         baseline_account = str(old_state.get("account") or "")
         baseline_account_fingerprint = str(old_state.get("accountFingerprint") or "")
@@ -371,11 +411,34 @@ def prepare_folder_context(
         )
         if not account_matches:
             raise ChatIncrementalError("incremental_account_mismatch", "该增量目录属于其他微信账号，请选择新目录。")
+        previous_config = old_state["config"]
+        if previous_config.get("privacyMode") is not privacy_mode:
+            raise ChatIncrementalError("incremental_privacy_mismatch", "隐私模式与原目录不一致，请选择新目录。")
+        if "directoryLayout" in previous_config and "directoryLayout" not in config:
+            config = {**config, "directoryLayout": previous_config["directoryLayout"]}
+        if config.get("directoryLayout") != previous_config.get("directoryLayout"):
+            raise ChatIncrementalError("incremental_layout_mismatch", "目录布局与增量基线不一致，请沿用原布局或选择新目录。")
+    desired_hash = config_fingerprint(config)
+    if owned:
         if str(old_state.get("configFingerprint") or "") != desired_hash and not reset_baseline:
             raise ChatIncrementalError(
                 "incremental_config_mismatch",
                 "导出格式或筛选配置与该增量目录不一致，请选择新目录或重置后完整重建。",
             )
+
+        # Older filtered HTML pages embedded the latest unfiltered message in every sidebar.
+        if not reset_baseline and config["format"] == "html" and (
+            config["startTime"] or config["endTime"] or config["messageTypes"]
+        ):
+            for state in old_state["conversations"].values():
+                session = state.get("session")
+                if isinstance(session, dict) and session.get("previewScope") != "exported" and (
+                    session.get("previewText") or session.get("lastTimeText")
+                ):
+                    raise ChatIncrementalError(
+                        "incremental_config_mismatch",
+                        "旧版 HTML 可能包含筛选范围外的会话预览，请重置基线完整重建或选择新目录。",
+                    )
 
     if reset_baseline:
         if old_state and not owned:
@@ -398,7 +461,8 @@ def prepare_folder_context(
         managed_files = old_state.get("files") if isinstance(old_state.get("files"), dict) else {}
         for raw_path, metadata in managed_files.items():
             path = _require_managed_path(raw_path)
-            destination = (target_root / Path(*path.split("/"))).resolve()
+            destination = target_root / Path(*path.split("/"))
+            _check_ancestors(destination)
             if target_root not in destination.parents or not destination.is_file():
                 missing.add(path)
                 continue
@@ -421,6 +485,7 @@ def prepare_folder_context(
         salt=salt,
         missing_files=missing,
         reset_baseline=bool(reset_baseline),
+        native_target=bind_native_target(exports_root, target_root, old_sha256) if target_root is not None else None,
     )
 
 
@@ -523,11 +588,11 @@ def _resource_search_payload(payload: bytes, path: str) -> bytes:
 
 
 def _is_owned_resource_path(path: str) -> bool:
-    return str(path or "").startswith(("media/", "avatars/"))
+    return path.startswith(("media/", "avatars/")) or is_type_media(path)
 
 
 def _is_conversation_path(path: str) -> bool:
-    return str(path or "").startswith("conversations/")
+    return path.startswith("conversations/") or is_flat_document(path)
 
 
 def _conversation_owner(path: str, conversations: dict[str, dict[str, Any]]) -> str:
@@ -552,13 +617,15 @@ def materialize_folder_archive(
     job: Any,
     archive_path: Path,
     context: ChatFolderContext,
+    staging_dir: Optional[Path] = None,
+    staging_parent: Optional[Path] = None,
+    defer_native_commit: bool = False,
+    checkpoint: Optional[Callable[[], None]] = None,
 ) -> Path:
-    staging_dir = Path(
-        tempfile.mkdtemp(
-            prefix=f".chat-folder-{job.export_id}-",
-            dir=str(context.exports_root),
-        )
-    ).resolve()
+    if staging_dir is None:
+        staging_dir = Path(tempfile.mkdtemp(prefix=f".chat-folder-{job.export_id}-", dir=staging_parent or context.exports_root)).resolve()
+    else:
+        staging_dir.mkdir()
     job.staging_dir = staging_dir
 
     old_files = context.old_state.get("files") if isinstance(context.old_state.get("files"), dict) else {}
@@ -575,7 +642,6 @@ def materialize_folder_archive(
         for path, meta in old_files.items()
         if normalize_relative_path(path) == str(path) and isinstance(meta, dict)
     }
-    selected_old_managed: set[str] = set()
     rendered_keys = {
         key for key, state in context.current_conversations.items() if bool(state.get("rendered"))
     }
@@ -584,15 +650,18 @@ def materialize_folder_archive(
         if bool(state.get("rendered")) and bool(state.get("appendOnly"))
     }
     replaced_keys = rendered_keys - append_keys
-    for key in replaced_keys:
-        old = old_conversations.get(key) if isinstance(old_conversations.get(key), dict) else {}
-        selected_old_managed.update(
-            path
-            for raw in (old.get("managedFiles") or [])
-            if (path := normalize_relative_path(raw))
-        )
-    for path in selected_old_managed:
-        current_files.pop(path, None)
+    new_managed: dict[str, set[str]] = {}
+    for key in rendered_keys:
+        old = old_conversations.get(key, {})
+        managed = {normalize_relative_path(path) for path in old.get("managedFiles") or []}
+        if key in append_keys:
+            new_managed[key] = managed
+            continue
+        # Per-conversation media belong to managedFiles even when a repair reuses their bytes.
+        retained = managed.intersection(conversations[key].get("mediaLinks", {}).values())
+        new_managed[key] = retained
+        for path in managed - retained:
+            current_files.pop(path, None)
 
     # 先撤销本轮重建会话对旧共享资源的引用；稍后再按新产物重新建立归属。
     for path, meta in list(current_files.items()):
@@ -617,27 +686,21 @@ def materialize_folder_archive(
     )
     staged_entries: list[dict[str, Any]] = []
     staged_payloads: dict[str, bytes] = {}
-    new_managed: dict[str, set[str]] = {
-        key: {
-            path
-            for raw in (
-                (old_conversations.get(key) or {}).get("managedFiles")
-                if isinstance(old_conversations.get(key), dict)
-                else []
-            ) or []
-            if (path := normalize_relative_path(raw))
-        }
-        if key in append_keys
-        else set()
-        for key in rendered_keys
+    layout = context.config.get("directoryLayout")
+    extension = {"html": "html", "json": "json", "txt": "txt", "excel": "xlsx"}[context.config["format"]]
+    documents = {
+        document_path(layout, state["directory"], f"messages.{extension}"): key
+        for key, state in context.current_conversations.items()
     }
     with zipfile.ZipFile(archive_path, "r") as archive:
         infos = _safe_archive_infos(archive)
         owner_search_payloads: dict[str, list[bytes]] = {key: [] for key in rendered_keys}
         for path, info in infos.items():
+            if checkpoint is not None:
+                checkpoint()
             if not _is_conversation_path(path):
                 continue
-            owner = _conversation_owner(path, context.current_conversations)
+            owner = documents.get(path) or _conversation_owner(path, context.current_conversations)
             if not owner or owner not in rendered_keys:
                 continue
             payload = archive.read(info)
@@ -646,18 +709,20 @@ def materialize_folder_archive(
         for path, info in infos.items():
             if path in {"manifest.json", "report.json"} or path.startswith("_integrity/"):
                 continue
-            owner = _conversation_owner(path, context.current_conversations)
+            if checkpoint is not None:
+                checkpoint()
+            owner = documents.get(path) or _conversation_owner(path, context.current_conversations)
             if _is_conversation_path(path):
                 if not owner or owner not in rendered_keys:
                     continue
-                new_managed.setdefault(owner, set()).add(path)
+                new_managed[owner].add(path)
             payload = archive.read(info)
             if _is_owned_resource_path(path):
-                path_bytes = path.encode("utf-8", errors="replace")
+                forms = (path.encode("utf-8"), quote(path).encode("ascii"))
                 referenced_by = {
                     key
                     for key, search_payloads in owner_search_payloads.items()
-                    if any(path_bytes in search_payload for search_payload in search_payloads)
+                    if any(form in search_payload for form in forms for search_payload in search_payloads)
                 }
                 explicit_owners = (getattr(job, "options", {}) or {}).get("_folderResourceOwners") or {}
                 for username in explicit_owners.get(path, []) if isinstance(explicit_owners, dict) else []:
@@ -695,6 +760,14 @@ def materialize_folder_archive(
                 continue
             staged_payloads[path] = payload
 
+    # Rechecked documents still refer to successful media that was not copied again.
+    for key in rendered_keys:
+        for path in set(conversations[key].get("mediaLinks", {}).values()):
+            if path not in current_files:
+                raise ChatIncrementalError("incremental_baseline_invalid", "媒体引用缺少对应的文件记录。")
+            meta = current_files[path]
+            meta["owners"] = sorted(set(meta.get("owners") or []) | {key})
+
     # 只有旧基线明确记录过归属的资源，才会在最后一个会话解除引用后被清理。
     for path, meta in list(current_files.items()):
         previous = old_files.get(path) if isinstance(old_files.get(path), dict) else {}
@@ -708,7 +781,7 @@ def materialize_folder_archive(
 
     for key in rendered_keys:
         state = conversations.get(key) or {}
-        state["managedFiles"] = sorted(new_managed.get(key) or [])
+        state["managedFiles"] = sorted(new_managed[key])
         conversations[key] = state
 
     generated_at = datetime.now().isoformat(timespec="seconds")
@@ -789,7 +862,13 @@ def materialize_folder_archive(
     quiet_noop = quiet_noop and not staged_payloads and not stale
 
     for path, payload in sorted(staged_payloads.items()):
-        staged_path = _write_staged_file(staging_dir, path, payload)
+        if checkpoint is not None:
+            checkpoint()
+        try:
+            staged_path = _write_staged_file(staging_dir, path, payload)
+        except OSError as exc:
+            job.record_output_failure(path, exc)
+            raise
         file_id = uuid.uuid4().hex
         job.staged_files[file_id] = staged_path
         meta = current_files[path]
@@ -854,8 +933,11 @@ def materialize_folder_archive(
         **unresolved_media,
         "conversations": unresolved_conversations,
     }
+    job.media_targets = {entry["path"]: job.media_targets[entry["path"]] for entry in staged_entries
+                         if entry["path"] in job.media_targets}
     job.change_manifest = {
         "folderName": context.folder_name,
+        **({"directoryLayout": layout} if layout is not None else {}),
         "files": staged_entries,
         "stale": stale,
         "state": {
@@ -868,35 +950,14 @@ def materialize_folder_archive(
         "stats": dict(job.incremental),
     }
 
-    if not context.desktop_output:
+    if not context.desktop_output or defer_native_commit:
         return staging_dir
 
-    target_root = context.target_root
-    if target_root is None:
-        raise ChatIncrementalError("incremental_target_missing", "增量目录不可用。")
-    target_root.mkdir(parents=True, exist_ok=True)
-    for entry in staged_entries:
-        source = job.staged_files[str(entry["fileId"])]
-        relative = normalize_relative_path(entry["path"])
-        destination = (target_root / Path(*relative.split("/"))).resolve()
-        if target_root not in destination.parents:
-            raise ChatIncrementalError("incremental_unsafe_path", "增量文件路径不安全。")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(source, destination)
-
-    # 只清理由旧基线明确管理、且本轮已经失效的文件。
-    for relative in stale:
-        destination = (target_root / Path(*relative.split("/"))).resolve()
-        if target_root not in destination.parents or not destination.is_file():
-            continue
-        destination.unlink(missing_ok=True)
-
-    state_destination = target_root / STATE_FILE_NAME
-    if not quiet_noop or not state_destination.is_file():
-        os.replace(state_path, state_destination)
+    target_root = apply_native_folder(context.native_target, job.change_manifest, job.staged_files, old_files,
+                                      on_file_error=job.record_output_failure)
     job.folder_path = target_root
     job.staged_files = {}
-    shutil.rmtree(staging_dir, ignore_errors=True)
+    shutil.rmtree(staging_dir)
     job.staging_dir = None
     return target_root
 

@@ -7,6 +7,9 @@ import {
   createEchoExportDocument,
   createEchoArchiveHtml,
   createEchoArchiveBlob,
+  createEchoBriefMarkdown,
+  createEchoBriefText,
+  createEchoBriefBlob,
   exportEchoPosterPng,
   prepareEchoImages,
   renderEchoPosterSvg,
@@ -140,7 +143,7 @@ describe('echo share panel', () => {
   let wrapper
   afterEach(() => { wrapper?.unmount(); vi.restoreAllMocks() })
   it('does not invent a preview before data is ready and preserves the explicit privacy gates', async () => {
-    wrapper = mount(EchoSharePanel, { props: { document: null, busy: true } })
+    wrapper = mount(EchoSharePanel, { props: { verifyScope: vi.fn(), document: null, busy: true } })
     expect(wrapper.find('img').exists()).toBe(false)
     expect(wrapper.findAll('.echo-export-actions button').every(button => button.attributes('disabled') !== undefined)).toBe(true)
     await wrapper.setProps({ document: input(), busy: false })
@@ -159,9 +162,22 @@ describe('echo share panel', () => {
     expect(wrapper.find('[data-control="messages"]').element.disabled).toBe(true)
   })
 
+  it.each(['html', 'png'])('checks the live exclusion version before handing off a %s download', async format => {
+    const handoff = vi.spyOn(exportModule, 'downloadEchoBlob')
+    const verifyScope = vi.fn().mockRejectedValue(new Error('排除名单已改变'))
+    if (format === 'png') vi.spyOn(exportModule, 'exportEchoPosterPng').mockResolvedValue(new Blob(['screenshot']))
+    wrapper = mount(EchoSharePanel, { props: { verifyScope, document: input() } })
+    if (format === 'png') await wrapper.find('[data-control="privacy"]').setValue(false)
+    await wrapper.findAll('.echo-export-actions button')[format === 'png' ? 1 : 0].trigger('click')
+    await flushPromises()
+    expect(verifyScope).toHaveBeenCalledOnce()
+    expect(handoff).not.toHaveBeenCalled()
+    expect(wrapper.get('[role="alert"]').text()).toContain('排除名单已改变')
+  })
+
   it('surfaces actual PNG failures and permits the user to retry explicitly', async () => {
     vi.spyOn(exportModule, 'exportEchoPosterPng').mockRejectedValue(new Error('PNG 编码不可用'))
-    wrapper = mount(EchoSharePanel, { props: { document: input() } })
+    wrapper = mount(EchoSharePanel, { props: { verifyScope: vi.fn(), document: input() } })
     await wrapper.find('.echo-primary').trigger('click')
     await flushPromises()
     expect(wrapper.find('[role="alert"]').text()).toContain('PNG 编码不可用')
@@ -175,7 +191,7 @@ describe('echo share panel', () => {
     const task = new Promise(resolve => { finish = resolve })
     const prepare = vi.spyOn(exportModule, 'prepareEchoImages').mockReturnValue(task)
     const candidates = [{ key: 'one', label: '候选私密图片甲', url: '/api/local-image', sceneId: 6 }]
-    wrapper = mount(EchoSharePanel, { props: { document: input(), imageCandidates: candidates } })
+    wrapper = mount(EchoSharePanel, { props: { verifyScope: vi.fn(), document: input(), imageCandidates: candidates } })
     expect(wrapper.html()).not.toContain('候选私密图片甲')
     expect(prepare).not.toHaveBeenCalled()
     await wrapper.find('[data-control="privacy"]').setValue(false)
@@ -193,5 +209,113 @@ describe('echo share panel', () => {
     expect(wrapper.html()).not.toContain('旧私密图片')
     expect(wrapper.find('[data-control="privacy"]').element.checked).toBe(true)
     expect(wrapper.find('.echo-primary').element.disabled).toBe(false)
+  })
+
+  it('generates anonymous Markdown and TXT briefs with ZERO real names, remarks, group names, or wxids', () => {
+    const scopedSource = {
+      ...input(),
+      timeRange: { startDate: '2025-03-01', endDate: '2025-05-29', days: 90, isCustom: true },
+      chatScope: { username: 'wxid_secret_peer_888', displayName: '绝密备注张三', isGroup: false, chatType: 'private' },
+      relationship: {
+        chatType: 'private', totalMessages: 120, sentMessages: 60, receivedMessages: 60,
+        sentRatioPct: 50, receivedRatioPct: 50, balanceRatio: 1,
+        activeDays: 30, totalDays: 90, activeDayRatioPct: 33.3, longestStreakDays: 9,
+        firstMessageDate: '2025-03-02', lastMessageDate: '2025-05-28',
+        peakHour: 21, peakHourLabel: '21:00', peakWeekdayName: '周五', peakPeriodLabel: '夜晚 18:00–23:59',
+        activePeriods: [], conversationCount: 18, initiatedByMe: 10, initiatedByOthers: 8, initiationRatePct: 55.6,
+        myReply: { count: 40, avgSeconds: 95, p50Seconds: 45, p90Seconds: 240, fastestSeconds: 5, slowestSeconds: 1800 },
+        theirReply: { count: 38, avgSeconds: 120, p50Seconds: 60, p90Seconds: 300, fastestSeconds: 10, slowestSeconds: 2400 },
+        sentChars: 3600, receivedChars: 3000, avgCharsPerSentMessage: 60, avgCharsPerReceivedMessage: 50,
+      },
+    }
+    const anonymousDoc = createEchoExportDocument(scopedSource, { privacy: true })
+    const md = createEchoBriefMarkdown(anonymousDoc)
+    const txt = createEchoBriefText(anonymousDoc)
+    for (const output of [md, txt]) {
+      expect(output).toContain('2025-03-01 至 2025-05-29')
+      expect(output).toContain('单个私聊（已匿名）')
+      expect(output).toContain('双方消息总量：120 条')
+      expect(output).toContain('最长连续互动：9 天')
+      expect(output).toContain('互动均衡度：1')
+      for (const secret of ['绝密备注张三', '秘密昵称甲', '秘密聊天正文乙', '秘密丙', 'wxid', 'messages.db', 'db:table:123']) {
+        expect(output).not.toContain(secret)
+      }
+    }
+    // Group chat anonymous brief also strips group name and @chatroom
+    const groupDoc = createEchoExportDocument({
+      ...scopedSource,
+      chatScope: { username: '99887766@chatroom', displayName: '核心机密项目群', isGroup: true, chatType: 'group' },
+      relationship: { ...scopedSource.relationship, chatType: 'group', myReply: null, theirReply: null, distinctSendersCount: 12, myRankInGroup: 2 },
+    }, { privacy: true })
+    for (const output of [createEchoBriefMarkdown(groupDoc), createEchoBriefText(groupDoc)]) {
+      expect(output).toContain('单个群聊（已匿名）')
+      expect(output).toContain('群内活跃发言人数：12 人')
+      expect(output).not.toContain('核心机密项目群')
+      expect(output).not.toContain('@chatroom')
+      expect(output).not.toContain('wxid')
+    }
+    // Real-name + messages brief shows display name and top words while STILL omitting wxid & db paths
+    const realDoc = createEchoExportDocument(scopedSource, { privacy: false, includeMessages: true })
+    const realMd = createEchoBriefMarkdown(realDoc)
+    expect(realMd).toContain('绝密备注张三')
+    expect(realMd).not.toContain('wxid')
+    expect(realMd).not.toContain('messages.db')
+    expect(createEchoBriefBlob(realDoc, 'md').type).toContain('text/markdown')
+    expect(createEchoBriefBlob(realDoc, 'txt').type).toContain('text/plain')
+  })
+
+  it('copies and exports Markdown/TXT briefs via EchoSharePanel with scope check and app privacy lock', async () => {
+    const writeText = vi.fn(async () => {})
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    const handoff = vi.spyOn(exportModule, 'downloadEchoBlob').mockImplementation(() => {})
+    const verifyScope = vi.fn(async () => {})
+    const scopedSource = {
+      ...input(),
+      timeRange: { startDate: '2025-03-01', endDate: '2025-05-29', days: 90, isCustom: true },
+      chatScope: { username: 'wxid_hidden_999', displayName: '机密备注名', isGroup: false, chatType: 'private' },
+    }
+    // App privacy mode locks anonymous toggle ON and keeps scope summary copy aligned with effective flags
+    wrapper = mount(EchoSharePanel, { props: { verifyScope, document: scopedSource, appPrivacy: false } })
+    await wrapper.find('[data-control="privacy"]').setValue(false)
+    await wrapper.find('[data-control="messages"]').setValue(true)
+    expect(wrapper.find('.echo-file-scope').text()).toContain('人物信息保留，正文保留，私人图片排除')
+    await wrapper.setProps({ appPrivacy: true })
+    expect(wrapper.find('[data-control="privacy"]').element.checked).toBe(true)
+    expect(wrapper.find('[data-control="privacy"]').element.disabled).toBe(true)
+    expect(wrapper.find('.echo-file-scope').text()).toContain('人物信息移除，正文排除，私人图片排除')
+
+    await wrapper.find('[data-action="copy-brief"]').trigger('click')
+    await flushPromises()
+    expect(verifyScope).toHaveBeenCalledTimes(1)
+    expect(writeText).toHaveBeenCalledTimes(1)
+    const copiedText = writeText.mock.calls[0][0]
+    expect(copiedText).toContain('2025-03-01 至 2025-05-29')
+    expect(copiedText).not.toContain('机密备注名')
+    expect(copiedText).not.toContain('秘密昵称甲')
+    expect(copiedText).not.toContain('wxid')
+
+    await wrapper.find('[data-action="download-md"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-action="download-txt"]').trigger('click')
+    await flushPromises()
+    expect(handoff).toHaveBeenCalledTimes(2)
+    expect(handoff.mock.calls[0][1]).toBe('回声异境_2025-03-01_2025-05-29_单聊_匿名简报.md')
+    expect(handoff.mock.calls[1][1]).toBe('回声异境_2025-03-01_2025-05-29_单聊_匿名简报.txt')
+
+    // Clipboard failure surfaces alert and never reports fake copy success
+    writeText.mockRejectedValueOnce(new Error('剪贴板权限被拒'))
+    await wrapper.find('[data-action="copy-brief"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').text()).toContain('剪贴板权限被拒')
+    expect(wrapper.text()).not.toContain('已复制到剪贴板')
+
+    // Scope verification failure aborts brief export
+    verifyScope.mockRejectedValueOnce(new Error('范围已变更'))
+    handoff.mockClear()
+    await wrapper.find('[data-action="download-md"]').trigger('click')
+    await flushPromises()
+    expect(handoff).not.toHaveBeenCalled()
+    expect(wrapper.find('[role="alert"]').text()).toContain('范围已变更')
+    vi.unstubAllGlobals()
   })
 })

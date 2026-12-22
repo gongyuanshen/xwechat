@@ -5,9 +5,14 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from .ai import local_only, account_name
+from ..access_control import local_only
+from ..chat_helpers import _resolve_account_dir
 from ..local_search.service import get_local_search, validate_device_config
 from ..local_search.catalog import model_dir
+
+
+def account_name(account):
+    return _resolve_account_dir(account).name
 
 router = APIRouter(prefix='/api/ai/local-search', dependencies=[Depends(local_only)])
 
@@ -91,7 +96,7 @@ async def recheck(account: str):
     return await service.acceleration.detect(reset_failures=True)
 
 @router.get('/device/list')
-async def list_devices():
+def list_devices():
     return get_local_search().acceleration.hardware
 
 @router.post('/gpu/{action}')
@@ -107,7 +112,7 @@ async def events(request: Request, account: str | None = None, after: int = 0):
     async def stream():
         nonlocal after
         while not await request.is_disconnected():
-            rows = get_local_search().store.events(after)
+            rows = await asyncio.to_thread(get_local_search().store.events, after)
             for event in rows:
                 after = event['id']
                 if event['account'] and event['account'] != account: continue

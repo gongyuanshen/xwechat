@@ -44,7 +44,8 @@ const setup = () => {
   } }))
   const row = document.createElement('div')
   row.dataset.msgId = 'anchor'
-  row.getBoundingClientRect = vi.fn().mockReturnValue({ top: 60, bottom: 110 })
+  row.getBoundingClientRect = vi.fn().mockReturnValue({ top: 60, bottom: 110, height: 50 })
+  row.scrollIntoView = vi.fn()
   const container = document.createElement('div')
   container.append(row)
   container.scrollTop = 100
@@ -189,4 +190,19 @@ describe('快照发布后的消息窗口', () => {
     await search.runMessageSearch({ reset: true })
     expect(api.searchChatMessages).toHaveBeenCalledTimes(2)
   })
+})
+
+it('only locates a verified incoming alert, not a reused local ID or rounded server ID', async () => {
+  const { api, search, messages } = setup()
+  const notification = { anchor: 'anchor', serverId: '9007199254740993', generation: 'old', createTime: 100 }
+  const run = () => search.locateByAnchorId({ targetUsername: 'friend', anchorId: 'anchor', kind: 'notification', notification, throwOnError: true })
+  const response = { account: 'a', username: 'friend', snapshotGeneration: 'new', anchorServerId: notification.serverId,
+    messages: [{ ...message('anchor', 'verified'), isSent: false, createTime: 100 }], anchorId: 'anchor', anchorIndex: 0 }
+  for (const changes of [{ username: 'other' }, { account: 'b' }, { anchorServerId: '9007199254740992' }]) {
+    api.getChatMessagesAround.mockResolvedValueOnce({ ...response, ...changes })
+    await expect(run()).rejects.toThrow('无法核实')
+  }
+  api.getChatMessagesAround.mockResolvedValueOnce(response)
+  expect(await run()).toBe(true)
+  expect(messages.allMessages.value.friend[0].id).toBe('anchor')
 })

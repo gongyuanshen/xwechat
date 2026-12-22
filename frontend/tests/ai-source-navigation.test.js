@@ -21,6 +21,15 @@ const setup = (fetchContext = vi.fn(async () => ({messages:[{id:'target'}],ancho
 }
 
 describe('AI 来源定位',()=>{
+  it.each([{ account: 'b' }, { username: 'other' }, { snapshotGeneration: 'new' }, { anchorId: 'next' },
+    { messages: [{ id: 'next' }] }])('统一查找拒绝错位或失效原文 %o', async mismatch => {
+    const { args, search } = setup(async () => ({ account: 'account', username: 'chat', snapshotGeneration: 'v1',
+      anchorId: 'target', anchorIndex: 0, messages: [{ id: 'target' }], ...mismatch }))
+    await expect(search.locateByAnchorId({ targetUsername: 'chat', anchorId: 'target', kind: 'search',
+      snapshotGeneration: 'v1', throwOnError: true })).rejects.toThrow('原消息或资料版本已变化')
+    expect(args.flashMessage).not.toHaveBeenCalled()
+    expect(args.allMessages.value.chat).toEqual([{ id: 'recent' }])
+  })
   it('智能搜索明确区分正在建立的关键词索引',()=>{
     const {search}=setup()
     search.messageSearchMode.value='hybrid'

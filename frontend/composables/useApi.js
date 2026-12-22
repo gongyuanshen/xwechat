@@ -1,5 +1,7 @@
+import { approveModels } from '~/lib/ai-routing'
 import { reportServerError } from '~/lib/server-error-logging'
 import { aiDiagnostics, aiTrace } from '~/utils/aiDiagnostics'
+import { isImmediateSyncConfirmation } from '~/utils/sendReceipt'
 import {
   getLatestResourceTiming,
   isChatPerfLoggingEnabled,
@@ -10,6 +12,10 @@ import {
 
 const chatContactsListCache = new Map()
 const CHAT_CONTACTS_LIST_CACHE_TTL_MS = 3000
+const setupPaths = new Set([
+  '/wechat/discover', '/wechat-detection', '/current-account', '/system/platform', '/system/pick_directory',
+  '/decrypt', '/keys', '/media/keys', '/get_keys', '/get_image_key', '/get_image_key_memory',
+])
 
 const validateSnapshotMessages = (response) => {
   if (typeof response?.snapshotGeneration !== 'string' || !/^(legacy|generation-[a-f0-9]{32})$/.test(response.snapshotGeneration)) {
@@ -60,6 +66,10 @@ export const useApi = () => {
   // 基础请求函数
   const request = async (url, options = {}) => {
     const fetchOptions = { ...options }
+    const logPath = url.split('?', 1)[0].replace(/^\/chat\/sessions\/[^/]+\//, '/chat/sessions/:username/')
+      .replace(/^\/chat\/scheduled-sends\/[^/]+/, '/chat/scheduled-sends/:job')
+    const privateRequest = logPath.startsWith('/chat/') || logPath.startsWith('/sns/') ||
+      logPath.startsWith('/biz/') || logPath.startsWith('/decrypt/') || setupPaths.has(logPath)
     const aiScoped = !!fetchOptions.aiDiagnostic || /(?:retrieval_mode|retrievalMode)=hybrid/.test(url)
     delete fetchOptions.aiDiagnostic
     const aiTraceId = aiScoped ? aiTrace() : ''
@@ -74,7 +84,7 @@ export const useApi = () => {
     const resourceUrl = perfEnabled ? resolveResourceTimingUrl(baseURL, url) : ''
     const sentEpochMs = perfEnabled ? Date.now() : 0
     const requestStartedAt = perfEnabled ? nowPerfMs() : 0
-    let requestError = ''
+    let requestFailed = false
 
     if (perfEnabled) {
       try { performance.setResourceTimingBufferSize?.(5000) } catch {}
@@ -84,7 +94,6 @@ export const useApi = () => {
       fetchOptions.headers = headers
       logPerfChannel('chat-api', 'request:dispatch', {
         traceId: perfTraceId,
-        requestUrl: resourceUrl,
         sentEpochMs,
         requestStartedAtMs: Number(requestStartedAt.toFixed(1))
       })
@@ -112,9 +121,9 @@ export const useApi = () => {
             await reportServerError({
               status: response.status,
               method: options?.method || 'GET',
-              requestUrl: url,
-              message,
-              backendDetail,
+              // Both the URL and the exception can repeat account IDs or local paths.
+              requestUrl: privateRequest ? logPath : url,
+              ...(!privateRequest && { message, backendDetail }),
               source: 'useApi',
               apiBase: baseURL,
             })
@@ -132,22 +141,20 @@ export const useApi = () => {
         safe.trace_id = aiTraceId; safe.diagnostic_id = error?.diagnostic_id
         throw safe
       }
-      requestError = String(error?.message || error?.name || 'request failed')
+      requestFailed = true
       if (!isAbortRequestError(error)) {
-        console.error('API请求错误:', error)
+        console.error('API请求错误:', privateRequest ? { path: logPath, status: error?.status } : error)
       }
       throw error
     } finally {
       if (perfEnabled) {
         const timing = getLatestResourceTiming(resourceUrl, { startedAfter: requestStartedAt })
-        logPerfChannel('chat-api', requestError ? 'request:error' : 'request:complete', {
+        logPerfChannel('chat-api', requestFailed ? 'request:error' : 'request:complete', {
           traceId: perfTraceId,
-          requestUrl: resourceUrl,
           sentEpochMs,
           elapsedMs: Number((nowPerfMs() - requestStartedAt).toFixed(1)),
           resourceTimingFound: Object.keys(timing).length > 0,
-          ...timing,
-          ...(requestError ? { error: requestError } : {})
+          ...timing
         })
       }
     }
@@ -160,7 +167,16 @@ export const useApi = () => {
       query.set('data_root_path', params.data_root_path)
     }
     const url = '/wechat-detection' + (query.toString() ? `?${query.toString()}` : '')
-    return await request(url)
+    return await request(url, params?.signal ? { signal: params.signal, retry: 0 } : {})
+  }
+
+  // 实时句柄自动发现运行中的微信账号与 db_storage 目录 (B5)
+  const discoverWechat = async (params = {}) => {
+    return await request('/wechat/discover', {
+      retry: 0,
+      timeout: 15000,
+      ...(params?.signal ? { signal: params.signal } : {})
+    })
   }
   
   // 检测当前登录账号API
@@ -205,11 +221,18 @@ export const useApi = () => {
     return await request(`/decrypt/snapshot-refresh/status?${new URLSearchParams({ account })}`, { signal, retry: 0 })
   }
 
-  const subscribeSnapshotRefresh = ({ account, onChange, onError }) => {
+  const checkSavedDatabaseKey = async ({ account, signal }) => {
+    return await request(`/decrypt/snapshot-refresh/key-check?${new URLSearchParams({ account })}`, { signal, retry: 0 })
+  }
+
+  const subscribeSnapshotRefresh = ({ account, onChange, onError, onOpen }) => {
     const stream = new EventSource(`${baseURL}/decrypt/snapshot-refresh/events?${new URLSearchParams({ account })}`)
     const fail = (error) => {
       stream.close()
       onError(error)
+    }
+    if (typeof onOpen === 'function') {
+      stream.addEventListener('open', () => onOpen())
     }
     stream.addEventListener('snapshot_changed', (event) => {
       let payload
@@ -247,14 +270,14 @@ export const useApi = () => {
   }
 
   const listChatAccounts = async () => {
-    return await request('/chat/accounts')
+    return await request('/chat/accounts', { timeout: 15_000, retry: 0 })
   }
 
   const getChatAccountInfo = async (params = {}) => {
     const query = new URLSearchParams()
     if (params && params.account) query.set('account', params.account)
     const url = '/chat/account_info' + (query.toString() ? `?${query.toString()}` : '')
-    return await request(url)
+    return await request(url, params?.signal ? { signal: params.signal, retry: 0 } : {})
   }
 
   const deleteChatAccount = async (params = {}) => {
@@ -288,6 +311,7 @@ export const useApi = () => {
     if (params && params.filter_mode) query.set('filter_mode', params.filter_mode)
     if (params && params.scan_offset != null) query.set('scan_offset', String(params.scan_offset))
     if (params && params.scan_limit != null) query.set('scan_limit', String(params.scan_limit))
+    if (params && params.sender_username) query.set('sender_username', String(params.sender_username))
     if (params && params.source) query.set('source', params.source)
     const url = '/chat/messages' + (query.toString() ? `?${query.toString()}` : '')
     return validateSnapshotMessages(await request(url, {
@@ -307,15 +331,31 @@ export const useApi = () => {
   }
 
   const sendChatMessage = async (data = {}) => {
-    return await request('/chat/send', {
+    const body = {
+      account: data.account,
+      username: data.username,
+      display_name: data.display_name ?? null,
+      content: data.content
+    }
+    if (data.intent_id !== undefined && data.intent_id !== null) body.intent_id = data.intent_id
+    if (data.quote !== undefined && data.quote !== null) body.quote = data.quote
+    if (data.mentions !== undefined && data.mentions !== null) body.mentions = data.mentions
+    const receipt = await request('/chat/send', {
       method: 'POST',
-      body: {
-        account: data.account,
-        username: data.username,
-        display_name: data.display_name ?? null,
-        content: data.content
-      }
+      retry: 0,
+      ...(data.signal ? { signal: data.signal } : {}),
+      body
     })
+    if (!isImmediateSyncConfirmation(receipt) || receipt.session !== body.username
+        || (receipt.account !== undefined && receipt.account !== body.account)
+        || typeof receipt.operation_id !== 'string' || !receipt.operation_id.trim()
+        || typeof receipt.intent_id !== 'string' || !receipt.intent_id.trim()
+        || (body.intent_id !== undefined && receipt.intent_id !== body.intent_id)) {
+      throw Object.assign(new Error('发送回执与本次请求不一致，请先核实发送结果'), {
+        code: 'WECHAT_SEND_UNCONFIRMED', needs_review: true
+      })
+    }
+    return receipt
   }
 
   const sendChatImage = async (data = {}) => {
@@ -344,7 +384,12 @@ export const useApi = () => {
     })
   }
 
-  const getAiSuggestedReply = async (data = {}) => {
+  const getAiSuggestedReply = async (data, current = () => true) => {
+    const ai = (path, options) => request('/ai' + path, options)
+    const { routing } = await ai('/settings')
+    const choice = routing.effective.draft
+    if (!choice) throw new Error(routing.errors.draft)
+    if (!await approveModels(ai, data.account, 'draft', [choice], current)) return null
     return await request('/chat/suggest_reply', {
       method: 'POST',
       body: {
@@ -352,29 +397,98 @@ export const useApi = () => {
         username: data.username,
         display_name: data.display_name ?? null,
         count: data.count ?? 10,
-        ...(data.selected_model ? { selected_model: data.selected_model } : {})
+        selected_model: choice
       }
     })
   }
 
-  const getChatSendStatus = async () => {
-    return await request('/chat/send/status')
+  const getChatSendStatus = async (params = {}) => {
+    const account = typeof params === 'string'
+      ? params.trim()
+      : String(params?.account || '').trim()
+    const query = new URLSearchParams()
+    if (account) query.set('account', account)
+    const url = '/chat/send/status' + (query.toString() ? `?${query.toString()}` : '')
+    return await request(url, { retry: 0, ...(params?.signal ? { signal: params.signal } : {}) })
   }
 
-  const getChatSendMode = async () => {
-    return await request('/chat/send/mode')
+  const probeNativeSend = async (data = {}) => {
+    const account = typeof data === 'string'
+      ? data.trim()
+      : String(data?.account || '').trim()
+    return await request('/chat/send/native/probe', {
+      method: 'POST',
+      retry: 0,
+      ...(data?.signal ? { signal: data.signal } : {}),
+      body: account ? { account } : {}
+    })
   }
 
-  const setChatSendMode = async (mode) => {
-    return await request('/chat/send/mode', { method: 'PUT', retry: 0, body: { mode } })
+  const listChatSendOperations = async (params = {}) => {
+    const query = new URLSearchParams()
+    if (params && params.account) query.set('account', String(params.account).trim())
+    if (params && params.username) query.set('username', String(params.username).trim())
+    if (params && params.intent_id) query.set('intent_id', String(params.intent_id).trim())
+    if (params && typeof params.needs_review === 'boolean') query.set('needs_review', String(params.needs_review))
+    if (params && params.status) {
+      const statusText = Array.isArray(params.status) ? params.status.filter(Boolean).join(',') : String(params.status).trim()
+      if (statusText) query.set('status', statusText)
+    }
+    if (params && params.limit != null) query.set('limit', String(params.limit))
+    const url = '/chat/send/operations' + (query.toString() ? `?${query.toString()}` : '')
+    return await request(url, {
+      retry: 0,
+      ...(params?.signal ? { signal: params.signal } : {})
+    })
   }
+
+  const reviewChatSendOperation = async (operationId, data = {}) => {
+    const opId = String(operationId || '').trim()
+    if (!opId) throw new Error('缺少待核销操作 ID')
+    const resolution = String(data?.resolution || '').trim()
+    if (resolution !== 'observed_sent' && resolution !== 'confirmed_not_sent') {
+      throw new Error('人工核销结论无效，仅支持 observed_sent 或 confirmed_not_sent')
+    }
+    const body = { resolution }
+    if (typeof data?.note === 'string' && data.note.trim()) {
+      body.note = data.note.trim()
+    }
+    return await request(`/chat/send/operations/${encodeURIComponent(opId)}/review`, {
+      method: 'POST',
+      retry: 0,
+      body
+    })
+  }
+
+  const scheduleRequest = async (path, options) => {
+    // A remote API override must never receive the draft, even if it rejects the operation.
+    const base = new URL(baseURL, window.location.href)
+    if (!['127.0.0.1', 'localhost', '[::1]'].includes(base.hostname) ||
+        !['http:', 'https:'].includes(base.protocol) || base.pathname !== '/api' || base.search || base.hash) {
+      throw new Error('定时与连发仅支持本机服务，请检查 API 地址')
+    }
+    return request('/chat/scheduled-sends' + path, { ...options, redirect: 'error', retry: 0 })
+  }
+  const listScheduledSends = ({ account, username, limit, offset, focusJobId, signal }) =>
+    scheduleRequest('', { query: { account, username, limit, offset, focus_job_id: focusJobId }, signal })
+  const scheduledCalendar = (account, year, month, signal) =>
+    scheduleRequest('/calendar', { query: { account, year, month }, signal })
+  const previewScheduledSend = (body, signal) => scheduleRequest('/preview', { method: 'POST', body, signal })
+  const createScheduledSend = body => scheduleRequest('', { method: 'POST', body })
+  const scheduledAction = action => (jobId, body) =>
+    scheduleRequest(`/${encodeURIComponent(jobId)}/${action}`, { method: 'POST', body })
+  const deleteScheduledSend = (jobId, body) =>
+    scheduleRequest(`/${encodeURIComponent(jobId)}`, { method: 'DELETE', body })
+
+  const reviewChatMessages = ({ account, view, days, cursor, signal }) =>
+    request('/chat/review', { query: { account, view, days, cursor }, signal, retry: 0 })
 
   const searchChatMessages = async (params = {}) => {
     const query = new URLSearchParams()
     if (params.retrieval_mode) query.set('retrieval_mode', params.retrieval_mode)
     if (params.search_ticket) query.set('search_ticket', params.search_ticket)
     if (params && params.account) query.set('account', params.account)
-    if (params && params.q) query.set('q', params.q)
+    if (params?.q != null) query.set('q', params.q)
     if (params && params.username) query.set('username', params.username)
     if (params && params.sender) query.set('sender', params.sender)
     if (params && params.session_type) query.set('session_type', params.session_type)
@@ -425,15 +539,22 @@ export const useApi = () => {
     if (params && params.rebuild != null) query.set('rebuild', String(!!params.rebuild))
     if (params && params.source) query.set('source', params.source)
     const url = '/chat/search-index/build' + (query.toString() ? `?${query.toString()}` : '')
-    return await request(url, { method: 'POST' })
+    return await request(url, { method: 'POST', signal: params.signal })
   }
 
+
+  const getGroupPins = async ({ account, username, signal }) =>
+    validateSnapshotMessages(await request('/chat/group-pins', { query: { account, username }, signal, retry: 0 }))
+  const listCallHistory = async ({ signal, ...query }) =>
+    validateSnapshotMessages(await request('/chat/calls', { query, signal, retry: 0 }))
 
   const getChatMessagesAround = async (params = {}) => {
     const query = new URLSearchParams()
     if (params && params.account) query.set('account', params.account)
     if (params && params.username) query.set('username', params.username)
     if (params && params.anchor_id) query.set('anchor_id', params.anchor_id)
+    if (params.pinServerId != null) query.set('pin_server_id', params.pinServerId)
+    if (params.pinGeneration != null) query.set('pin_generation', params.pinGeneration)
     if (params && params.before != null) query.set('before', String(params.before))
     if (params && params.after != null) query.set('after', String(params.after))
     if (params && params.source) query.set('source', params.source)
@@ -492,7 +613,7 @@ export const useApi = () => {
     if (params && params.date) query.set('date', String(params.date))
     if (params && params.source) query.set('source', params.source)
     const url = '/chat/messages/anchor' + (query.toString() ? `?${query.toString()}` : '')
-    return await request(url)
+    return await request(url, params?.signal ? { signal: params.signal, retry: 0 } : {})
   }
 
   // 解析嵌套合并转发聊天记录（通过 server_id）
@@ -514,8 +635,14 @@ export const useApi = () => {
   }
 
   // 朋友圈时间线
-  const listSnsTimeline = async (params = {}) => {
+  const listSnsTimeline = (params = {}) => readSnsPosts('/sns/timeline', params)
+  const listSnsCalendar = params => readSnsPosts('/sns/calendar', params)
+  const listSnsInteractions = params => readSnsPosts('/sns/interactions', params)
+  const readSnsPosts = async (path, params) => {
     const query = new URLSearchParams()
+    if (params.kind) query.set('kind', params.kind)
+    if (params.cursor) query.set('cursor', params.cursor)
+    if (params.post_id != null) query.set('post_id', params.post_id)
     if (params && params.account) query.set('account', params.account)
     if (params && params.limit != null) query.set('limit', String(params.limit))
     if (params && params.offset != null) query.set('offset', String(params.offset))
@@ -525,9 +652,15 @@ export const useApi = () => {
       query.set('usernames', params.usernames)
     }
     if (params && params.keyword) query.set('keyword', params.keyword)
+    if (params && params.start_time != null) query.set('start_time', String(params.start_time))
+    if (params && params.end_time != null) query.set('end_time', String(params.end_time))
     if (params && params.source) query.set('source', params.source)
-    const url = '/sns/timeline' + (query.toString() ? `?${query.toString()}` : '')
-    return await request(url)
+    if (params.year != null) query.set('year', String(params.year))
+    if (params.month != null) query.set('month', String(params.month))
+    if (params.snapshot_version != null) query.set('snapshot_version', params.snapshot_version)
+    if (params && params.retained_only) query.set('retained_only', 'true')
+    const url = path + (query.toString() ? `?${query.toString()}` : '')
+    return await request(url, params?.signal ? { signal: params.signal, retry: 0 } : {})
   }
 
   // 朋友圈联系人列表（按发圈数统计）
@@ -545,6 +678,36 @@ export const useApi = () => {
     if (params && params.account) query.set('account', params.account)
     const url = '/sns/snapshot/status' + (query.toString() ? `?${query.toString()}` : '')
     return await request(url)
+  }
+
+  const getSnsRetention = async (params = {}) => {
+    const query = new URLSearchParams()
+    if (params && params.account) query.set('account', params.account)
+    const url = '/sns/retention' + (query.toString() ? `?${query.toString()}` : '')
+    return await request(url, params?.signal ? { signal: params.signal, retry: 0 } : { retry: 0 })
+  }
+
+  const updateSnsRetention = async ({ account, enabled, signal } = {}) => {
+    return await request('/sns/retention', {
+      method: 'PUT',
+      body: {
+        account: account || null,
+        enabled: Boolean(enabled),
+      },
+      ...(signal ? { signal } : {}),
+      retry: 0,
+    })
+  }
+
+  const clearSnsRetention = async ({ account, signal } = {}) => {
+    const query = new URLSearchParams()
+    if (account) query.set('account', account)
+    const url = '/sns/retention' + (query.toString() ? `?${query.toString()}` : '')
+    return await request(url, {
+      method: 'DELETE',
+      ...(signal ? { signal } : {}),
+      retry: 0,
+    })
   }
 
   const openChatMediaFolder = async (params = {}) => {
@@ -722,6 +885,7 @@ export const useApi = () => {
   const createChatExport = async (data = {}) => {
     return await request('/chat/exports', {
       method: 'POST',
+      retry: 0,
       body: {
         account: data.account || null,
         source: data.source || 'auto',
@@ -742,24 +906,72 @@ export const useApi = () => {
         privacy_mode: !!data.privacy_mode,
         file_name: data.file_name || null,
         transcribe_voice: !!data.transcribe_voice,
+        ...(data.background ? { background: true } : {}),
         output_mode: data.output_mode === 'folder' ? 'folder' : 'zip',
+        ...(Object.hasOwn(data, 'directory_layout') ? { directory_layout: data.directory_layout } : {}),
         folder_name: data.folder_name || null,
         baseline: data.baseline && typeof data.baseline === 'object' ? data.baseline : null,
+        ...(data.background && data.output_mode === 'folder' && Object.hasOwn(data, 'baseline_sha256')
+          ? { baseline_sha256: data.baseline_sha256 } : {}),
         missing_files: Array.isArray(data.missing_files) ? data.missing_files : [],
         reset_baseline: !!data.reset_baseline,
         repair_usernames: Array.isArray(data.repair_usernames) ? data.repair_usernames : [],
-        recheck_media: !!data.recheck_media
+        recheck_media: !!data.recheck_media,
+        ...(data.label_id != null && String(data.label_id).trim() !== ''
+          ? {
+              label_id: String(data.label_id).trim(),
+              label_preview_version: data.label_preview_version != null ? String(data.label_preview_version).trim() : null,
+              label_selection_mode: data.label_selection_mode === 'add' ? 'add' : 'replace',
+              ...(data.label_filter_query != null ? { label_filter_query: String(data.label_filter_query) } : {}),
+              ...(data.label_chat_type ? { label_chat_type: String(data.label_chat_type) } : {}),
+              ...(typeof data.label_preview_complete === 'boolean' ? { label_preview_complete: data.label_preview_complete } : {}),
+            }
+          : (typeof data.label_preview_complete === 'boolean' && !data.label_preview_complete
+              ? { label_preview_complete: false }
+              : {}))
       }
     })
   }
 
-  const getChatExport = async (exportId) => {
-    if (!exportId) throw new Error('Missing exportId')
-    return await request(`/chat/exports/${encodeURIComponent(String(exportId))}`)
+  const chatExportMissing = (exportId, { account, reason, offset, index, writeFileId, signal }) => {
+    const query = new URLSearchParams({ account })
+    if (writeFileId) query.set('write_file_id', writeFileId)
+    if (index == null) {
+      query.set('reason', reason)
+      query.set('offset', String(offset))
+    }
+    const path = '/chat/exports/' + encodeURIComponent(exportId) + '/missing' + (index == null ? '' : '/' + index)
+    return request(path + '?' + query, { signal, retry: 0 })
   }
 
-  const listChatExports = async () => {
-    return await request('/chat/exports')
+  const getChatExport = async (exportId, { signal } = {}) => {
+    if (!exportId) throw new Error('Missing exportId')
+    return await request(`/chat/exports/${encodeURIComponent(String(exportId))}`, { signal, retry: 0 })
+  }
+
+  const listChatExports = async ({ account, background, signal } = {}) => {
+    return await request('/chat/exports', {
+      query: { account, background },
+      signal,
+      retry: 0
+    })
+  }
+
+  const setChatExportConcurrency = async (concurrency, { signal } = {}) => {
+    return await request('/chat/exports/queue', { method: 'PATCH', body: { concurrency }, signal, retry: 0 })
+  }
+
+  const setChatExportPaused = async (exportId, paused, { account, signal }) => {
+    if (!exportId || !account) throw new Error('缺少后台导出任务或账号')
+    return await request(`/chat/exports/${encodeURIComponent(String(exportId))}/${paused ? 'pause' : 'resume'}`, {
+      method: 'POST', query: { account }, signal, retry: 0
+    })
+  }
+
+  const chatExportDownloadUrl = (exportId, account) => {
+    if (!exportId || !account) throw new Error('缺少后台导出任务或账号')
+    const query = new URLSearchParams({ account })
+    return `${baseURL}/chat/exports/${encodeURIComponent(String(exportId))}/download?${query}`
   }
 
   const getChatExportTargets = async (params = {}) => {
@@ -772,9 +984,103 @@ export const useApi = () => {
     return await request(url)
   }
 
-  const cancelChatExport = async (exportId) => {
+  const cancelChatExport = async (exportId, { account, signal } = {}) => {
     if (!exportId) throw new Error('Missing exportId')
-    return await request(`/chat/exports/${encodeURIComponent(String(exportId))}`, { method: 'DELETE' })
+    return await request(`/chat/exports/${encodeURIComponent(String(exportId))}`, {
+      method: 'DELETE', query: { account }, signal, retry: 0
+    })
+  }
+
+  const listChatExportSchedules = async ({ account, signal } = {}) => {
+    return await request('/chat/exports/schedules', {
+      query: { account },
+      signal,
+      retry: 0
+    })
+  }
+
+  const createChatExportSchedule = async (body, { signal } = {}) => {
+    return await request('/chat/exports/schedules', {
+      method: 'POST',
+      body,
+      signal,
+      retry: 0
+    })
+  }
+
+  const updateChatExportSchedule = async (planId, body, { signal } = {}) => {
+    if (!planId) throw new Error('Missing planId')
+    return await request(`/chat/exports/schedules/${encodeURIComponent(String(planId))}`, {
+      method: 'PUT',
+      body,
+      signal,
+      retry: 0
+    })
+  }
+
+  const pauseChatExportSchedule = async (planId, { account, signal } = {}) => {
+    if (!planId || !account) throw new Error('缺少定时计划或账号')
+    return await request(`/chat/exports/schedules/${encodeURIComponent(String(planId))}/pause`, {
+      method: 'POST',
+      query: { account },
+      signal,
+      retry: 0
+    })
+  }
+
+  const resumeChatExportSchedule = async (planId, { account, signal } = {}) => {
+    if (!planId || !account) throw new Error('缺少定时计划或账号')
+    return await request(`/chat/exports/schedules/${encodeURIComponent(String(planId))}/resume`, {
+      method: 'POST',
+      query: { account },
+      signal,
+      retry: 0
+    })
+  }
+
+  const deleteChatExportSchedule = async (planId, { account, signal } = {}) => {
+    if (!planId || !account) throw new Error('缺少定时计划或账号')
+    return await request(`/chat/exports/schedules/${encodeURIComponent(String(planId))}`, {
+      method: 'DELETE',
+      query: { account },
+      signal,
+      retry: 0
+    })
+  }
+
+  const listChatExportScheduleRuns = async (planId, { account, limit, offset, signal } = {}) => {
+    if (!planId || !account) throw new Error('缺少定时计划或账号')
+    const query = { account }
+    if (limit != null) query.limit = String(limit)
+    if (offset != null) query.offset = String(offset)
+    return await request(`/chat/exports/schedules/${encodeURIComponent(String(planId))}/runs`, {
+      query,
+      signal,
+      retry: 0
+    })
+  }
+
+  const resolveChatExportScheduleRun = async (planId, runId, body, { signal } = {}) => {
+    if (!planId || !runId) throw new Error('缺少定时计划或运行记录 ID')
+    return await request(
+      `/chat/exports/schedules/${encodeURIComponent(String(planId))}/runs/${encodeURIComponent(String(runId))}/resolve`,
+      {
+        method: 'POST',
+        body,
+        signal,
+        retry: 0
+      }
+    )
+  }
+
+  const reconcileChatExportSchedule = async (planId, body, { signal } = {}) => {
+    if (!planId) throw new Error('缺少定时计划 ID')
+    return await request(`/chat/exports/schedules/${encodeURIComponent(String(planId))}/reconcile`, {
+      method: 'POST',
+      body,
+      signal,
+      retry: 0
+    })
   }
 
   // 朋友圈导出（离线 ZIP，支持 HTML / JSON / TXT）
@@ -828,16 +1134,19 @@ export const useApi = () => {
     const now = Date.now()
     const cached = chatContactsListCache.get(cacheKey)
     if (!params?.refresh && cached && now - cached.updatedAt < CHAT_CONTACTS_LIST_CACHE_TTL_MS) {
-      if (cached.promise) return await cached.promise
-      return cached.data
+      if (cached.data !== undefined) return cached.data
+      if (cached.promise && !params?.signal) return await cached.promise
     }
-    const promise = request(url)
-    chatContactsListCache.set(cacheKey, { updatedAt: now, promise })
+    const reqOptions = params?.signal ? { signal: params.signal } : {}
+    const promise = request(url, reqOptions)
+    if (!params?.signal) {
+      chatContactsListCache.set(cacheKey, { updatedAt: now, promise })
+    }
     let data
     try {
       data = await promise
     } catch (error) {
-      chatContactsListCache.delete(cacheKey)
+      if (!params?.signal) chatContactsListCache.delete(cacheKey)
       throw error
     }
     chatContactsListCache.set(cacheKey, { updatedAt: Date.now(), data })
@@ -863,10 +1172,84 @@ export const useApi = () => {
       username: params.username,
       limit: String(params.limit ?? 40),
       offset: String(params.offset ?? 0),
-      source: 'auto'
+      source: params.source || 'auto'
     })
-    return await request(`/chat/contacts/group_members?${query}`, { signal: params.signal })
+    if (params && typeof params.keyword === 'string' && params.keyword.trim()) {
+      query.set('keyword', params.keyword.trim())
+    }
+    if (params && typeof params.include_stats === 'boolean') {
+      query.set('include_stats', String(params.include_stats))
+    }
+    return await request(`/chat/contacts/group_members?${query}`, params?.signal ? { signal: params.signal } : {})
   }
+
+  const previewGroupMembersExport = async (payload = {}, signal) => {
+    return await request('/chat/contacts/group_members/export/preview', {
+      method: 'POST',
+      body: {
+        account: payload.account,
+        username: payload.username,
+        source: payload.source || 'auto',
+        include_stats: payload.include_stats == null ? true : !!payload.include_stats,
+        privacy_mode: !!payload.privacy_mode,
+        ...(Array.isArray(payload.fields) ? { fields: payload.fields } : {}),
+        ...(payload.include_plaintext_fields ? { include_plaintext_fields: true } : {}),
+      },
+      signal: signal || payload?.signal,
+      retry: 0,
+    })
+  }
+
+  const exportGroupMembers = async (payload = {}, signal) => {
+    return await request('/chat/contacts/group_members/export', {
+      method: 'POST',
+      body: {
+        account: payload.account,
+        username: payload.username,
+        format: payload.format || 'csv',
+        source: payload.source || 'auto',
+        include_stats: payload.include_stats == null ? true : !!payload.include_stats,
+        privacy_mode: !!payload.privacy_mode,
+        ...(payload.preview_id ? { preview_id: payload.preview_id } : {}),
+        ...(payload.output_dir ? { output_dir: payload.output_dir } : {}),
+        ...(Array.isArray(payload.fields) ? { fields: payload.fields } : {}),
+        ...(payload.include_plaintext_fields ? { include_plaintext_fields: true } : {}),
+      },
+      signal: signal || payload?.signal,
+      retry: 0,
+    })
+  }
+
+  const getChatSessionDetailFast = async (params = {}) => {
+    const account = String(params.account || '').trim()
+    const username = String(params?.username || '').trim()
+    if (!account || !username) throw new Error('缺少会话账号或用户名')
+    const query = new URLSearchParams({ account })
+    if (params && params.source) query.set('source', String(params.source).trim())
+    const url = `/chat/sessions/${encodeURIComponent(username)}/detail-fast` + (query.toString() ? `?${query.toString()}` : '')
+    return await request(url, {
+      retry: 0,
+      ...(params?.signal ? { signal: params.signal } : {})
+    })
+  }
+
+  const getChatSessionDetailExtra = async (params = {}) => {
+    const account = String(params.account || '').trim()
+    const username = String(params?.username || '').trim()
+    if (!account || !username) throw new Error('缺少会话账号或用户名')
+    const query = new URLSearchParams({ account })
+    if (params && params.source) query.set('source', String(params.source).trim())
+    if (params && typeof params.refresh === 'boolean') query.set('refresh', String(params.refresh))
+    const url = `/chat/sessions/${encodeURIComponent(username)}/detail-extra` + (query.toString() ? `?${query.toString()}` : '')
+    return await request(url, {
+      retry: 0,
+      ...(params?.signal ? { signal: params.signal } : {})
+    })
+  }
+
+  const contactVcards = (body, signal) => request('/chat/contacts/export/vcf', {
+    method: 'POST', body, signal, retry: 0,
+  })
 
   const exportChatContacts = async (payload = {}) => {
     return await request('/chat/contacts/export', {
@@ -876,6 +1259,8 @@ export const useApi = () => {
         source: payload.source || 'auto',
         output_dir: payload.output_dir || '',
         format: payload.format || 'json',
+        selected_usernames: payload.selected_usernames,
+        preview_id: payload.preview_id,
         include_avatar_link: payload.include_avatar_link == null ? true : !!payload.include_avatar_link,
         keyword: payload.keyword || null,
         contact_types: {
@@ -917,14 +1302,32 @@ export const useApi = () => {
     return await request(`/account/archive_export/${encodeURIComponent(String(exportId))}`, { method: 'DELETE' })
   }
 
+  const getWrappedExclusions = ({ account, choices = false, signal }) =>
+    request(`/wrapped/annual/exclusions?${new URLSearchParams({ account, choices: String(choices) })}`,
+      { retry: 0, signal })
+  const saveWrappedExclusions = ({ account, version, usernames }) =>
+    request(`/wrapped/annual/exclusions?${new URLSearchParams({ account })}`,
+      { method: 'POST', body: { version, usernames }, retry: 0 })
+  const getWrappedScopeSessions = ({ account, signal }) =>
+    request(`/wrapped/annual/sessions?${new URLSearchParams({ account })}`,
+      { retry: 0, signal })
+
+  const appendWrappedScopeQuery = (query, params = {}) => {
+    if (params && params.startDate) query.set('start_date', String(params.startDate))
+    if (params && params.endDate) query.set('end_date', String(params.endDate))
+    if (params && params.username) query.set('username', String(params.username))
+  }
+
   // xwechat 年度总结
   const getWrappedAnnual = async (params = {}) => {
     const query = new URLSearchParams()
     if (params && params.year != null) query.set('year', String(params.year))
     if (params && params.account) query.set('account', String(params.account))
+    appendWrappedScopeQuery(query, params)
+    if (params && params.exclusionVersion) query.set('exclusion_version', String(params.exclusionVersion))
     if (params && params.refresh != null) query.set('refresh', String(!!params.refresh))
     const url = '/wrapped/annual' + (query.toString() ? `?${query.toString()}` : '')
-    return await request(url)
+    return await request(url, { retry: 0, ...(params.signal ? { signal: params.signal } : {}) })
   }
 
   // xwechat 年度总结 - 目录/元信息（轻量，用于按页懒加载）
@@ -932,6 +1335,8 @@ export const useApi = () => {
     const query = new URLSearchParams()
     if (params && params.year != null) query.set('year', String(params.year))
     if (params && params.account) query.set('account', String(params.account))
+    appendWrappedScopeQuery(query, params)
+    if (params && params.exclusionVersion) query.set('exclusion_version', String(params.exclusionVersion))
     if (params && params.refresh != null) query.set('refresh', String(!!params.refresh))
     const url = '/wrapped/annual/meta' + (query.toString() ? `?${query.toString()}` : '')
     return await request(url, { retry: 0, ...(params.signal ? { signal: params.signal } : {}) })
@@ -943,8 +1348,10 @@ export const useApi = () => {
     const query = new URLSearchParams()
     if (params && params.year != null) query.set('year', String(params.year))
     if (params && params.account) query.set('account', String(params.account))
+    appendWrappedScopeQuery(query, params)
     if (params && params.refresh != null) query.set('refresh', String(!!params.refresh))
     const safeId = encodeURIComponent(String(cardId))
+    if (params.exclusionVersion) query.set('exclusion_version', params.exclusionVersion)
     const url = `/wrapped/annual/cards/${safeId}` + (query.toString() ? `?${query.toString()}` : '')
     return await request(url, { retry: 0, ...(params.signal ? { signal: params.signal } : {}) })
   }
@@ -954,6 +1361,8 @@ export const useApi = () => {
     for (const key of ['account', 'year', 'kind', 'value', 'period', 'month', 'offset', 'limit', 'refresh']) {
       if (params[key] != null) query.set(key, String(params[key]))
     }
+    appendWrappedScopeQuery(query, params)
+    if (params.exclusionVersion) query.set('exclusion_version', params.exclusionVersion)
     return await request(`/wrapped/annual/detail?${query}`, { retry: 0, ...(params.signal ? { signal: params.signal } : {}) })
   }
 
@@ -991,35 +1400,55 @@ export const useApi = () => {
   }
 
   // 枚举服务号信息
-  const listBizAccounts = async (params = {}) => {
+  const listBizAccounts = async (params = {}, options = {}) => {
     const query = new URLSearchParams()
     if (params && params.account) query.set('account', params.account)
     if (params && params.source) query.set('source', params.source)
     const url = '/biz/list' + (query.toString() ? `?${query.toString()}` : '')
-    return await request(url)
+    return await request(url, { retry: 0, ...options })
+  }
+
+  // 跨公众号/服务号文章及服务卡片只读检索
+  const searchBizMessages = async (params = {}, options = {}) => {
+    const query = new URLSearchParams()
+    if (params && params.q) query.set('q', params.q)
+    if (params && params.account) query.set('account', params.account)
+    if (params && params.username) query.set('username', params.username)
+    if (params && params.item_kind) query.set('item_kind', params.item_kind)
+    if (params && params.limit != null) query.set('limit', String(params.limit))
+    if (params && params.offset != null) query.set('offset', String(params.offset))
+    if (params && params.start_time != null) query.set('start_time', String(params.start_time))
+    if (params && params.end_time != null) query.set('end_time', String(params.end_time))
+    if (params && params.source) query.set('source', params.source)
+    const url = '/biz/search' + (query.toString() ? `?${query.toString()}` : '')
+    return await request(url, { retry: 0, ...options })
   }
 
   // 获取普通服务号消息
-  const listBizMessages = async (params = {}) => {
+  const listBizMessages = async (params = {}, options = {}) => {
     const query = new URLSearchParams()
     if (params && params.account) query.set('account', params.account)
     if (params && params.username) query.set('username', params.username)
     if (params && params.limit != null) query.set('limit', String(params.limit))
     if (params && params.offset != null) query.set('offset', String(params.offset))
+    if (params && params.target_local_id != null) query.set('target_local_id', String(params.target_local_id))
+    if (params && params.target_db_stem) query.set('target_db_stem', params.target_db_stem)
     if (params && params.source) query.set('source', params.source)
     const url = '/biz/messages' + (query.toString() ? `?${query.toString()}` : '')
-    return await request(url)
+    return await request(url, { retry: 0, ...options })
   }
 
   // 获取微信支付记录
-  const listBizPayRecords = async (params = {}) => {
+  const listBizPayRecords = async (params = {}, options = {}) => {
     const query = new URLSearchParams()
     if (params && params.account) query.set('account', params.account)
     if (params && params.limit != null) query.set('limit', String(params.limit))
     if (params && params.offset != null) query.set('offset', String(params.offset))
+    if (params && params.target_local_id != null) query.set('target_local_id', String(params.target_local_id))
+    if (params && params.target_db_stem) query.set('target_db_stem', params.target_db_stem)
     if (params && params.source) query.set('source', params.source)
     const url = '/biz/pay_records' + (query.toString() ? `?${query.toString()}` : '')
-    return await request(url)
+    return await request(url, { retry: 0, ...options })
   }
 
   const buildGeneralUrl = (path, params = {}) => {
@@ -1045,20 +1474,104 @@ export const useApi = () => {
     )
   }
 
+  const probeFriendAccept = async (data = {}) => {
+    const account = typeof data === 'string'
+      ? data.trim()
+      : String(data?.account || '').trim()
+    return await request('/general/friend-verifications/probe', {
+      method: 'POST',
+      retry: 0,
+      body: account ? { account } : {}
+    })
+  }
+
+  const listContactLabels = async (params = {}) => {
+    const query = new URLSearchParams()
+    if (params && params.account) query.set('account', String(params.account).trim())
+    if (params && params.source) query.set('source', String(params.source).trim())
+    const url = '/general/contact-labels' + (query.toString() ? `?${query.toString()}` : '')
+    return await request(url, {
+      retry: 0,
+      ...(params?.signal ? { signal: params.signal } : {})
+    })
+  }
+
+  const listContactLabelMembers = async (params = {}) => {
+    const labelId = String(params?.labelId ?? params?.label_id ?? '').trim()
+    if (!labelId) throw new Error('缺少联系人标签 ID')
+    const query = new URLSearchParams()
+    if (params && params.account) query.set('account', String(params.account).trim())
+    if (params && params.source) query.set('source', String(params.source).trim())
+    if (params && params.include_hidden != null) query.set('include_hidden', String(!!params.include_hidden))
+    if (params && params.include_official != null) query.set('include_official', String(!!params.include_official))
+    if (params && params.q != null && String(params.q).trim() !== '') query.set('q', String(params.q).trim())
+    if (params && params.chat_type) query.set('chat_type', String(params.chat_type).trim())
+    if (params && params.limit != null) query.set('limit', String(params.limit))
+    if (params && params.offset != null) query.set('offset', String(params.offset))
+    const url = `/general/contact-labels/${encodeURIComponent(labelId)}/members` + (query.toString() ? `?${query.toString()}` : '')
+    return await request(url, {
+      retry: 0,
+      ...(params?.signal ? { signal: params.signal } : {})
+    })
+  }
+
+  const acceptFriendVerification = async (data = {}) => {
+    const body = {
+      account: String(data?.account || '').trim(),
+      request_id: String(data?.request_id || '').trim(),
+      fingerprint: String(data?.fingerprint || '').trim(),
+    }
+    if (data?.operation_id !== undefined && data?.operation_id !== null && String(data.operation_id).trim()) {
+      body.operation_id = String(data.operation_id).trim()
+    }
+    if (typeof data?.remark === 'string') {
+      const trimmedRemark = data.remark.trim()
+      if (trimmedRemark) body.remark = trimmedRemark
+    }
+    if (Array.isArray(data?.labels)) {
+      const seenLabels = new Set()
+      const cleanedLabels = []
+      for (const raw of data.labels) {
+        const label = String(raw ?? '').trim()
+        if (!label || seenLabels.has(label)) continue
+        seenLabels.add(label)
+        cleanedLabels.push(label)
+      }
+      if (cleanedLabels.length > 0) body.labels = cleanedLabels
+    }
+    return await request('/general/friend-verifications/accept', {
+      method: 'POST',
+      retry: 0,
+      body
+    })
+  }
+
   const listMiniPrograms = async (params = {}) => {
-    return await request(buildGeneralUrl('mini-programs', params))
+    return await request(
+      buildGeneralUrl('mini-programs', params),
+      params?.signal ? { signal: params.signal } : {}
+    )
   }
 
   const listFinderRecords = async (params = {}) => {
-    return await request(buildGeneralUrl('finder', params))
+    return await request(
+      buildGeneralUrl('finder', params),
+      params?.signal ? { signal: params.signal } : {}
+    )
   }
 
   const listPaymentRecords = async (params = {}) => {
-    return await request(buildGeneralUrl('payments', params))
+    return await request(
+      buildGeneralUrl('payments', params),
+      params?.signal ? { signal: params.signal } : {}
+    )
   }
 
   const listRevokeRecords = async (params = {}) => {
-    return await request(buildGeneralUrl('revokes', params))
+    return await request(
+      buildGeneralUrl('revokes', params),
+      params?.signal ? { signal: params.signal } : {}
+    )
   }
 
   const listGeneralSearchRecords = async (params = {}) => {
@@ -1067,6 +1580,10 @@ export const useApi = () => {
 
   const listFavorites = async (params = {}) => {
     const query = new URLSearchParams()
+    if (params.target) {
+      query.set('target_local_id', String(params.target.localId))
+      query.set('target_server_id', params.target.serverId)
+    }
     if (params && params.account) query.set('account', params.account)
     if (params && params.q) query.set('q', params.q)
     if (params && params.kind) query.set('kind', params.kind)
@@ -1074,7 +1591,7 @@ export const useApi = () => {
     query.set('source', 'decrypted')
     if (params && params.limit != null) query.set('limit', String(params.limit))
     if (params && params.offset != null) query.set('offset', String(params.offset))
-    return await request('/favorites' + (query.toString() ? `?${query.toString()}` : ''))
+    return await request('/favorites' + (query.toString() ? `?${query.toString()}` : ''), params.signal ? { signal: params.signal, retry: 0 } : {})
   }
 
   const exportRecords = async (payload = {}) => {
@@ -1114,12 +1631,14 @@ export const useApi = () => {
   return {
     pickSystemDirectory,
     detectWechat,
+    discoverWechat,
     detectCurrentAccount,
     decryptDatabase,
     importDecryptedPreview,
     importDecrypted,
     getHealth,
     getSnapshotRefreshStatus,
+    checkSavedDatabaseKey,
     subscribeSnapshotRefresh,
     startSnapshotRefresh,
     stopSnapshotRefresh,
@@ -1136,20 +1655,39 @@ export const useApi = () => {
     sendChatFile,
     getAiSuggestedReply,
     getChatSendStatus,
-    getChatSendMode,
-    setChatSendMode,
+    probeNativeSend,
+    listChatSendOperations,
+    reviewChatSendOperation,
+    listScheduledSends,
+    scheduledCalendar,
+    previewScheduledSend,
+    createScheduledSend,
+    pauseScheduledSend: scheduledAction('pause'),
+    resumeScheduledSend: scheduledAction('resume'),
+    runScheduledSendNow: scheduledAction('run-now'),
+    reviewScheduledSend: scheduledAction('review'),
+    cancelScheduledSend: scheduledAction('cancel'),
+    deleteScheduledSend,
     searchChatMessages,
+    reviewChatMessages,
     getChatSearchIndexStatus,
     buildChatSearchIndex,
     listChatSearchSenders,
     getChatMessagesAround,
+    getGroupPins,
+    listCallHistory,
     getChatMessageDailyCounts,
     getChatMessageAnchor,
     resolveNestedChatHistory,
     resolveAppMsg,
     listSnsTimeline,
+    listSnsCalendar,
+    listSnsInteractions,
     listSnsUsers,
     getSnsSnapshotStatus,
+    getSnsRetention,
+    updateSnsRetention,
+    clearSnsRetention,
     openChatMediaFolder,
     downloadChatEmoji,
     generateChatVideoPreview,
@@ -1172,20 +1710,41 @@ export const useApi = () => {
     cancelVoiceTranscriptionBatch,
     createChatExport,
     getChatExport,
+    chatExportMissing,
     listChatExports,
+    setChatExportConcurrency,
+    setChatExportPaused,
+    chatExportDownloadUrl,
     getChatExportTargets,
     cancelChatExport,
+    listChatExportSchedules,
+    createChatExportSchedule,
+    updateChatExportSchedule,
+    pauseChatExportSchedule,
+    resumeChatExportSchedule,
+    deleteChatExportSchedule,
+    listChatExportScheduleRuns,
+    resolveChatExportScheduleRun,
+    reconcileChatExportSchedule,
     createSnsExport,
     getSnsExport,
     cancelSnsExport,
     listChatContacts,
     getChatContactProfile,
     getChatGroupMembers,
+    previewGroupMembersExport,
+    exportGroupMembers,
+    getChatSessionDetailFast,
+    getChatSessionDetailExtra,
+    contactVcards,
     exportChatContacts,
     createAccountArchiveExport,
     getAccountArchiveExport,
     cancelAccountArchiveExport,
     getWrappedAnnual,
+    getWrappedExclusions,
+    saveWrappedExclusions,
+    getWrappedScopeSessions,
     getWrappedAnnualMeta,
     getWrappedAnnualCard,
     getWrappedAnnualDetail,
@@ -1193,10 +1752,15 @@ export const useApi = () => {
     getImageKey,
     getImageKeyMemory,
     listBizAccounts,
+    searchBizMessages,
     listBizMessages,
     listBizPayRecords,
     listGeneralOverview,
     listFriendVerifications,
+    listContactLabels,
+    listContactLabelMembers,
+    probeFriendAccept,
+    acceptFriendVerification,
     listMiniPrograms,
     listFinderRecords,
     listPaymentRecords,

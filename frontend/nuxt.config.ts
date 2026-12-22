@@ -5,8 +5,25 @@ const frontendHost = String(process.env.NUXT_HOST || '').trim()
 const frontendPort = Number.parseInt(String(process.env.NUXT_PORT || process.env.PORT || '3000').trim(), 10)
 const backendPort = String(process.env.WECHAT_TOOL_PORT || '10392').trim() || '10392'
 const devProxyTarget = `http://127.0.0.1:${backendPort}/api`
+const customBuildDir = String(process.env.NUXT_BUILD_DIR || '').trim()
+const customOutputDir = String(process.env.NUXT_OUTPUT_DIR || '').trim()
+
+// Modern Chromium/Electron and browsers all support WOFF2; omit duplicate FontAwesome TTF fallbacks.
+const stripFontAwesomeTtfPlugin = {
+  name: 'strip-fontawesome-ttf',
+  enforce: 'pre' as const,
+  transform(code: string, id: string) {
+    const normalized = id.split('?')[0].replace(/\\/g, '/')
+    if (!normalized.includes('/@fortawesome/fontawesome-free/css/') || !normalized.endsWith('.css')) {
+      return null
+    }
+    const stripped = code.replace(/,\s*url\([^)]*\.ttf(?:[?#][^)]*)?\)\s*format\(["']truetype["']\)/gi, '')
+    return stripped === code ? null : { code: stripped, map: null }
+  },
+}
 
 export default defineNuxtConfig({
+  ...(customBuildDir ? { buildDir: customBuildDir } : {}),
   compatibilityDate: '2025-07-15',
   devtools: { enabled: false },
   experimental: {
@@ -32,6 +49,7 @@ export default defineNuxtConfig({
   
   // 配置API代理，解决跨域问题
   nitro: {
+    ...(customOutputDir ? { output: { dir: customOutputDir } } : {}),
     devProxy: {
       '/api': {
         // `h3` strips the matched prefix (`/api`) before calling the middleware,
@@ -42,7 +60,34 @@ export default defineNuxtConfig({
     }
   },
   
-  vite: { plugins: [tailwindcss()] },
+  vite: {
+    plugins: [stripFontAwesomeTtfPlugin, tailwindcss()],
+    optimizeDeps: {
+      include: [
+        'three',
+        'three/addons/objects/Reflector.js',
+        'three/addons/postprocessing/EffectComposer.js',
+        'three/addons/postprocessing/OutputPass.js',
+        'three/addons/postprocessing/RenderPass.js',
+        'three/addons/postprocessing/UnrealBloomPass.js',
+        'markdown-it',
+        'vue-stick-to-bottom',
+        '@vueuse/core',
+        'clsx',
+        'tailwind-merge',
+      ],
+    },
+    server: {
+      warmup: {
+        clientFiles: [
+          './components/SettingsDialog.vue',
+          './pages/chat/[[username]].vue',
+          './pages/contacts.vue',
+          './components/search/GlobalSearchDialog.vue',
+        ],
+      },
+    },
+  },
 
   // 应用配置
   css: [

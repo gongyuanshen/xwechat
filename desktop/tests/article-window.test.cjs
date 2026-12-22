@@ -25,6 +25,7 @@ class Window extends EventEmitter {
 function createWindow() {
   const context = {
     BrowserWindow: Window, path, URL,
+    appLock: null, auxiliaryWindows: new Set(),
     __dirname: path.join(__dirname, '../src'),
     app: { isPackaged: false },
     getTitleBarOverlayOptions: () => ({}),

@@ -73,7 +73,7 @@ class PathFixRequest(Request):
                                    f"父目录存在但不包含 'db_storage' 文件夹。\n" \
                                    f"请检查路径是否正确，或确保微信数据已生成。"
                     except PermissionError:
-                        logger.info(f"无法访问父目录，权限不足")
+                        logger.info("无法访问父目录，权限不足")
                         error_msg = f"指定的路径不存在: {path}\n" \
                                    f"无法访问父目录，可能是权限问题。"
                 else:
@@ -82,7 +82,7 @@ class PathFixRequest(Request):
                 logger.info(f"返回路径错误: {error_msg}")
                 return error_msg
             else:
-                logger.info(f"路径存在，使用递归方式检查数据库文件")
+                logger.info("路径存在，使用递归方式检查数据库文件")
                 try:
                     # 使用与自动检测相同的逻辑：递归查找.db文件
                     db_files = []
@@ -104,7 +104,7 @@ class PathFixRequest(Request):
                         error_msg = f"路径存在但没有找到有效的数据库文件: {path}\n" \
                                    f"请确保该目录或其子目录包含微信数据库文件(.db文件)。\n" \
                                    f"注意：key_info.db文件会被自动排除。"
-                        logger.info(f"返回错误: 递归查找未找到有效.db文件")
+                        logger.info("返回错误: 递归查找未找到有效.db文件")
                         return error_msg
                     logger.info(f"路径验证通过，递归找到{len(db_files)}个有效数据库文件")
                 except PermissionError:
@@ -178,7 +178,7 @@ class PathFixRequest(Request):
             # 修复后重新验证路径
             try:
                 json_data = json.loads(fixed_body_str)
-                logger.info(f"修复后解析JSON成功，开始验证路径")
+                logger.info("修复后解析JSON成功，开始验证路径")
                 path_error = self._validate_paths_in_json(json_data)
                 if path_error:
                     logger.info(f"修复后检测到路径错误: {path_error}")
@@ -191,7 +191,7 @@ class PathFixRequest(Request):
                         pass
                     return fixed_bytes
                 else:
-                    logger.info(f"修复后路径验证通过")
+                    logger.info("修复后路径验证通过")
             except json.JSONDecodeError as e:
                 logger.warning(f"修复后JSON仍然解析失败: {e}")
 

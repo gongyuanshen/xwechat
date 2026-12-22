@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..chat_helpers import (
+    REPLY_SYSTEM_TYPES, ReplyTurns,
     _decode_message_content, _extract_xml_attr, _extract_xml_tag_text,
     _iter_message_db_paths, _load_contact_rows, _lookup_resource_md5, _pick_display_name, _quote_ident,
     _resolve_account_dir, _resource_lookup_chat_id, _should_keep_session,
@@ -26,7 +27,10 @@ from .cards.card_04_emoji_universe import (
     _build_local_emoji_url, _extract_packed_emoji_meta, _load_wechat_expression_catalog,
     _extract_unicode_emoji_tokens, _load_wechat_text_emoji_matcher, _normalize_index_text_for_emoji_match,
 )
-from .cards.card_05_keywords_wordcloud import _list_message_tables, _weflow_common_phrase_or_empty
+from .cards.card_05_keywords_wordcloud import _weflow_common_phrase_or_empty
+from .cards._shared import _list_message_tables
+from .exclusions import open_report_index, scoped_report
+from .scope import bind_target_username, parse_custom_date_range, validate_scope_username
 
 
 class WrappedIndexError(RuntimeError):
@@ -136,11 +140,14 @@ def _sticker_matches(conn: sqlite3.Connection, *, account_dir: Path, where: str,
                         conn.execute("INSERT INTO wrapped_emoji_matches(rowid) VALUES(?)", (anchor["rowid"],))
 
 
+@scoped_report
 def build_wrapped_annual_detail(
     *, account: str, year: int, kind: str, value: str, period: str = "all",
     offset: int = 0, limit: int = 40, refresh: bool = False, month: int | None = None,
+    start_date: str | None = None, end_date: str | None = None, username: str | None = None,
 ) -> dict[str, Any]:
     """Return a page of evidence; never replace a pending/failed index with zero counts."""
+    parsed_range = parse_custom_date_range(start_date, end_date)
     if kind not in {"day", "hour", "phrase", "contact", "night", "emoji"}:
         raise WrappedDetailInputError("年度详情类型无效")
     if not 1970 <= year <= 9998 or not 0 <= offset or not 1 <= limit <= 100:
@@ -151,19 +158,30 @@ def build_wrapped_annual_detail(
         raise WrappedDetailInputError("月份必须为 1–12，且仅用于短句或联系人详情")
     if not value or len(value) > 512:
         raise WrappedDetailInputError("年度详情选择值不能为空或超过 512 字")
-    start = datetime(year, 1, 1)
-    end = datetime(year + 1, 1, 1)
-    if month is not None:
-        start = datetime(year, month, 1)
-        end = datetime(year, month + 1, 1) if month < 12 else end
+
+    is_custom_range = parsed_range is not None
+    if parsed_range is not None:
+        start_date_str, end_date_str, range_start, range_end, _ = parsed_range
+        start, end = range_start, range_end
+    else:
+        start_date_str = f"{year:04d}-01-01"
+        end_date_str = f"{year:04d}-12-31"
+        range_start = datetime(year, 1, 1)
+        range_end = datetime(year + 1, 1, 1)
+        start, end = range_start, range_end
+        if month is not None:
+            start = datetime(year, month, 1)
+            end = datetime(year, month + 1, 1) if month < 12 else range_end
+
     if kind == "day":
         try:
-            start = datetime.strptime(value, "%Y-%m-%d")
+            day_dt = datetime.strptime(value, "%Y-%m-%d")
         except ValueError as exc:
             raise WrappedDetailInputError("所选日期格式无效") from exc
-        if start.year != year or start.strftime("%Y-%m-%d") != value:
-            raise WrappedDetailInputError("所选日期不属于年度或格式无效")
-        end = start + timedelta(days=1)
+        if day_dt.strftime("%Y-%m-%d") != value or not (range_start <= day_dt < range_end):
+            raise WrappedDetailInputError("所选日期不属于当前时段或格式无效" if is_custom_range else "所选日期不属于年度或格式无效")
+        start = day_dt
+        end = day_dt + timedelta(days=1)
     if kind == "hour" and (not value.isdecimal() or not 0 <= int(value) < 24):
         raise WrappedDetailInputError("小时必须为 0–23")
     if kind == "phrase" and _weflow_common_phrase_or_empty(value) != value:
@@ -194,11 +212,15 @@ def build_wrapped_annual_detail(
                 raise WrappedDetailInputError("文字表情不能为空")
 
     account_dir = _resolve_account_dir(account)
+    validated_chat = validate_scope_username(account_dir, username)
+    target_username = validated_chat[0] if validated_chat is not None else None
     self_username = resolve_wrapped_self_username(account_dir)
     if not self_username:
         raise WrappedIdentityError(f"年度详情无法确认本人身份：account={account_dir.name}")
     result: dict[str, Any] = {
         "account": account_dir.name, "year": year, "contractVersion": WRAPPED_CONTRACT_VERSION,
+        "startDate": start_date_str, "endDate": end_date_str, "isCustomDateRange": is_custom_range,
+        "username": target_username,
         "kind": kind, "value": value, "period": period, "month": month, "offset": offset, "limit": limit,
         "status": "building", "summary": None, "items": [], "total": None, "hasMore": False,
     }
@@ -211,129 +233,134 @@ def build_wrapped_annual_detail(
     # against the same shard identity tables used by the ordinary-text card.
     source_paths = [path for path in _iter_message_db_paths(account_dir) if not path.name.lower().startswith("biz_message")]
     has_source_identity = False
-    for source_path in source_paths:
-        with closing(sqlite3.connect(source_path.as_uri() + "?mode=ro", uri=True)) as source_conn:
-            if not _list_message_tables(source_conn):
-                continue
-            require_wrapped_self_rowid(source_conn, account_dir, database=source_path.name)
-            has_source_identity = True
+    with bind_target_username(target_username):
+        for source_path in source_paths:
+            with closing(sqlite3.connect(source_path.as_uri() + "?mode=ro", uri=True)) as source_conn:
+                if not _list_message_tables(source_conn):
+                    continue
+                require_wrapped_self_rowid(source_conn, account_dir, database=source_path.name)
+                has_source_identity = True
 
-    path = get_chat_search_index_db_path(account_dir)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
-        conn.row_factory = sqlite3.Row
-        if not has_source_identity and conn.execute("SELECT 1 FROM message_meta LIMIT 1").fetchone() is not None:
-            raise WrappedIdentityError(f"年度详情缺少可验证的本人身份来源：account={account_dir.name}")
-        conn.create_function("wrapped_keep_session", 1, lambda username: _should_keep_session(username, include_official=False), deterministic=True)
-        # The same phrase normalization as the card: full text, never token/substring matching.
-        conn.create_function("wrapped_phrase", 1, _weflow_common_phrase_or_empty, deterministic=True)
-        if emoji_text:
-            emoji_regex, canonical_keys = _load_wechat_text_emoji_matcher()
-            def emoji_occurrences(body: str) -> int:
-                normalized = _normalize_index_text_for_emoji_match(body)
-                bracket_count = sum(canonical_keys[match.group(0)] == emoji_text for match in emoji_regex.finditer(normalized))
-                return bracket_count + _extract_unicode_emoji_tokens(normalized).count(emoji_text)
-            conn.create_function("wrapped_emoji_count", 1, emoji_occurrences, deterministic=True)
-        # Keep timestamp columns bare so both second and millisecond archives
-        # can seek existing B-tree time ranges rather than scanning every year.
-        where = "((m.create_time >= ? AND m.create_time < ?) OR (m.create_time > 1000000000000 AND m.create_time >= ? AND m.create_time < ?)) AND m.db_stem NOT LIKE 'biz_message%'"
-        start_ts, end_ts = int(start.timestamp()), int(end.timestamp())
-        params: list[Any] = [start_ts, end_ts, start_ts * 1000, end_ts * 1000]
-        if kind == "day":
-            where += " AND wrapped_keep_session(m.username)"
-        if kind in {"contact", "night"}:
-            where += " AND m.username = ? AND m.local_type != 10000"
-            params.append(value)
-        if kind == "night":
-            where += f" AND CAST(strftime('%H', {_TS}, 'unixepoch', 'localtime') AS INTEGER) < 6"
-        unknown_sender = conn.execute(
-            f"SELECT m.rowid FROM message_meta m WHERE {where} AND m.local_type != 10000 AND (m.sender_username IS NULL OR m.sender_username = '') LIMIT 1", params,
-        ).fetchone()
-        if unknown_sender:
-            raise WrappedIdentityError(f"年度详情消息缺少发送者身份：account={account_dir.name}, rowid={unknown_sender[0]}")
-        if kind in {"hour", "phrase", "emoji"}:
-            where += " AND m.sender_username = ?"
-            params.append(self_username)
-        if kind == "hour":
-            where += f" AND CAST(strftime('%H', {_TS}, 'unixepoch', 'localtime') AS INTEGER) = ?"
-            params.append(int(value))
-            if period != "all":
-                where += f" AND strftime('%w', {_TS}, 'unixepoch', 'localtime') {'IN' if period == 'weekend' else 'NOT IN'} ('0','6')"
-        source = "message_meta m JOIN message_fts f ON f.rowid=m.rowid"
-        if kind == "phrase" or (kind == "emoji" and emoji_text):
-            invalid = conn.execute(f"SELECT m.rowid FROM {source} WHERE {where} AND json_type(f.payload_json,'$.content') IS NOT 'text' LIMIT 1", params).fetchone()
-            if invalid is not None:
-                raise WrappedIndexError(f"年度详情消息正文损坏：rowid={invalid[0]}")
-        if kind == "phrase":
-            where += " AND m.local_type = 1 AND wrapped_phrase(json_extract(f.payload_json,'$.content')) = ?"
-            params.append(value)
-        if kind == "emoji":
-            if emoji_md5 or expression_ids:
-                where += " AND m.local_type = 47"
-                _sticker_matches(conn, account_dir=account_dir, where=where, params=params, md5=emoji_md5, expression_ids=expression_ids)
-                where += " AND m.rowid IN (SELECT rowid FROM wrapped_emoji_matches)"
-            else:
-                where += " AND m.render_type = 'text' AND wrapped_emoji_count(json_extract(f.payload_json,'$.content')) > 0"
-        count_source = source if kind == "phrase" or (kind == "emoji" and emoji_text) else "message_meta m"
-        # A selected contact has only one username. Avoid GROUP BY here: it
-        # makes SQLite favor a full contact-history scan over the time ranges.
-        grouping = "HAVING COUNT(*) > 0" if kind in {"contact", "night"} else "GROUP BY m.username ORDER BY total DESC,m.username"
-        counts = conn.execute(
-            f"SELECT m.username, COUNT(*) AS total, SUM(m.sender_username=?) AS sent FROM {count_source} WHERE {where} {grouping}", [self_username, *params],
-        ).fetchall()
-        conversations = [{"username": row["username"], "messageCount": int(row["total"]), "sent": int(row["sent"]), "received": int(row["total"] - row["sent"])} for row in counts]
-        contacts = _load_contact_rows(resolve_account_database_dir(account_dir) / "contact.db", [row["username"] for row in counts])
-        for conversation in conversations:
-            conversation["displayName"] = _pick_display_name(contacts.get(conversation["username"]), conversation["username"])
-        total = sum(row["messageCount"] for row in conversations)
-        sent = sum(row["sent"] for row in conversations)
-        summary: dict[str, Any] = {"sent": sent, "received": total - sent, "messageCount": total, "conversationCount": len(conversations)}
-        if kind == "emoji":
+        path = get_chat_search_index_db_path(account_dir)
+        with closing(open_report_index(path)) as conn:
+            conn.row_factory = sqlite3.Row
+            if not has_source_identity and conn.execute("SELECT 1 FROM message_meta LIMIT 1").fetchone() is not None:
+                raise WrappedIdentityError(f"年度详情缺少可验证的本人身份来源：account={account_dir.name}")
+            conn.create_function("wrapped_keep_session", 1, lambda username: _should_keep_session(username, include_official=False), deterministic=True)
+            # The same phrase normalization as the card: full text, never token/substring matching.
+            conn.create_function("wrapped_phrase", 1, _weflow_common_phrase_or_empty, deterministic=True)
             if emoji_text:
-                occurrence_count = conn.execute(f"SELECT SUM(CASE WHEN m.render_type='text' THEN wrapped_emoji_count(json_extract(f.payload_json,'$.content')) ELSE 1 END) FROM {source} WHERE {where}", params).fetchone()[0]
-                summary["occurrenceCount"] = int(occurrence_count) if total else 0
-            else:
-                summary["occurrenceCount"] = total
-        if kind == "day":
-            summary["conversations"] = conversations
-        rows = conn.execute(f"SELECT m.*,f.payload_json FROM {source} WHERE {where} ORDER BY {_ORDER} LIMIT ? OFFSET ?", [*params, limit, offset]).fetchall()
-        items = [_message(row, self_username) for row in rows]
-        for item in items:
-            item["displayName"] = _pick_display_name(contacts.get(item["username"]), item["username"])
-        if emoji_md5:
+                emoji_regex, canonical_keys = _load_wechat_text_emoji_matcher()
+                def emoji_occurrences(body: str) -> int:
+                    normalized = _normalize_index_text_for_emoji_match(body)
+                    bracket_count = sum(canonical_keys[match.group(0)] == emoji_text for match in emoji_regex.finditer(normalized))
+                    return bracket_count + _extract_unicode_emoji_tokens(normalized).count(emoji_text)
+                conn.create_function("wrapped_emoji_count", 1, emoji_occurrences, deterministic=True)
+            # Keep timestamp columns bare so both second and millisecond archives
+            # can seek existing B-tree time ranges rather than scanning every year.
+            where = "((m.create_time >= ? AND m.create_time < ?) OR (m.create_time > 1000000000000 AND m.create_time >= ? AND m.create_time < ?)) AND m.db_stem NOT LIKE 'biz_message%'"
+            start_ts, end_ts = int(start.timestamp()), int(end.timestamp())
+            params: list[Any] = [start_ts, end_ts, start_ts * 1000, end_ts * 1000]
+            if is_custom_range and month is not None:
+                where += f" AND CAST(strftime('%m', {_TS}, 'unixepoch', 'localtime') AS INTEGER) = ?"
+                params.append(int(month))
+            if kind == "day":
+                where += " AND wrapped_keep_session(m.username)"
+            if kind in {"contact", "night"}:
+                where += f" AND m.username = ? AND m.local_type NOT IN {REPLY_SYSTEM_TYPES}"
+                params.append(value)
+            if kind == "night":
+                where += f" AND CAST(strftime('%H', {_TS}, 'unixepoch', 'localtime') AS INTEGER) < 6"
+            unknown_sender = conn.execute(
+                f"SELECT m.rowid FROM message_meta m WHERE {where} AND m.local_type != 10000 AND (m.sender_username IS NULL OR m.sender_username = '') LIMIT 1", params,
+            ).fetchone()
+            if unknown_sender:
+                raise WrappedIdentityError(f"年度详情消息缺少发送者身份：account={account_dir.name}, rowid={unknown_sender[0]}")
+            if kind in {"hour", "phrase", "emoji"}:
+                where += " AND m.sender_username = ?"
+                params.append(self_username)
+            if kind == "hour":
+                where += f" AND CAST(strftime('%H', {_TS}, 'unixepoch', 'localtime') AS INTEGER) = ?"
+                params.append(int(value))
+                if period != "all":
+                    where += f" AND strftime('%w', {_TS}, 'unixepoch', 'localtime') {'IN' if period == 'weekend' else 'NOT IN'} ('0','6')"
+            source = "message_meta m JOIN message_fts f ON f.rowid=m.rowid"
+            if kind == "phrase" or (kind == "emoji" and emoji_text):
+                invalid = conn.execute(f"SELECT m.rowid FROM {source} WHERE {where} AND json_type(f.payload_json,'$.content') IS NOT 'text' LIMIT 1", params).fetchone()
+                if invalid is not None:
+                    raise WrappedIndexError(f"年度详情消息正文损坏：rowid={invalid[0]}")
+            if kind == "phrase":
+                where += " AND m.local_type = 1 AND wrapped_phrase(json_extract(f.payload_json,'$.content')) = ?"
+                params.append(value)
+            if kind == "emoji":
+                if emoji_md5 or expression_ids:
+                    where += " AND m.local_type = 47"
+                    _sticker_matches(conn, account_dir=account_dir, where=where, params=params, md5=emoji_md5, expression_ids=expression_ids)
+                    where += " AND m.rowid IN (SELECT rowid FROM wrapped_emoji_matches)"
+                else:
+                    where += " AND m.render_type = 'text' AND wrapped_emoji_count(json_extract(f.payload_json,'$.content')) > 0"
+            count_source = source if kind == "phrase" or (kind == "emoji" and emoji_text) else "message_meta m"
+            # A selected contact has only one username. Avoid GROUP BY here: it
+            # makes SQLite favor a full contact-history scan over the time ranges.
+            grouping = "HAVING COUNT(*) > 0" if kind in {"contact", "night"} else "GROUP BY m.username ORDER BY total DESC,m.username"
+            counts = conn.execute(
+                f"SELECT m.username, COUNT(*) AS total, SUM(m.sender_username=?) AS sent FROM {count_source} WHERE {where} {grouping}", [self_username, *params],
+            ).fetchall()
+            conversations = [{"username": row["username"], "messageCount": int(row["total"]), "sent": int(row["sent"]), "received": int(row["total"] - row["sent"])} for row in counts]
+            contacts = _load_contact_rows(resolve_account_database_dir(account_dir) / "contact.db", [row["username"] for row in counts])
+            for conversation in conversations:
+                conversation["displayName"] = _pick_display_name(contacts.get(conversation["username"]), conversation["username"])
+            total = sum(row["messageCount"] for row in conversations)
+            sent = sum(row["sent"] for row in conversations)
+            summary: dict[str, Any] = {"sent": sent, "received": total - sent, "messageCount": total, "conversationCount": len(conversations)}
+            if kind == "emoji":
+                if emoji_text:
+                    occurrence_count = conn.execute(f"SELECT SUM(CASE WHEN m.render_type='text' THEN wrapped_emoji_count(json_extract(f.payload_json,'$.content')) ELSE 1 END) FROM {source} WHERE {where}", params).fetchone()[0]
+                    summary["occurrenceCount"] = int(occurrence_count) if total else 0
+                else:
+                    summary["occurrenceCount"] = total
+            if kind == "day":
+                summary["conversations"] = conversations
+            rows = conn.execute(f"SELECT m.*,f.payload_json FROM {source} WHERE {where} ORDER BY {_ORDER} LIMIT ? OFFSET ?", [*params, limit, offset]).fetchall()
+            items = [_message(row, self_username) for row in rows]
             for item in items:
-                item["mediaUrl"] = _build_local_emoji_url(account_name=account_dir.name, md5=emoji_md5, username="", emoji_remote_url="")
-        elif expression_ids:
-            for item in items:
-                if item["renderType"] == "emoji" and len(expression_ids) == 1:
-                    asset = expression_assets.get(next(iter(expression_ids)))
-                    if asset is not None:
-                        item["mediaUrl"] = f"/wxemoji/{asset}"
-        if kind == "contact":
-            gaps: dict[str, list[int]] = {"me": [], "them": []}
-            page_ids = {row["rowid"] for row in rows}
-            pair_rows = []
-            previous = None
-            for row in conn.execute(f"SELECT m.rowid,m.sender_username,{_TS} AS ts FROM message_meta m WHERE {where} ORDER BY {_TS},m.sort_seq,m.local_id,m.db_stem,m.table_name,m.rowid", params):
-                if row["sender_username"] not in {self_username, value}:
-                    raise WrappedIdentityError(f"单聊出现未知发送者：account={account_dir.name}, rowid={row['rowid']}")
-                if previous is not None and previous["sender_username"] != row["sender_username"]:
-                    direction = "me" if row["sender_username"] == self_username else "them"
-                    seconds = int(row["ts"] - previous["ts"])
-                    gaps[direction].append(seconds)
-                    if row["rowid"] in page_ids:
-                        pair_rows.append((direction, seconds, previous["rowid"], row["rowid"]))
-                previous = row
-            summary["reply"] = {direction: _reply_distribution(values) for direction, values in gaps.items()}
-            scope = "月份" if month is not None else "年份"
-            summary["replyRule"] = f"连续同向消息的最后一条 → 反向首条；双方消息均在所选{scope}；按最近秩计算 P50/P90"
-            pair_ids = sorted({rowid for _, _, from_id, to_id in pair_rows for rowid in (from_id, to_id)})
-            messages = {}
-            if pair_ids:
-                for row in conn.execute(f"SELECT m.*,f.payload_json FROM {source} WHERE m.rowid IN ({','.join('?' for _ in pair_ids)})", pair_ids):
-                    messages[row["rowid"]] = _message(row, self_username)
-            result["replyPairs"] = [{"direction": direction, "seconds": seconds, "from": messages[from_id], "to": messages[to_id]} for direction, seconds, from_id, to_id in reversed(pair_rows)]
-            result["pairsTotal"] = sum(len(values) for values in gaps.values())
-            result["pairsScope"] = "repliesWhoseResponseIsOnMessagePage"
-            result["pairsHasMore"] = offset + len(items) < total
-        result.update(status="ok", summary=summary, items=items, total=total, hasMore=offset + len(items) < total)
+                item["displayName"] = _pick_display_name(contacts.get(item["username"]), item["username"])
+            if emoji_md5:
+                for item in items:
+                    item["mediaUrl"] = _build_local_emoji_url(account_name=account_dir.name, md5=emoji_md5, username="", emoji_remote_url="")
+            elif expression_ids:
+                for item in items:
+                    if item["renderType"] == "emoji" and len(expression_ids) == 1:
+                        asset = expression_assets.get(next(iter(expression_ids)))
+                        if asset is not None:
+                            item["mediaUrl"] = f"/wxemoji/{asset}"
+            if kind == "contact":
+                gaps: dict[str, list[int]] = {"me": [], "them": []}
+                page_ids = {row["rowid"] for row in rows}
+                pair_rows = []
+                previous = None
+                turns = ReplyTurns()
+                for row in conn.execute(f"SELECT m.rowid,m.sender_username,{_TS} AS ts FROM message_meta m WHERE {where} ORDER BY {_TS},m.sort_seq,m.local_id,m.db_stem,m.table_name,m.rowid", params):
+                    if row["sender_username"] not in {self_username, value}:
+                        raise WrappedIdentityError(f"单聊出现未知发送者：account={account_dir.name}, rowid={row['rowid']}")
+                    seconds = turns.observe(row["ts"], row["sender_username"] == self_username)
+                    if seconds is not None:
+                        direction = "me" if row["sender_username"] == self_username else "them"
+                        gaps[direction].append(seconds)
+                        if row["rowid"] in page_ids:
+                            pair_rows.append((direction, seconds, previous["rowid"], row["rowid"]))
+                    previous = row
+                summary["reply"] = {direction: _reply_distribution(values) for direction, values in gaps.items()}
+                scope_label = "月份" if month is not None else ("自定义时段" if is_custom_range else "年份")
+                summary["replyRule"] = f"连续同向消息的最后一条 → 反向首条；双方消息均在所选{scope_label}；按最近秩计算 P50/P90"
+                pair_ids = sorted({rowid for _, _, from_id, to_id in pair_rows for rowid in (from_id, to_id)})
+                messages = {}
+                if pair_ids:
+                    for row in conn.execute(f"SELECT m.*,f.payload_json FROM {source} WHERE m.rowid IN ({','.join('?' for _ in pair_ids)})", pair_ids):
+                        messages[row["rowid"]] = _message(row, self_username)
+                result["replyPairs"] = [{"direction": direction, "seconds": seconds, "from": messages[from_id], "to": messages[to_id]} for direction, seconds, from_id, to_id in reversed(pair_rows)]
+                result["pairsTotal"] = sum(len(values) for values in gaps.values())
+                result["pairsScope"] = "repliesWhoseResponseIsOnMessagePage"
+                result["pairsHasMore"] = offset + len(items) < total
+            result.update(status="ok", summary=summary, items=items, total=total, hasMore=offset + len(items) < total)
     return result

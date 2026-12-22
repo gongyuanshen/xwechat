@@ -13,15 +13,30 @@ export const useAiApi = () => {
         headers: { ...options.headers, 'X-WCDA-AI-Trace': trace },
       })
     } catch (error) {
+      const isAborted = Boolean(options.signal?.aborted || error?.name === 'AbortError')
+      const isTimeout = Boolean(
+        !isAborted && (
+          error?.name === 'TimeoutError'
+          || error?.cause?.name === 'TimeoutError'
+          || /timeout|timed out/i.test(String(error?.message || ''))
+        )
+      )
+      if (isAborted) {
+        const aborted = new Error('请求已取消')
+        aborted.name = 'AbortError'
+        aborted.aborted = true
+        throw aborted
+      }
       const detail = error?.data?.detail
-      const result = new Error(typeof detail === 'string' ? detail : 'AI 服务请求失败')
+      const result = new Error(typeof detail === 'string' ? detail : isTimeout ? '本地服务响应超时，请稍后重试' : 'AI 服务请求失败')
       result.status = error?.status || error?.statusCode || error?.response?.status
       result.statusCode = result.status
+      result.timeout = isTimeout
       result.diagnostic_id = error?.data?.diagnostic_id || error?.response?.headers?.get?.('X-WCDA-AI-Diagnostic')
       result.trace_id = trace
       diagnostics.record('request.failed', { origin: 'frontend', trace_id: trace, diagnostic_id: result.diagnostic_id,
         http_status: result.status, duration_ms: Date.now() - started, method: options.method || 'GET',
-        component: path.startsWith('/agent') ? 'agent' : path.startsWith('/local-search') ? 'search' : 'ai', reason_code: result.status ? 'http' : 'network' })
+        component: path.startsWith('/agent') ? 'agent' : path.startsWith('/local-search') ? 'search' : 'ai', reason_code: result.status ? 'http' : isTimeout ? 'timeout' : 'network' })
       throw result
     }
   }

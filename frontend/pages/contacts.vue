@@ -48,12 +48,33 @@
                 </label>
               </div>
               <p class="contacts-filter-hint">分类可多选</p>
+              <div class="contacts-label-toggle-row">
+                <button
+                  type="button"
+                  class="contacts-label-toggle-btn"
+                  :class="{ 'is-active': labelFilterOpen || !!activeLabelFilter?.labelId }"
+                  :aria-expanded="labelFilterOpen"
+                  data-testid="contacts-label-filter-toggle"
+                  @click="toggleLabelFilterBar"
+                >
+                  {{ activeLabelFilter?.labelId ? `标签：${privacyMode ? '已隐藏' : activeLabelFilter.labelName}` : '按微信标签筛选' }}
+                </button>
+              </div>
+              <ContactLabelFilterBar
+                v-if="labelFilterOpen"
+                :account="selectedAccount || ''"
+                :privacy-mode="privacyMode"
+                @filter="onLabelFilterChange"
+                @export-label="onExportContactsByLabel"
+              />
             </div>
 
             <div class="contacts-list" aria-label="联系人列表" @scroll.passive="onContactsScroll">
               <div v-if="loading" class="p-4 text-sm text-gray-500">加载中…</div>
-              <ErrorNotice v-else-if="error" :message="error" class="m-4" />
-              <div v-else-if="contacts.length === 0" class="p-4 text-sm text-gray-500">暂无联系人</div>
+              <ErrorNotice v-else-if="error" :message="error" :class="{ 'privacy-blur': privacyMode }" class="m-4" />
+              <div v-else-if="sortedContacts.length === 0" class="p-4 text-sm text-gray-500">
+                {{ activeLabelFilter?.labelId ? '该标签下暂无匹配联系人' : '暂无联系人' }}
+              </div>
               <div v-else>
                 <div v-for="group in visibleGroupedContacts" :key="group.key">
                   <div class="contact-group-heading">
@@ -64,6 +85,7 @@
                     :key="contact.username"
                     type="button"
                     class="contact-list-item"
+                    :data-search-original="destination.target.value?.username === contact.username && selectedContact?.username === contact.username ? '' : undefined"
                     :class="{ 'is-selected': selectedContact?.username === contact.username }"
                     :aria-pressed="selectedContact?.username === contact.username"
                     :aria-label="`查看${contact.displayName}的资料`"
@@ -117,6 +139,7 @@
               <button type="button" :aria-pressed="activeView === 'profile'" @click="activeView = 'profile'">好友资料</button>
               <button type="button" :aria-pressed="activeView === 'verification'" @click="activeView = 'verification'">好友验证</button>
               <span class="contacts-verification-count" aria-label="好友验证记录数">{{ friendVerificationTotal }}</span>
+              <button type="button" :aria-pressed="activeView === 'changes'" @click="activeView = 'changes'">变更</button>
               <button type="button" :aria-pressed="activeView === 'export'" @click="activeView = 'export'">导出联系人</button>
             </nav>
             <div class="contacts-export-panel contacts-detail-scroll">
@@ -147,7 +170,7 @@
                 </header>
                 <div v-if="profileLoading" class="contact-profile-status" role="status">正在加载联系人资料…</div>
                 <div v-else-if="profileError" class="contact-profile-status">
-                  <ErrorNotice :message="profileError" />
+                  <ErrorNotice :message="profileError" :class="{ 'privacy-blur': privacyMode }" />
                   <button type="button" class="contact-profile-retry" @click="selectContact(selectedContact)">重新加载</button>
                 </div>
                 <div v-else-if="profileFound === false" class="contact-profile-status" role="status">
@@ -172,6 +195,11 @@
                 </div>
                 <div class="flex items-center gap-2">
                   <button
+                    v-if="selectedAccount && !privacyMode"
+                    type="button" class="rounded-md border px-3 py-1.5 text-[13px] hover:bg-green-50 hover:text-green-800"
+                    :aria-expanded="referralsOpen" @click="referralsOpen = !referralsOpen"
+                  >转介绍</button>
+                  <button
                     type="button"
                     class="flex h-8 w-8 items-center justify-center rounded-md border border-[#e5e7eb] bg-white text-[#4b5563] transition hover:border-[#86efac] hover:bg-[#f0fdf4] hover:text-[#047857]"
                     title="导出好友验证"
@@ -186,6 +214,11 @@
                 </div>
               </div>
 
+              <ReferralPanel
+                v-if="referralsOpen && selectedAccount && !privacyMode" :key="selectedAccount"
+                :account="selectedAccount" :owner="resolveAccountSelfUsername(selectedAccount, chatAccounts.accountInfoByName?.[selectedAccount])"
+                @close="referralsOpen = false"
+              />
               <div class="space-y-2.5 px-4 py-3">
                 <div class="relative">
                   <svg class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#9ca3af]" fill="none" stroke="currentColor" viewBox="0 0 16 16" aria-hidden="true">
@@ -221,7 +254,7 @@
                 <div v-else class="space-y-1.5">
                   <article
                     v-for="item in friendVerifications"
-                    :key="`${item.timestamp}-${item.userName}-${item.type}-${item.scene}`"
+                    :key="friendVerificationKey(item)"
                     class="cursor-pointer rounded-md border border-[#eef2f7] bg-white px-3 py-2 transition hover:border-[#dbeafe] hover:bg-[#fbfdff]"
                     title="点击跳转到会话"
                     @click="openChatByUsername(item.userName)"
@@ -242,9 +275,9 @@
                           {{ identityFallback(friendVerificationDisplayName(item), friendVerificationContact(item)?.isGroup) }}
                         </div>
                       </div>
-                      <div class="min-w-0 flex-1" :class="{ 'privacy-blur': privacyMode }">
+                      <div class="min-w-0 flex-1">
                         <div class="flex items-start justify-between gap-3">
-                          <div class="min-w-0 flex-1">
+                          <div class="min-w-0 flex-1" :class="{ 'privacy-blur': privacyMode }">
                             <div class="truncate text-[13px] font-medium text-[#111827]" :title="friendVerificationRawTitle(item)">
                               {{ friendVerificationDisplayName(item) }}
                             </div>
@@ -252,10 +285,198 @@
                               {{ item.content || item.remark || '（无验证内容）' }}
                             </div>
                           </div>
-                          <span class="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium" :class="item.isSender ? 'bg-[#eff6ff] text-[#1d4ed8]' : 'bg-[#f0fdf4] text-[#047857]'">
-                            {{ item.isSender ? '我发起' : '对方发起' }}<span v-if="item.timeText" class="ml-1 font-normal opacity-75">{{ item.timeText }}</span>
-                          </span>
+                          <div class="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                            <span
+                              v-if="friendAcceptBadge(item)"
+                              class="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                              :class="friendAcceptBadge(item).badgeClass"
+                              :data-testid="friendAcceptBadge(item).testId"
+                            >
+                              {{ friendAcceptBadge(item).label }}
+                            </span>
+                            <span class="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium" :class="item.isSender ? 'bg-[#eff6ff] text-[#1d4ed8]' : 'bg-[#f0fdf4] text-[#047857]'">
+                              {{ item.isSender ? '我发起' : '对方发起' }}<span v-if="item.timeText" class="ml-1 font-normal opacity-75">{{ item.timeText }}</span>
+                            </span>
+                            <button
+                              v-if="canAcceptFriendVerification(item)"
+                              type="button"
+                              class="friend-accept-btn shrink-0 rounded-md bg-[#07C160] px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-[#06ad56] disabled:cursor-not-allowed disabled:opacity-50"
+                              :disabled="isFriendAcceptBusy(item)"
+                              :aria-busy="isFriendAcceptLoading(item)"
+                              data-testid="friend-accept-btn"
+                              @click.stop="openFriendAcceptConfirm(item)"
+                            >
+                              {{ isFriendAcceptLoading(item) ? '通过中…' : '通过验证' }}
+                            </button>
+                          </div>
                         </div>
+
+                        <form
+                          v-if="isFriendAcceptConfirming(item)"
+                          class="mt-2 space-y-2.5 rounded-md border border-[#bbf7d0] bg-[#f0fdf4] px-3 py-2.5 text-[12px] text-[#166534]"
+                          role="group"
+                          aria-label="确认通过好友验证"
+                          data-testid="friend-accept-confirm"
+                          @click.stop
+                          @submit.prevent="confirmAcceptFriendVerification(item)"
+                        >
+                          <div class="font-medium">
+                            确认通过「<strong :class="{ 'privacy-blur': privacyMode }">{{ friendVerificationDisplayName(item) }}</strong>」的好友验证申请？
+                          </div>
+
+                          <div class="space-y-1">
+                            <div class="flex items-center justify-between gap-2 text-[11px] text-[#166534]">
+                              <label :for="`friend-accept-remark-${friendVerificationKey(item)}`" class="font-medium">
+                                备注名（选填）
+                              </label>
+                              <span
+                                class="tabular-nums"
+                                :class="friendAcceptRemarkCharCount > FRIEND_ACCEPT_REMARK_MAX_CHARS ? 'font-semibold text-[#b91c1c]' : 'text-[#15803d]/80'"
+                              >
+                                {{ friendAcceptRemarkCharCount }}/{{ FRIEND_ACCEPT_REMARK_MAX_CHARS }}
+                              </span>
+                            </div>
+                            <input
+                              :id="`friend-accept-remark-${friendVerificationKey(item)}`"
+                              v-model="friendAcceptForm.remark"
+                              type="text"
+                              class="w-full rounded border border-[#86efac] bg-white px-2.5 py-1.5 text-[12px] text-[#111827] outline-none transition placeholder:text-[#9ca3af] focus:border-[#07C160] focus:ring-2 focus:ring-[#07C160]/15 disabled:cursor-not-allowed disabled:opacity-60"
+                              :class="{ 'privacy-blur': privacyMode }"
+                              :placeholder="friendVerificationRemarkPlaceholder(item)"
+                              :disabled="isFriendAcceptBusy(item)"
+                              data-testid="friend-accept-remark-input"
+                              @input="clearFriendAcceptValidationError"
+                            />
+                          </div>
+
+                          <div class="space-y-1.5">
+                            <div class="flex items-center justify-between gap-2 text-[11px] text-[#166534]">
+                              <span class="font-medium">好友标签（选填）</span>
+                              <span v-if="friendAcceptForm.labels.length" class="tabular-nums text-[#15803d]/80">
+                                已选 {{ friendAcceptForm.labels.length }}/{{ FRIEND_ACCEPT_MAX_LABELS }}
+                              </span>
+                            </div>
+                            <div
+                              v-if="contactLabelsLoading"
+                              class="rounded border border-[#bbf7d0] bg-white/80 px-2.5 py-1.5 text-[11px] text-[#4b5563]"
+                              role="status"
+                              data-testid="friend-accept-labels-loading"
+                            >
+                              正在加载好友标签…
+                            </div>
+                            <div
+                              v-else-if="contactLabelsError"
+                              class="flex flex-wrap items-center justify-between gap-2 rounded border border-[#fecaca] bg-[#fef2f2] px-2.5 py-1.5 text-[11px] text-[#b91c1c]"
+                              role="alert"
+                              data-testid="friend-accept-labels-error"
+                            >
+                              <span class="min-w-0 flex-1 break-words">{{ contactLabelsError }}</span>
+                              <button
+                                type="button"
+                                class="shrink-0 rounded border border-[#fca5a5] bg-white px-2 py-0.5 text-[11px] font-medium text-[#b91c1c] hover:bg-[#fee2e2]"
+                                data-testid="friend-accept-labels-retry"
+                                @click.stop="loadContactLabels({ force: true })"
+                              >
+                                重新加载
+                              </button>
+                            </div>
+                            <div
+                              v-else-if="contactLabelsLoaded && !contactLabels.length"
+                              class="text-[11px] text-[#4b5563]"
+                              data-testid="friend-accept-labels-empty"
+                            >
+                              当前通讯录暂无已有标签
+                            </div>
+                            <div
+                              v-else-if="contactLabelsLoaded && contactLabels.length"
+                              class="flex flex-wrap gap-1.5"
+                              role="group"
+                              aria-label="选择好友标签"
+                              data-testid="friend-accept-labels-list"
+                            >
+                              <label
+                                v-for="label in contactLabels"
+                                :key="label.id"
+                                class="inline-flex cursor-pointer items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] transition select-none"
+                                :class="[
+                                  friendAcceptForm.labels.includes(label.id)
+                                    ? 'border-[#07C160] bg-[#dcfce7] font-medium text-[#166534]'
+                                    : 'border-[#d1d5db] bg-white text-[#374151] hover:border-[#86efac]',
+                                  isFriendAcceptLabelDisabled(label.id) ? 'cursor-not-allowed opacity-50' : ''
+                                ]"
+                                :data-testid="`friend-accept-label-chip-${label.id}`"
+                              >
+                                <input
+                                  v-model="friendAcceptForm.labels"
+                                  type="checkbox"
+                                  class="h-3 w-3 accent-[#07C160]"
+                                  :value="label.id"
+                                  :disabled="isFriendAcceptBusy(item) || isFriendAcceptLabelDisabled(label.id)"
+                                  :data-testid="`friend-accept-label-checkbox-${label.id}`"
+                                  @change="clearFriendAcceptValidationError"
+                                />
+                                <span :class="{ 'privacy-blur': privacyMode }">{{ label.name }}</span>
+                              </label>
+                            </div>
+                          </div>
+
+                          <p
+                            v-if="friendAcceptForm.validationError"
+                            class="rounded border border-[#fecaca] bg-[#fef2f2] px-2.5 py-1 text-[11px] text-[#b91c1c]"
+                            role="alert"
+                            data-testid="friend-accept-validation-error"
+                          >
+                            {{ friendAcceptForm.validationError }}
+                          </p>
+
+                          <div class="flex items-center justify-end gap-1.5 pt-0.5">
+                            <button
+                              type="button"
+                              class="rounded bg-[#07C160] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#06ad56] disabled:cursor-not-allowed disabled:opacity-50"
+                              :disabled="isFriendAcceptBusy(item)"
+                              data-testid="friend-accept-confirm-btn"
+                              @click.stop="confirmAcceptFriendVerification(item)"
+                            >
+                              确认通过
+                            </button>
+                            <button
+                              type="button"
+                              class="rounded border border-[#d1d5db] bg-white px-2.5 py-1 text-[11px] font-medium text-[#374151] hover:bg-[#f9fafb]"
+                              data-testid="friend-accept-cancel-btn"
+                              @click.stop="cancelFriendAcceptConfirm"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        </form>
+
+                        <p
+                          v-if="friendAcceptFeedback(item)?.kind === 'success'"
+                          class="mt-1.5 rounded border border-[#bbf7d0] bg-[#f0fdf4] px-2.5 py-1 text-[11px] text-[#047857]"
+                          role="status"
+                          :data-testid="friendAcceptFeedback(item).testId"
+                          @click.stop
+                        >
+                          {{ friendAcceptFeedback(item).message }}
+                        </p>
+                        <p
+                          v-else-if="friendAcceptFeedback(item)?.kind === 'needs_review'"
+                          class="mt-1.5 rounded border border-[#fcd34d] bg-[#fffbeb] px-2.5 py-1 text-[11px] text-[#92400e]"
+                          role="status"
+                          data-testid="friend-accept-needs-review"
+                          @click.stop
+                        >
+                          {{ friendAcceptFeedback(item).message }}
+                        </p>
+                        <p
+                          v-else-if="friendAcceptFeedback(item)?.kind === 'error'"
+                          class="mt-1.5 rounded border border-[#fecaca] bg-[#fef2f2] px-2.5 py-1 text-[11px] text-[#b91c1c]"
+                          role="alert"
+                          data-testid="friend-accept-error"
+                          @click.stop
+                        >
+                          {{ friendAcceptFeedback(item).message }}
+                        </p>
                       </div>
                     </div>
                   </article>
@@ -273,7 +494,17 @@
               </div>
             </section>
 
-            <section v-show="activeView === 'export'" class="app-export-embedded" aria-labelledby="contacts-export-title">
+            <section v-show="activeView === 'changes'" data-testid="contact-snapshot-changes-panel" aria-label="通讯录快照变更">
+              <ContactSnapshotChanges
+                v-if="hasVisitedChanges"
+                :account="selectedAccount || ''"
+                :active="activeView === 'changes'"
+                :privacy-mode="privacyMode"
+                @open-profile="openContactProfileFromChanges"
+              />
+            </section>
+
+            <section v-if="hasVisitedExport" v-show="activeView === 'export'" class="app-export-embedded" aria-labelledby="contacts-export-title">
               <div class="app-export-panel contacts-export-title-panel">
                 <header class="app-export-panel__header">
                   <div>
@@ -290,7 +521,7 @@
                     <h4>导出格式</h4>
                     <span>选择结果文件类型</span>
                   </div>
-                  <div class="grid grid-cols-2 gap-2 sm:grid-cols-4" :class="'app-export-format-grid'">
+                  <div class="app-export-format-grid">
                     <label
                       class="app-export-format-option"
                       :class="{ 'is-active': exportFormat === 'html' }"
@@ -320,9 +551,22 @@
                       <span class="app-export-format-option__meta">表格工作簿</span>
                       <span class="app-export-radio-check" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m4 10 4 4 8-8" /></svg></span>
                     </label>
+                    <label class="app-export-format-option" :class="{ 'is-active': exportFormat === 'vcf' }">
+                      <input v-model="exportFormat" type="radio" value="vcf" class="sr-only" />
+                      <span class="app-export-format-option__code">VCF</span>
+                      <span class="app-export-format-option__meta">个人好友名片</span>
+                      <span class="app-export-radio-check" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m4 10 4 4 8-8" /></svg></span>
+                    </label>
                   </div>
                 </div>
 
+                <template v-if="exportFormat === 'vcf'">
+                  <p v-if="privacyMode">请先退出隐私模式再预览名片。</p>
+                  <p v-else-if="!selectedAccount || !contactTypes.friends">请先选择账号并在左侧勾选好友。</p>
+                  <ContactCardSelection v-else-if="activeView === 'export'" :key="selectedAccount"
+                    :account="selectedAccount" :keyword="searchKeyword" :busy="exporting"
+                    @change="cardSelection = $event" @pending="pendingVcfCount = $event" />
+                </template>
                 <div class="app-export-field">
                   <div class="app-export-field__label">
                     <h4>保存目录</h4>
@@ -351,7 +595,8 @@
 
               <footer class="app-export-footer">
                 <div class="app-export-summary">
-                  <span>范围 <strong>{{ selectedContactTypeCount }} 类</strong></span>
+                  <span v-if="exportFormat === 'vcf'">名单 <strong>{{ cardSelection?.selected_usernames.length ?? 0 }} 人</strong><template v-if="!cardSelection && pendingVcfCount > 0">（已勾选 {{ pendingVcfCount }} 人，请先点击「预览已选」）</template></span>
+                  <span v-else>范围 <strong>{{ selectedContactTypeCount }} 类</strong></span>
                   <span class="app-export-summary__separator"></span>
                   <span class="app-export-summary__path" :class="{ 'is-missing': !exportFolder }">{{ exportFolder || '尚未选择目录' }}</span>
                 </div>
@@ -365,7 +610,8 @@
       </div>
     </div>
     <RecordExportDialog
-      :open="friendVerificationExportOpen"
+      v-if="friendVerificationExportOpen && !isSuspended"
+      :open="friendVerificationExportOpen && !isSuspended"
       dataset="friend-verifications"
       title="好友验证"
       :account="selectedAccount || ''"
@@ -377,10 +623,25 @@
 </template>
 
 <script setup>
+import { onActivated, onDeactivated, shallowRef } from 'vue'
 import { storeToRefs } from 'pinia'
-import { createXlsxBlob } from '~/lib/xlsx-export'
+import ContactCardSelection from '~/components/ContactCardSelection.vue'
+import ContactLabelFilterBar from '~/components/ContactLabelFilterBar.vue'
+import ContactSnapshotChanges from '~/components/ContactSnapshotChanges.vue'
+import ReferralPanel from '~/components/ReferralPanel.vue'
+import { useDesktopSuspended } from '~/composables/useDesktopSuspended'
+import { useSearchDestination } from '~/composables/useSearchDestination'
+import { resolveAccountSelfUsername } from '~/lib/account-avatar'
+import { escapeHtml } from '~/lib/chat/formatters'
 import { useChatAccountsStore } from '~/stores/chatAccounts'
 import { usePrivacyStore } from '~/stores/privacy'
+import { isAbortError } from '~/utils/abort'
+import { defineNamedAsyncComponent } from '~/utils/asyncComponent'
+import { extractSendErrorMeta, isExplicitSendRejection } from '~/utils/sendReceipt'
+
+defineOptions({ name: 'ContactsPage' })
+
+const RecordExportDialog = defineNamedAsyncComponent('RecordExportDialog', () => import('~/components/RecordExportDialog.vue'))
 
 useHead({ title: '联系人 - xwechat' })
 
@@ -389,6 +650,8 @@ const apiBase = useApiBase()
 
 const chatAccounts = useChatAccountsStore()
 const { selectedAccount } = storeToRefs(chatAccounts)
+const destination = useSearchDestination('/contacts', selectedAccount)
+const isSuspended = useDesktopSuspended()
 
 const privacyStore = usePrivacyStore()
 const { privacyMode } = storeToRefs(privacyStore)
@@ -406,7 +669,7 @@ const contactTypes = reactive({
   blocked: false,
 })
 
-const contacts = ref([])
+const contacts = shallowRef([])
 const avatarBroken = reactive({})
 const CONTACTS_RENDER_BATCH_SIZE = 80
 const visibleContactLimit = ref(CONTACTS_RENDER_BATCH_SIZE)
@@ -426,6 +689,8 @@ const loading = ref(false)
 const error = ref('')
 
 const exportFormat = ref('json')
+const cardSelection = ref(null)
+const pendingVcfCount = ref(0)
 const includeAvatarLink = ref(true)
 const exportFolder = ref('')
 const exportFolderHandle = ref(null)
@@ -434,7 +699,7 @@ const exportMsg = ref('')
 const exportOk = ref(false)
 
 const friendVerificationKeyword = ref('')
-const friendVerifications = ref([])
+const friendVerifications = shallowRef([])
 const friendVerificationTotal = ref(0)
 const friendVerificationExportOpen = ref(false)
 const friendVerificationExportTypes = [
@@ -445,8 +710,39 @@ const friendVerificationHasMore = ref(false)
 const friendVerificationLoading = ref(false)
 const friendVerificationError = ref('')
 const FRIEND_VERIFICATION_PAGE_SIZE = 20
+const FRIEND_ACCEPT_REMARK_MAX_CHARS = 128
+const FRIEND_ACCEPT_REMARK_MAX_UTF8_BYTES = 512
+const FRIEND_ACCEPT_MAX_LABELS = 20
+const FRIEND_ACCEPT_LABEL_MAX_CHARS = 64
+const FRIEND_ACCEPT_CTRL_CHAR_RE = /[\x00-\x1f\x7f]/
+const friendAcceptStates = reactive({})
+const confirmingRequestId = ref('')
+const acceptingRequestId = ref('')
+let friendAcceptEpoch = 0
+
+const friendAcceptForm = reactive({
+  remark: '',
+  labels: [],
+  validationError: '',
+})
+const contactLabels = ref([])
+const contactLabelsLoading = ref(false)
+const contactLabelsLoaded = ref(false)
+const contactLabelsError = ref('')
+let contactLabelsRequestId = 0
+let contactLabelsController = null
 
 const activeView = ref('profile')
+const hasVisitedChanges = ref(false)
+const hasVisitedExport = ref(false)
+watch(activeView, (view) => {
+  if (view === 'changes') hasVisitedChanges.value = true
+  if (view === 'export') hasVisitedExport.value = true
+}, { immediate: true, flush: 'sync' })
+const labelFilterOpen = ref(false)
+const activeLabelFilter = ref(null)
+const referralsOpen = ref(false)
+watch([activeView, privacyMode], () => { referralsOpen.value = false }, { flush: 'sync' })
 const selectedContact = ref(null)
 const contactProfile = ref(null)
 const profileLoading = ref(false)
@@ -476,6 +772,7 @@ const profileFields = computed(() => {
 const resetContactProfile = () => {
   profileController?.abort()
   profileController = null
+  pendingProfileReloadOnActivate = false
   selectedContact.value = null
   contactProfile.value = null
   profileLoading.value = false
@@ -483,7 +780,8 @@ const resetContactProfile = () => {
   profileFound.value = null
 }
 
-const selectContact = async (contact) => {
+const selectContact = async (contact, original = null) => {
+  if (unmounted || isSuspended.value) return
   profileController?.abort()
   const controller = new AbortController()
   profileController = controller
@@ -499,10 +797,14 @@ const selectContact = async (contact) => {
     const response = await api.getChatContactProfile({
       account,
       username: contact.username,
-      source: 'auto',
+      source: original ? 'decrypted' : 'auto',
       signal: controller.signal,
     })
-    if (profileController !== controller) return
+    if (unmounted || isSuspended.value || profileController !== controller) return
+    if (original) {
+      destination.verify(original, response)
+      if (!response.found) throw new Error('该联系人的资料已不存在。')
+    }
     if (response.account !== account || typeof response.found !== 'boolean'
       || (response.found && response.contact?.username !== contact.username)) {
       throw new Error('联系人资料响应与当前账号或联系人不匹配')
@@ -517,10 +819,16 @@ const selectContact = async (contact) => {
       }
     }
   } catch (e) {
-    if (profileController !== controller) return
+    if (unmounted || isSuspended.value || profileController !== controller || isAbortError(e, controller)) return
+    const statusCode = Number(e?.status || e?.statusCode || e?.response?.status || 0)
+    if (statusCode === 423) {
+      clearContactsPageState()
+      profileError.value = typeof e?.data?.detail === 'string' ? e.data.detail : (e?.message || '应用已锁定，请解锁后重试。')
+      return
+    }
     profileError.value = e?.message || '加载联系人资料失败'
   } finally {
-    if (profileController === controller) profileLoading.value = false
+    if (!unmounted && profileController === controller) profileLoading.value = false
   }
 }
 
@@ -574,16 +882,397 @@ const friendVerificationDisplayName = (item) => {
   return identityDisplayName(friendVerificationContact(item), item?.remark || '未知用户')
 }
 
+const friendVerificationNicknameHint = (item) => {
+  const contact = friendVerificationContact(item)
+  const rawUsername = String(contact.username || item?.userName || '').trim()
+  for (const value of [contact.nickname, contact.displayName, contact.name]) {
+    const text = String(value || '').trim()
+    if (text && text !== rawUsername && !looksLikeRawId(text)) return text
+  }
+  return friendVerificationDisplayName(item)
+}
+
+const friendVerificationRemarkPlaceholder = (item) => {
+  const nickname = friendVerificationNicknameHint(item)
+  return nickname ? `备注名（默认：${nickname}）` : '输入备注名（选填）'
+}
+
+const utf8ByteLength = (text) => {
+  if (typeof TextEncoder === 'function') {
+    return new TextEncoder().encode(text).length
+  }
+  return unescape(encodeURIComponent(text)).length
+}
+
+const friendAcceptRemarkCharCount = computed(() => Array.from(String(friendAcceptForm.remark || '').trim()).length)
+
+const clearFriendAcceptValidationError = () => {
+  if (friendAcceptForm.validationError) friendAcceptForm.validationError = ''
+}
+
+const isFriendAcceptLabelDisabled = (labelId) => {
+  return (
+    friendAcceptForm.labels.length >= FRIEND_ACCEPT_MAX_LABELS
+    && !friendAcceptForm.labels.includes(labelId)
+  )
+}
+
+const resetFriendAcceptForm = () => {
+  friendAcceptForm.remark = ''
+  friendAcceptForm.labels = []
+  friendAcceptForm.validationError = ''
+}
+
+const resetContactLabelsState = () => {
+  contactLabelsRequestId += 1
+  contactLabelsController?.abort()
+  contactLabelsController = null
+  contactLabels.value = []
+  contactLabelsLoading.value = false
+  contactLabelsLoaded.value = false
+  contactLabelsError.value = ''
+}
+
+const loadContactLabels = async (options = {}) => {
+  const currentAccount = String(selectedAccount.value || '').trim()
+  if (!currentAccount) {
+    resetContactLabelsState()
+    return
+  }
+  if (!options.force && (contactLabelsLoaded.value || contactLabelsLoading.value)) return
+
+  contactLabelsController?.abort()
+  const controller = new AbortController()
+  contactLabelsController = controller
+  const requestId = ++contactLabelsRequestId
+  contactLabelsLoading.value = true
+  contactLabelsError.value = ''
+
+  try {
+    if (typeof api.listContactLabels !== 'function') {
+      throw new Error('当前客户端不支持读取好友标签接口')
+    }
+    const resp = await api.listContactLabels({
+      account: currentAccount,
+      source: 'auto',
+      signal: controller.signal,
+    })
+    if (requestId !== contactLabelsRequestId || controller.signal.aborted
+      || String(selectedAccount.value || '').trim() !== currentAccount) return
+
+    if (!resp || typeof resp !== 'object' || !Array.isArray(resp.labels)) {
+      throw new Error('好友标签响应格式无效')
+    }
+    if (resp.account != null && String(resp.account).trim() !== currentAccount) {
+      throw new Error('好友标签响应与当前账号不匹配')
+    }
+
+    const normalized = []
+    const seen = new Set()
+    for (const entry of resp.labels) {
+      if (!entry || typeof entry !== 'object') {
+        throw new Error('好友标签数据包含无效项')
+      }
+      const id = String(entry.id ?? '').trim()
+      const name = String(entry.name ?? '').trim()
+      if (!id || !name) {
+        throw new Error('好友标签数据缺少有效编号或名称')
+      }
+      if (seen.has(id)) continue
+      seen.add(id)
+      const sortOrder = Number(entry.sortOrder ?? 0)
+      normalized.push({
+        id,
+        name,
+        sortOrder: Number.isFinite(sortOrder) ? sortOrder : 0,
+      })
+    }
+    normalized.sort((a, b) => a.sortOrder - b.sortOrder)
+    contactLabels.value = normalized
+    contactLabelsLoaded.value = true
+  } catch (e) {
+    if (requestId !== contactLabelsRequestId || controller.signal.aborted
+      || String(selectedAccount.value || '').trim() !== currentAccount) return
+    contactLabels.value = []
+    contactLabelsLoaded.value = false
+    contactLabelsError.value = e?.message || '加载好友标签失败'
+  } finally {
+    if (requestId === contactLabelsRequestId) {
+      contactLabelsLoading.value = false
+    }
+  }
+}
+
+const validateFriendAcceptInput = ({ remark, labels }) => {
+  const rawRemark = String(remark ?? '')
+  const trimmedRemark = rawRemark.trim()
+  if (FRIEND_ACCEPT_CTRL_CHAR_RE.test(rawRemark)) {
+    return { ok: false, error: '备注名不能包含换行或控制字符' }
+  }
+  if (Array.from(trimmedRemark).length > FRIEND_ACCEPT_REMARK_MAX_CHARS) {
+    return { ok: false, error: `备注名不能超过 ${FRIEND_ACCEPT_REMARK_MAX_CHARS} 个字符` }
+  }
+  if (utf8ByteLength(trimmedRemark) > FRIEND_ACCEPT_REMARK_MAX_UTF8_BYTES) {
+    return { ok: false, error: `备注名超出 ${FRIEND_ACCEPT_REMARK_MAX_UTF8_BYTES} 字节长度限制` }
+  }
+
+  const rawLabels = Array.isArray(labels) ? labels : []
+  const cleanedLabels = []
+  const seen = new Set()
+  for (const rawId of rawLabels) {
+    const id = String(rawId ?? '').trim()
+    if (!id) continue
+    if (id.length > FRIEND_ACCEPT_LABEL_MAX_CHARS || id.includes(',') || FRIEND_ACCEPT_CTRL_CHAR_RE.test(id)) {
+      return { ok: false, error: '所选好友标签包含无效格式' }
+    }
+    if (seen.has(id)) continue
+    seen.add(id)
+    cleanedLabels.push(id)
+  }
+  if (cleanedLabels.length > FRIEND_ACCEPT_MAX_LABELS) {
+    return { ok: false, error: `最多只能选择 ${FRIEND_ACCEPT_MAX_LABELS} 个好友标签` }
+  }
+
+  return { ok: true, remark: trimmedRemark, labels: cleanedLabels }
+}
+
 const friendVerificationRawTitle = (item) => {
   const username = String(item?.userName || '').trim()
   const name = friendVerificationDisplayName(item)
   return username ? `${name} · ${username}` : name
 }
 
+const friendVerificationKey = (item) => {
+  const reqId = String(item?.requestId || '').trim()
+  return reqId || `${item?.timestamp}-${item?.userName}-${item?.type}-${item?.scene}`
+}
+
+const isPendingFriendRequest = (item) => {
+  if (!item || item.isSender) return false
+  if (Number(item.type) !== 37) return false
+  if (item.isPending === false) return false
+  return Boolean(String(item.requestId || '').trim() && String(item.fingerprint || '').trim())
+}
+
+const friendAcceptState = (item) => {
+  const reqId = String(item?.requestId || '').trim()
+  return reqId ? friendAcceptStates[reqId] || null : null
+}
+
+const canAcceptFriendVerification = (item) => {
+  if (!isPendingFriendRequest(item) || !String(item.userName || '').trim()) return false
+  const status = friendAcceptState(item)?.status
+  return !['server_accepted', 'confirmed_contact', 'needs_review'].includes(status)
+}
+
+const isFriendAcceptLoading = (item) => {
+  const reqId = String(item?.requestId || '').trim()
+  return !!reqId && acceptingRequestId.value === reqId
+}
+
+const isFriendAcceptBusy = () => {
+  return !selectedAccount.value || !!acceptingRequestId.value
+}
+
+const isFriendAcceptConfirming = (item) => {
+  const reqId = String(item?.requestId || '').trim()
+  return !!reqId && confirmingRequestId.value === reqId && canAcceptFriendVerification(item)
+}
+
+const friendAcceptBadge = (item) => {
+  const state = friendAcceptState(item)
+  if (state?.status === 'confirmed_contact') {
+    return { label: '已通过', badgeClass: 'bg-[#dcfce7] text-[#166534]', testId: 'friend-accept-badge-confirmed' }
+  }
+  if (state?.status === 'server_accepted') {
+    return { label: '服务端已受理', badgeClass: 'bg-[#ecfdf5] text-[#047857]', testId: 'friend-accept-badge-accepted' }
+  }
+  if (state?.status === 'needs_review') {
+    return { label: '待核对', badgeClass: 'bg-[#fef3c7] text-[#92400e]', testId: 'friend-accept-badge-needs-review' }
+  }
+  if (isPendingFriendRequest(item)) {
+    return { label: '待通过', badgeClass: 'bg-[#fef9c3] text-[#854d0e]', testId: 'friend-accept-badge-pending' }
+  }
+  if (item?.verificationState === 'accepted' || item?.verificationState === 'added') {
+    return { label: '已添加', badgeClass: 'bg-[#f3f4f6] text-[#4b5563]', testId: 'friend-accept-badge-existing' }
+  }
+  if (item?.verificationState === 'expired') {
+    return { label: '已过期', badgeClass: 'bg-[#f3f4f6] text-[#6b7280]', testId: 'friend-accept-badge-expired' }
+  }
+  return null
+}
+
+const friendAcceptFeedback = (item) => {
+  const state = friendAcceptState(item)
+  if (!state) return null
+  if (state.status === 'confirmed_contact') {
+    return {
+      kind: 'success',
+      testId: 'friend-accept-confirmed',
+      message: '已通过好友验证，对方已在通讯录中确认为好友。',
+    }
+  }
+  if (state.status === 'server_accepted') {
+    return {
+      kind: 'success',
+      testId: 'friend-accept-server-accepted',
+      message: '已通过好友验证（服务端已受理），等待微信本地同步联系人。',
+    }
+  }
+  if (state.status === 'needs_review') {
+    const suffix = state.detail ? `：${state.detail}` : ''
+    return {
+      kind: 'needs_review',
+      message: `结果待核对（${state.errorCode || 'WECHAT_FRIEND_OUTCOME_UNKNOWN'}）：请先在微信客户端确认是否已成为好友，系统不会自动重试${suffix}`,
+    }
+  }
+  if (state.status === 'error') {
+    return {
+      kind: 'error',
+      message: state.errorCode ? `${state.errorCode}：${state.message}` : state.message,
+    }
+  }
+  return null
+}
+
+const resetFriendAcceptState = () => {
+  friendAcceptEpoch += 1
+  confirmingRequestId.value = ''
+  acceptingRequestId.value = ''
+  resetFriendAcceptForm()
+  for (const key of Object.keys(friendAcceptStates)) {
+    delete friendAcceptStates[key]
+  }
+}
+
+const openFriendAcceptConfirm = (item) => {
+  if (!canAcceptFriendVerification(item) || isFriendAcceptBusy()) return
+  const reqId = String(item.requestId || '').trim()
+  if (!reqId) return
+  if (confirmingRequestId.value !== reqId) {
+    resetFriendAcceptForm()
+  }
+  confirmingRequestId.value = reqId
+  if (!contactLabelsLoaded.value && !contactLabelsLoading.value) {
+    void loadContactLabels()
+  }
+}
+
+const cancelFriendAcceptConfirm = () => {
+  confirmingRequestId.value = ''
+  resetFriendAcceptForm()
+}
+
+const confirmAcceptFriendVerification = async (item) => {
+  if (!canAcceptFriendVerification(item) || isFriendAcceptBusy()) return
+  const currentAccount = String(selectedAccount.value || '').trim()
+  const reqId = String(item.requestId || '').trim()
+  const username = String(item.userName || '').trim()
+  const fp = String(item.fingerprint || '').trim()
+  if (!currentAccount) return
+
+  const validated = validateFriendAcceptInput({
+    remark: friendAcceptForm.remark,
+    labels: friendAcceptForm.labels,
+  })
+  if (!validated.ok) {
+    friendAcceptForm.validationError = validated.error
+    return
+  }
+
+  const payload = {
+    account: currentAccount,
+    request_id: reqId,
+    fingerprint: fp,
+  }
+  if (validated.remark) payload.remark = validated.remark
+  if (validated.labels.length > 0) payload.labels = validated.labels
+
+  const epoch = friendAcceptEpoch
+  confirmingRequestId.value = ''
+  resetFriendAcceptForm()
+  acceptingRequestId.value = reqId
+  friendAcceptStates[reqId] = { status: 'loading' }
+
+  try {
+    const resp = await api.acceptFriendVerification(payload)
+    if (epoch !== friendAcceptEpoch || String(selectedAccount.value || '').trim() !== currentAccount) return
+
+    const resultState = resp?.state
+    const accepted = resultState === 'confirmed_contact' || resultState === 'server_accepted'
+    if (resp?.request_id !== reqId || resp.username !== username
+        || (resp.account !== undefined && resp.account !== currentAccount)
+        || typeof resp.operation_id !== 'string' || !resp.operation_id.trim()
+        || (resultState !== 'outcome_unknown' && resp.needs_review) || (accepted && resp.error_code)) {
+      throw new Error('好友验证回执与本次申请不一致')
+    }
+    if (accepted) {
+      friendAcceptStates[reqId] = { status: resultState, operationId: resp.operation_id }
+      void loadContacts({ force: true })
+    } else if (resultState === 'outcome_unknown') {
+      friendAcceptStates[reqId] = {
+        status: 'needs_review',
+        errorCode: String(resp?.error_code || 'WECHAT_FRIEND_OUTCOME_UNKNOWN'),
+        detail: String(resp?.detail || ''),
+      }
+    } else if (resultState === 'not_attempted') {
+      friendAcceptStates[reqId] = {
+        status: 'error',
+        errorCode: String(resp?.error_code || 'NOT_ATTEMPTED'),
+        message: String(resp?.detail || '好友通过未执行，请检查微信状态后重试'),
+      }
+    } else {
+      friendAcceptStates[reqId] = {
+        status: 'needs_review',
+        errorCode: 'WECHAT_FRIEND_OUTCOME_UNKNOWN',
+        detail: '后端未返回明确状态，请先在微信客户端确认',
+      }
+    }
+  } catch (e) {
+    if (epoch !== friendAcceptEpoch || String(selectedAccount.value || '').trim() !== currentAccount) return
+    const { code, message, needsReview } = extractSendErrorMeta(e, '通过好友验证失败')
+    if (code === 'WECHAT_FRIEND_OUTCOME_UNKNOWN' || needsReview || !isExplicitSendRejection(e)) {
+      friendAcceptStates[reqId] = {
+        status: 'needs_review',
+        errorCode: code === 'SEND_ERROR' ? 'WECHAT_FRIEND_OUTCOME_UNKNOWN' : code,
+        detail: message,
+      }
+    } else {
+      friendAcceptStates[reqId] = {
+        status: 'error',
+        errorCode: code,
+        message,
+      }
+    }
+  } finally {
+    if (epoch === friendAcceptEpoch && acceptingRequestId.value === reqId) {
+      acceptingRequestId.value = ''
+    }
+  }
+}
+
 const openChatByUsername = (username) => {
   const u = String(username || '').trim()
   if (!u) return
   void navigateTo(`/chat/${encodeURIComponent(u)}`)
+}
+
+const openContactProfileFromChanges = ({ account, item } = {}) => {
+  const currentAccount = String(selectedAccount.value || '').trim()
+  const username = String(item?.username || '').trim()
+  if (!currentAccount || !username || account !== currentAccount || !item?.inCurrentSnapshot) return
+  const existing = contacts.value.find((contact) => contact.username === username)
+  const target = existing || {
+    username,
+    displayName: String(item.displayName || username),
+    nickname: String(item.currentNickname || ''),
+    remark: String(item.currentRemark || ''),
+    alias: String(item.alias || ''),
+    type: String(item.contactType || 'friend'),
+    officialAccountKind: String(item.officialAccountKind || ''),
+    avatar: '',
+  }
+  void selectContact(target)
 }
 
 const contactTypeIconPaths = {
@@ -665,13 +1354,101 @@ const buildContactSortKey = (contact) => {
   return String(contact?.username || '').trim().toLowerCase()
 }
 
-const sortedContacts = computed(() => {
+const toggleLabelFilterBar = () => {
+  labelFilterOpen.value = !labelFilterOpen.value
+  if (!labelFilterOpen.value) {
+    activeLabelFilter.value = null
+  }
+}
+
+const onLabelFilterChange = (payload) => {
+  if (!payload || !payload.labelId || payload.status === 'all') {
+    activeLabelFilter.value = null
+    return
+  }
+  if (payload.status === 'ok') {
+    const usernames = new Set(
+      (Array.isArray(payload.usernames) ? payload.usernames : [])
+        .map((u) => String(u || '').trim())
+        .filter(Boolean),
+    )
+    activeLabelFilter.value = {
+      labelId: String(payload.labelId),
+      labelName: String(payload.labelName || payload.labelId),
+      status: 'ok',
+      usernames,
+    }
+    if (selectedContact.value && !usernames.has(selectedContact.value.username)) {
+      resetContactProfile()
+    }
+    resetVisibleContacts()
+    return
+  }
+  if (payload.status === 'empty_label') {
+    activeLabelFilter.value = {
+      labelId: String(payload.labelId),
+      labelName: String(payload.labelName || payload.labelId),
+      status: 'empty_label',
+      usernames: new Set(),
+    }
+    resetContactProfile()
+    resetVisibleContacts()
+    return
+  }
+  activeLabelFilter.value = {
+    labelId: String(payload.labelId),
+    labelName: String(payload.labelName || payload.labelId),
+    status: String(payload.status || 'loading'),
+    usernames: null,
+  }
+}
+
+const onExportContactsByLabel = (payload) => {
+  const currentAccount = String(selectedAccount.value || '').trim()
+  const targetAccount = String(payload?.account || '').trim()
+  const labelId = String(payload?.labelId || '').trim()
+  if (!currentAccount || !labelId || targetAccount !== currentAccount) return
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(
+        'xwechat:pending-export-label',
+        JSON.stringify({ account: targetAccount, labelId }),
+      )
+    }
+  } catch {}
+  void navigateTo({ path: '/chat', query: { account: targetAccount, exportLabel: labelId } })
+}
+
+const filteredContacts = computed(() => {
   const list = Array.isArray(contacts.value) ? contacts.value : []
+  const filter = activeLabelFilter.value
+  if (!filter || !filter.labelId) return list
+  if (filter.status === 'empty_label') return []
+  if (filter.status === 'ok' && filter.usernames instanceof Set) {
+    return list.filter((contact) => filter.usernames.has(String(contact?.username || '')))
+  }
+  return list
+})
+
+const PURE_LOWER_ALNUM_RE = /^[0-9a-z]*$/
+
+const CONTACT_SORT_COLLATOR = typeof Intl !== 'undefined' && typeof Intl.Collator === 'function'
+  ? new Intl.Collator('zh-CN')
+  : null
+
+const compareContactSortText = (a, b) => (
+  CONTACT_SORT_COLLATOR ? CONTACT_SORT_COLLATOR.compare(a, b) : a.localeCompare(b)
+)
+
+const sortedContacts = computed(() => {
+  const list = filteredContacts.value
   const rows = list.map((contact) => {
+    const sortKey = buildContactSortKey(contact)
     return {
       contact,
       groupKey: normalizeContactGroupKey(contact?.pinyinInitial),
-      sortKey: buildContactSortKey(contact),
+      sortKey,
+      asciiSort: PURE_LOWER_ALNUM_RE.test(sortKey),
       usernameKey: String(contact?.username || '').trim().toLowerCase(),
     }
   })
@@ -680,11 +1457,13 @@ const sortedContacts = computed(() => {
     if (a.groupKey !== b.groupKey) {
       if (a.groupKey === '#') return 1
       if (b.groupKey === '#') return -1
-      return a.groupKey.localeCompare(b.groupKey)
+      return a.groupKey < b.groupKey ? -1 : 1
     }
-    const cmpKey = a.sortKey.localeCompare(b.sortKey)
+    const cmpKey = a.asciiSort && b.asciiSort
+      ? (a.sortKey < b.sortKey ? -1 : (a.sortKey > b.sortKey ? 1 : 0))
+      : compareContactSortText(a.sortKey, b.sortKey)
     if (cmpKey !== 0) return cmpKey
-    return a.usernameKey.localeCompare(b.usernameKey)
+    return a.usernameKey < b.usernameKey ? -1 : (a.usernameKey > b.usernameKey ? 1 : 0)
   })
 
   return rows.map((row) => row.contact)
@@ -813,7 +1592,13 @@ const buildContactsLoadKey = () => JSON.stringify({
   ...buildContactIncludeParams(),
 })
 
+watch([exportFormat, cardSelection, buildContactsLoadKey, privacyMode], () => {
+  exportOk.value = false
+  exportMsg.value = ''
+}, { flush: 'sync' })
+
 const canExport = computed(() => {
+  if (exportFormat.value === 'vcf' && (!cardSelection.value || privacyMode.value || !contactTypes.friends)) return false
   const hasExportTarget = isDesktopExportRuntime()
     ? !!exportFolder.value
     : !!exportFolderHandle.value
@@ -836,13 +1621,6 @@ const escapeCsvCell = (value) => {
   if (/[",\n\r]/.test(text)) return `"${text.replace(/"/g, '""')}"`
   return text
 }
-
-const escapeHtml = (value) => String(value == null ? '' : value)
-  .replace(/&/g, '&amp;')
-  .replace(/</g, '&lt;')
-  .replace(/>/g, '&gt;')
-  .replace(/"/g, '&quot;')
-  .replace(/'/g, '&#39;')
 
 const renderContactHtmlValue = (value) => {
   const text = String(value == null ? '' : value).trim()
@@ -984,7 +1762,7 @@ const exportContentFromBase64 = (value) => {
   return bytes
 }
 
-const writeWebExportFile = async ({ fileName, content, seal = true }) => {
+const writeWebExportFile = async ({ fileName, content, seal = true, assertCurrent }) => {
   if (!exportFolderHandle.value || typeof exportFolderHandle.value.getFileHandle !== 'function') {
     throw new Error('未选择浏览器导出目录')
   }
@@ -998,16 +1776,37 @@ const writeWebExportFile = async ({ fileName, content, seal = true }) => {
         },
       })
     : null
+  if (seal && (sealed?.integrityFormat !== 'xwechat-sha256' || sealed.checksumsFileName !== fileName + '.checksums.json' || !sealed.checksums)) {
+    throw new Error('未收到有效的导出校验文件。')
+  }
+  assertCurrent?.()
   const fileHandle = await exportFolderHandle.value.getFileHandle(fileName, { create: true })
   const writable = await fileHandle.createWritable()
   await writable.write(sealed?.protectedContentBase64 ? exportContentFromBase64(sealed.protectedContentBase64) : content)
   await writable.close()
   if (sealed) {
-    await writeWebExportFile({ fileName: sealed.checksumsFileName, content: sealed.checksums, seal: false })
+    await writeWebExportFile({ fileName: sealed.checksumsFileName, content: sealed.checksums, seal: false, assertCurrent })
   }
 }
 
-const exportContactsInWeb = async () => {
+const exportContactsInWeb = async (selection, assertCurrent) => {
+  if (selection) {
+    const account = selectedAccount.value
+    const result = await api.contactVcards({
+      ...selection,
+      account,
+      source: 'auto',
+      keyword: selection.keyword !== undefined ? String(selection.keyword) : (searchKeyword.value || ''),
+      contact_types: buildContactTypePayload(),
+    })
+    assertCurrent()
+    if (account !== result.account || result.count !== selection.selected_usernames.length || typeof result.content !== 'string' || !result.content) {
+      throw new Error('导出内容与预览名单不一致。')
+    }
+    const fileName = `contacts_${safeExportPart(account)}_${buildExportTimestamp()}_${crypto.randomUUID().slice(0, 8)}.vcf`
+    await writeWebExportFile({ fileName, content: result.content, assertCurrent })
+    return { count: result.count, outputPath: `${exportFolder.value}/${fileName}` }
+  }
   const fmt = String(exportFormat.value || 'json').toLowerCase()
   if (!['html', 'json', 'txt', 'excel', 'csv'].includes(fmt)) {
     throw new Error('不支持的导出格式')
@@ -1077,6 +1876,7 @@ const exportContactsInWeb = async () => {
     })
     await writeWebExportFile({ fileName, content: document })
   } else {
+    const { createXlsxBlob } = await import('~/lib/xlsx-export')
     await writeWebExportFile({
       fileName,
       content: createXlsxBlob({
@@ -1093,17 +1893,71 @@ const exportContactsInWeb = async () => {
   }
 }
 
-const loadAccounts = async () => {
-  await chatAccounts.ensureLoaded({ force: true })
+const loadAccounts = async ({ force = false } = {}) => {
+  await chatAccounts.ensureLoaded({ force: Boolean(force) })
 }
 
 let contactsLoadRequestId = 0
 let contactsLoadInFlightKey = ''
 let contactsLoadInFlightPromise = null
 let lastContactsLoadKey = ''
+let lastLoadedAccount = ''
+let contactsController = null
+let friendVerificationController = null
+let initialized = false
+let pageActive = true
+let pendingReloadOnActivate = false
+let pendingProfileReloadOnActivate = false
+let unmounted = false
+
+const clearContactsPageState = () => {
+  if (keywordTimer) {
+    clearTimeout(keywordTimer)
+    keywordTimer = null
+  }
+  if (friendVerificationKeywordTimer) {
+    clearTimeout(friendVerificationKeywordTimer)
+    friendVerificationKeywordTimer = null
+  }
+  contactsController?.abort()
+  contactsController = null
+  friendVerificationController?.abort()
+  friendVerificationController = null
+  resetContactProfile()
+  contactsLoadRequestId += 1
+  contactsLoadInFlightKey = ''
+  contactsLoadInFlightPromise = null
+  lastContactsLoadKey = ''
+  lastLoadedAccount = ''
+  contacts.value = []
+  resetVisibleContacts()
+  error.value = ''
+  loading.value = false
+  resetCounts()
+  friendVerificationRequestId += 1
+  resetFriendVerifications()
+  friendVerificationLoading.value = false
+  resetFriendAcceptState()
+  resetContactLabelsState()
+  activeLabelFilter.value = null
+  labelFilterOpen.value = false
+  friendVerificationExportOpen.value = false
+  referralsOpen.value = false
+  cardSelection.value = null
+  pendingVcfCount.value = 0
+  exportMsg.value = ''
+  exportOk.value = false
+  for (const key of Object.keys(avatarBroken)) delete avatarBroken[key]
+}
 
 const loadContacts = async (options = {}) => {
+  if (unmounted || isSuspended.value) {
+    if (!unmounted) clearContactsPageState()
+    return
+  }
   if (!selectedAccount.value) {
+    contactsController?.abort()
+    contactsController = null
     contactsLoadRequestId += 1
     contactsLoadInFlightPromise = null
     contactsLoadInFlightKey = ''
@@ -1122,6 +1976,9 @@ const loadContacts = async (options = {}) => {
     return
   }
 
+  contactsController?.abort()
+  const controller = new AbortController()
+  contactsController = controller
   const requestId = ++contactsLoadRequestId
   loading.value = true
   error.value = ''
@@ -1129,18 +1986,23 @@ const loadContacts = async (options = {}) => {
   const promise = (async () => {
     const resp = await api.listChatContacts({
       account: selectedAccount.value,
-      source: 'auto',
+      source: options.original ? 'decrypted' : 'auto',
       keyword: searchKeyword.value || '',
+      refresh: Boolean(options.force),
+      signal: controller.signal,
       ...buildContactIncludeParams(),
     })
-    if (requestId !== contactsLoadRequestId) return
-    contacts.value = Array.isArray(resp?.contacts) ? resp.contacts : []
+    if (unmounted || isSuspended.value || controller.signal.aborted || requestId !== contactsLoadRequestId) return
+    if (options.original) destination.verify(options.original, resp)
+    if (!Array.isArray(resp?.contacts)) throw new Error('联系人列表响应无效。')
+    contacts.value = resp.contacts
     if (selectedContact.value && !contacts.value.some(contact => contact.username === selectedContact.value.username)) {
       resetContactProfile()
     }
     resetVisibleContacts()
     applyCounts(resp?.counts || {})
     lastContactsLoadKey = loadKey
+    lastLoadedAccount = String(selectedAccount.value || '')
   })()
 
   contactsLoadInFlightKey = loadKey
@@ -1149,18 +2011,25 @@ const loadContacts = async (options = {}) => {
   try {
     await promise
   } catch (e) {
-    if (requestId === contactsLoadRequestId) {
+    if (!unmounted && !isSuspended.value && !isAbortError(e, controller) && requestId === contactsLoadRequestId) {
+      const statusCode = Number(e?.status || e?.statusCode || e?.response?.status || 0)
+      if (statusCode === 423) {
+        clearContactsPageState()
+        error.value = typeof e?.data?.detail === 'string' ? e.data.detail : (e?.message || '应用已锁定，请解锁后重试。')
+        return
+      }
       contacts.value = []
       resetVisibleContacts()
       resetCounts()
       error.value = e?.message || '加载联系人失败'
     }
   } finally {
+    if (contactsController === controller) contactsController = null
     if (contactsLoadInFlightPromise === promise) {
       contactsLoadInFlightPromise = null
       contactsLoadInFlightKey = ''
     }
-    if (requestId === contactsLoadRequestId) {
+    if (!unmounted && requestId === contactsLoadRequestId) {
       loading.value = false
     }
   }
@@ -1176,7 +2045,13 @@ const resetFriendVerifications = () => {
 }
 
 const loadFriendVerifications = async (options = {}) => {
+  if (unmounted || isSuspended.value) {
+    if (!unmounted) clearContactsPageState()
+    return
+  }
   if (!selectedAccount.value) {
+    friendVerificationController?.abort()
+    friendVerificationController = null
     friendVerificationRequestId += 1
     resetFriendVerifications()
     friendVerificationLoading.value = false
@@ -1184,6 +2059,9 @@ const loadFriendVerifications = async (options = {}) => {
   }
 
   const append = !!options.append
+  friendVerificationController?.abort()
+  const controller = new AbortController()
+  friendVerificationController = controller
   const requestId = ++friendVerificationRequestId
   friendVerificationLoading.value = true
   friendVerificationError.value = ''
@@ -1194,21 +2072,29 @@ const loadFriendVerifications = async (options = {}) => {
       q: friendVerificationKeyword.value || '',
       limit: FRIEND_VERIFICATION_PAGE_SIZE,
       offset: append ? friendVerifications.value.length : 0,
+      signal: controller.signal,
     })
-    if (requestId !== friendVerificationRequestId) return
+    if (unmounted || isSuspended.value || controller.signal.aborted || requestId !== friendVerificationRequestId) return
     const items = Array.isArray(resp?.items) ? resp.items : []
     friendVerifications.value = append ? [...friendVerifications.value, ...items] : items
     friendVerificationTotal.value = Number(resp?.total || 0)
     friendVerificationHasMore.value = !!resp?.hasMore
   } catch (e) {
-    if (requestId === friendVerificationRequestId) {
+    if (!unmounted && !isSuspended.value && !isAbortError(e, controller) && requestId === friendVerificationRequestId) {
+      const statusCode = Number(e?.status || e?.statusCode || e?.response?.status || 0)
+      if (statusCode === 423) {
+        clearContactsPageState()
+        friendVerificationError.value = typeof e?.data?.detail === 'string' ? e.data.detail : (e?.message || '应用已锁定，请解锁后重试。')
+        return
+      }
       if (!append) friendVerifications.value = []
       friendVerificationTotal.value = append ? friendVerificationTotal.value : 0
       friendVerificationHasMore.value = false
       friendVerificationError.value = e?.message || '加载好友验证记录失败'
     }
   } finally {
-    if (requestId === friendVerificationRequestId) {
+    if (friendVerificationController === controller) friendVerificationController = null
+    if (!unmounted && requestId === friendVerificationRequestId) {
       friendVerificationLoading.value = false
     }
   }
@@ -1220,6 +2106,11 @@ const loadMoreFriendVerifications = () => {
 
 let keywordTimer = null
 watch(() => searchKeyword.value, () => {
+  if (unmounted || isSuspended.value) return
+  if (!pageActive) {
+    pendingReloadOnActivate = true
+    return
+  }
   if (keywordTimer) clearTimeout(keywordTimer)
   keywordTimer = setTimeout(() => {
     void loadContacts()
@@ -1237,11 +2128,21 @@ watch(() => [
   contactTypes.formerFriends,
   contactTypes.blocked,
 ], () => {
+  if (!initialized || unmounted || isSuspended.value) return
+  if (!pageActive) {
+    pendingReloadOnActivate = true
+    return
+  }
   void loadContacts()
 })
 
 let friendVerificationKeywordTimer = null
 watch(() => friendVerificationKeyword.value, () => {
+  if (unmounted || isSuspended.value) return
+  if (!pageActive) {
+    pendingReloadOnActivate = true
+    return
+  }
   if (friendVerificationKeywordTimer) clearTimeout(friendVerificationKeywordTimer)
   friendVerificationKeywordTimer = setTimeout(() => {
     void loadFriendVerifications()
@@ -1249,21 +2150,41 @@ watch(() => friendVerificationKeyword.value, () => {
 })
 
 watch(() => selectedAccount.value, () => {
-  resetContactProfile()
-  contactsLoadRequestId += 1
-  contactsLoadInFlightKey = ''
-  contactsLoadInFlightPromise = null
-  lastContactsLoadKey = ''
-  contacts.value = []
-  error.value = ''
-  loading.value = false
-  resetCounts()
-  friendVerificationRequestId += 1
-  resetFriendVerifications()
-  friendVerificationExportOpen.value = false
-  exportMsg.value = ''
-  exportOk.value = false
+  if (!initialized) return
+  clearContactsPageState()
+  if (unmounted || isSuspended.value) return
+  if (!pageActive) {
+    pendingReloadOnActivate = true
+    return
+  }
   void loadFriendVerifications()
+}, { flush: 'sync' })
+
+watch(isSuspended, (suspended, prevSuspended) => {
+  if (suspended) {
+    clearContactsPageState()
+    if (!pageActive) pendingReloadOnActivate = true
+    return
+  }
+  if (prevSuspended && !suspended && initialized && !unmounted) {
+    clearContactsPageState()
+    if (!pageActive) {
+      pendingReloadOnActivate = true
+      return
+    }
+    void (async () => {
+      const hadAccount = Boolean(selectedAccount.value)
+      if (!hadAccount) {
+        await loadAccounts({ force: true })
+        if (unmounted || !pageActive || isSuspended.value) return
+      }
+      if (!selectedAccount.value) return
+      void loadContacts({ force: hadAccount })
+      if (hadAccount) {
+        void loadFriendVerifications()
+      }
+    })()
+  }
 }, { flush: 'sync' })
 
 const chooseExportFolder = async () => {
@@ -1308,6 +2229,7 @@ const clearExportFolderSelection = () => {
 }
 
 const startExport = async () => {
+  if (unmounted || isSuspended.value) return
   exportMsg.value = ''
   exportOk.value = false
 
@@ -1316,42 +2238,184 @@ const startExport = async () => {
     return
   }
 
+  const selection = cardSelection.value
+  const folder = exportFolderHandle.value
+  const format = exportFormat.value
+  const account = selectedAccount.value
+  const assertCurrent = () => {
+    if (unmounted || isSuspended.value) throw new Error('应用已锁定，导出已中止。')
+    if (account !== selectedAccount.value || format !== exportFormat.value || folder !== exportFolderHandle.value ||
+        selection !== cardSelection.value) throw new Error('账号、名单或保存目录已变化，请重新确认。')
+  }
   exporting.value = true
   try {
     const desktopRuntime = isDesktopExportRuntime()
     if (!desktopRuntime) {
       await ensureWebExportWritePermission()
     }
+    assertCurrent()
     const resp = desktopRuntime
       ? await api.exportChatContacts({
+          ...selection,
           account: selectedAccount.value,
           source: 'auto',
           output_dir: exportFolder.value,
           format: exportFormat.value,
           include_avatar_link: includeAvatarLink.value,
-          keyword: searchKeyword.value || '',
+          keyword: format === 'vcf' && selection?.keyword !== undefined ? String(selection.keyword) : (searchKeyword.value || ''),
           contact_types: buildContactTypePayload()
         })
-      : await exportContactsInWeb()
+      : await exportContactsInWeb(selection, assertCurrent)
+    assertCurrent()
+    if (selection && (resp?.count !== selection.selected_usernames.length || !resp.outputPath ||
+        (desktopRuntime && (resp.account !== account || resp.status !== 'success')))) {
+      throw new Error('导出结果未确认，请检查保存目录。')
+    }
     exportOk.value = true
     exportMsg.value = `导出成功：${resp?.outputPath || ''}\n共 ${Number(resp?.count || 0)} 个联系人`
   } catch (e) {
     exportOk.value = false
-    exportMsg.value = e?.message || '导出失败'
+    if (!unmounted && !isSuspended.value && account === selectedAccount.value && selection === cardSelection.value) {
+      exportMsg.value = isAbortError(e) ? '已取消导出' : e?.message || '导出失败'
+    }
   } finally {
-    exporting.value = false
+    if (!unmounted) exporting.value = false
+  }
+}
+
+const loadContactsAndFocusDestination = async (original) => {
+  await loadContacts({ original })
+  if (unmounted || !pageActive || isSuspended.value) return
+  if (original && original === destination.target.value && !error.value) {
+    const index = sortedContacts.value.findIndex(contact => contact.username === original.username)
+    if (index < 0) error.value = '该联系人已不在当前账号的好友列表中。'
+    else {
+      visibleContactLimit.value = Math.max(visibleContactLimit.value, index + 1)
+      await selectContact(sortedContacts.value[index], original)
+      if (unmounted || !pageActive || isSuspended.value) return
+      if (!profileError.value && selectedContact.value?.username === original.username) {
+        try { await destination.focus(original) }
+        catch (cause) { if (!unmounted && !isSuspended.value) profileError.value = cause.message }
+      }
+    }
   }
 }
 
 onMounted(async () => {
   privacyStore.init()
+  const original = destination.target.value
   await loadAccounts()
-  await loadContacts()
+  if (unmounted) return
+  initialized = true
+  if (isSuspended.value) {
+    clearContactsPageState()
+    return
+  }
+  if (!pageActive) {
+    pendingReloadOnActivate = true
+    return
+  }
+  if (original && destination.target.value !== original) return
+  await loadContactsAndFocusDestination(original)
+  if (unmounted || !pageActive || isSuspended.value) return
   await loadFriendVerifications()
 })
 
+onActivated(() => {
+  if (unmounted) return
+  pageActive = true
+  if (!initialized) return
+  if (isSuspended.value) {
+    clearContactsPageState()
+    pendingReloadOnActivate = true
+    return
+  }
+  const original = destination.target.value
+  const currentAccount = String(selectedAccount.value || '')
+  const accountChanged = currentAccount !== lastLoadedAccount
+  if (original) {
+    pendingReloadOnActivate = false
+    void (async () => {
+      if (!selectedAccount.value) {
+        await loadAccounts()
+        if (unmounted || !pageActive || isSuspended.value) return
+      }
+      if (destination.target.value !== original) return
+      await loadContactsAndFocusDestination(original)
+      if (unmounted || !pageActive || isSuspended.value) return
+      if (accountChanged || !friendVerifications.value.length) {
+        await loadFriendVerifications()
+      }
+    })()
+    return
+  }
+  if (pendingReloadOnActivate || accountChanged) {
+    pendingReloadOnActivate = false
+    const shouldReloadProfile = !accountChanged && pendingProfileReloadOnActivate
+    pendingProfileReloadOnActivate = false
+    void (async () => {
+      if (!selectedAccount.value) {
+        await loadAccounts({ force: true })
+        if (unmounted || !pageActive || isSuspended.value) return
+      }
+      if (!selectedAccount.value) return
+      await loadContacts({ force: true })
+      if (unmounted || !pageActive || isSuspended.value) return
+      if (shouldReloadProfile && selectedContact.value && !contactProfile.value) {
+        void selectContact(selectedContact.value)
+      }
+      await loadFriendVerifications()
+    })()
+    return
+  }
+  if (pendingProfileReloadOnActivate) {
+    pendingProfileReloadOnActivate = false
+    if (selectedContact.value && !contactProfile.value) {
+      void selectContact(selectedContact.value)
+    }
+  }
+})
+
+onDeactivated(() => {
+  pageActive = false
+  if (keywordTimer || friendVerificationKeywordTimer || contactsController || friendVerificationController) {
+    pendingReloadOnActivate = true
+  }
+  if (profileController) {
+    pendingProfileReloadOnActivate = true
+  }
+  if (keywordTimer) {
+    clearTimeout(keywordTimer)
+    keywordTimer = null
+  }
+  if (friendVerificationKeywordTimer) {
+    clearTimeout(friendVerificationKeywordTimer)
+    friendVerificationKeywordTimer = null
+  }
+  contactsController?.abort()
+  contactsController = null
+  friendVerificationController?.abort()
+  friendVerificationController = null
+  profileController?.abort()
+  profileController = null
+  profileLoading.value = false
+  contactLabelsController?.abort()
+  contactLabelsController = null
+  friendVerificationExportOpen.value = false
+  referralsOpen.value = false
+  labelFilterOpen.value = false
+})
+
 onUnmounted(() => {
+  unmounted = true
+  pageActive = false
+  contactsController?.abort()
+  contactsController = null
+  friendVerificationController?.abort()
+  friendVerificationController = null
   resetContactProfile()
+  resetFriendAcceptState()
+  resetContactLabelsState()
   contactsLoadRequestId += 1
   friendVerificationRequestId += 1
   clearTimeout(keywordTimer)
@@ -1360,6 +2424,7 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.contacts-page { container: contacts / inline-size; }
 .contacts-workspace {
   display: grid;
   grid-template-columns: clamp(300px, 29vw, 370px) minmax(0, 1fr);
@@ -1415,6 +2480,24 @@ onUnmounted(() => {
 }
 
 .contacts-filter-hint { margin-top: 8px; }
+.contacts-label-toggle-row { margin-top: 8px; }
+.contacts-label-toggle-btn {
+  width: 100%;
+  border: 1px solid var(--app-border);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  text-align: left;
+  color: var(--app-text-secondary);
+  background: var(--app-surface-bg);
+  cursor: pointer;
+}
+.contacts-label-toggle-btn:hover,
+.contacts-label-toggle-btn.is-active {
+  border-color: var(--chat-accent);
+  color: var(--chat-accent);
+  background: var(--session-list-item-selected);
+}
 .contacts-directory-hint { padding: 12px 0 0; text-align: center; }
 .contacts-list { flex: 1; min-height: 0; overflow-y: auto; }
 .contacts-list,
@@ -1441,6 +2524,8 @@ onUnmounted(() => {
   border-radius: 10px;
   text-align: left;
   cursor: pointer;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 84px;
 }
 
 .contact-list-item:hover { background: var(--session-list-item-hover); }
@@ -1605,6 +2690,10 @@ onUnmounted(() => {
   margin-bottom: 0;
 }
 
+.contacts-export-controls .app-export-format-grid {
+  grid-template-columns: repeat(auto-fit, minmax(108px, 1fr));
+}
+
 .contacts-export-controls {
   display: grid;
   gap: 16px;
@@ -1642,7 +2731,7 @@ onUnmounted(() => {
   background: var(--session-list-item-selected-hover);
 }
 
-@media (max-width: 1050px) {
+@container contacts (max-width: 982px) {
   .contacts-workspace { gap: 16px; padding: 12px 16px; grid-template-columns: 300px minmax(0, 1fr); }
   .contacts-directory { padding-right: 14px; }
   .contact-profile-header { gap: 16px; margin: 0 20px; padding: 24px 0; }
@@ -1652,7 +2741,7 @@ onUnmounted(() => {
   .contacts-view-switcher > button { padding-left: 12px; padding-right: 12px; }
 }
 
-@media (max-width: 800px) {
+@container contacts (max-width: 732px) {
   .contacts-workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(260px, 42%) minmax(0, 1fr); gap: 12px; }
   .contacts-directory { border-right: 0; border-bottom: 1px solid var(--app-border); padding: 0; }
   .contacts-directory-heading { min-height: 30px; margin-bottom: 8px; }
@@ -1665,7 +2754,7 @@ onUnmounted(() => {
   .contact-profile-empty { min-height: 240px; }
 }
 
-@media (max-width: 480px) {
+@container contacts (max-width: 412px) {
   .contacts-workspace { padding: 8px; }
   .contacts-filters > div { gap: 4px; }
   .contact-type-filter-card { gap: 2px; }

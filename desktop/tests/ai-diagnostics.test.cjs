@@ -28,10 +28,14 @@ test('通知显示、点击、显示失败与 ACK 失败分别记录且不含正
   await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
   const service = createAiNotifications({ Notification, getPort: () => server.address().port, dataDir:root, navigate() {}, diagnostics:{ record:(event,metadata) => diagnostics.push({event,metadata}) } });
   try {
-    service.dispatch({ id:1, kind:'notification', body:{ title:'SECRET_TITLE', body:'SECRET_BODY', target:{ account:'a', task_id:'a'.repeat(32) } } });
+    const event = { id:1, kind:'notification', account:'a', unique_key:'diagnostic-fixture',
+      body:{ title:'SECRET_TITLE', body:'SECRET_BODY', target:{ account:'a', task_id:'a'.repeat(32) } } };
+    service.dispatch(event);
     assert.equal(diagnostics[0].event,'notification.requested');
     assert.ok(!diagnostics.some(x => x.event==='notification.shown'));
-    shown[0].emit('show'); shown[0].emit('failed','SECRET_ERROR'); shown[0].emit('click');
+    shown[0].emit('show'); shown[0].emit('click');
+    service.dispatch({ ...event, id: 2, unique_key: 'diagnostic-fixture-second' });
+    shown[1].emit('failed','SECRET_ERROR');
     for (let i=0;i<50 && !diagnostics.some(x=>x.event==='notification.ack_failed');i++) await new Promise(resolve=>setTimeout(resolve,10));
     for (const event of ['notification.shown','notification.failed','notification.clicked','notification.ack_failed']) assert.ok(diagnostics.some(x=>x.event===event),event);
     assert.ok(!JSON.stringify(diagnostics).includes('SECRET'));

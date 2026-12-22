@@ -1,12 +1,12 @@
 <template>
   <div class="detection-result-page theme-scope theme-page relative min-h-screen overflow-hidden px-3 py-4 text-[#000000e6] sm:px-5 sm:py-5">
     <div class="pointer-events-none absolute inset-0 bg-grid-pattern opacity-5"></div>
-    <div class="pointer-events-none absolute left-20 top-20 h-72 w-72 rounded-full bg-[#07C160] opacity-5 blur-3xl"></div>
-    <div class="pointer-events-none absolute right-20 top-40 h-96 w-96 rounded-full bg-[#10AEEF] opacity-5 blur-3xl"></div>
-    <div class="pointer-events-none absolute -bottom-8 left-40 h-80 w-80 rounded-full bg-[#91D300] opacity-5 blur-3xl"></div>
+    <div class="pointer-events-none absolute left-10 top-10 h-96 w-96 rounded-full" style="background: radial-gradient(circle, rgba(7, 193, 96, 0.08) 0%, transparent 70%);"></div>
+    <div class="pointer-events-none absolute right-10 top-28 h-[28rem] w-[28rem] rounded-full" style="background: radial-gradient(circle, rgba(16, 174, 239, 0.08) 0%, transparent 70%);"></div>
+    <div class="pointer-events-none absolute -bottom-16 left-28 h-[24rem] w-[24rem] rounded-full" style="background: radial-gradient(circle, rgba(145, 211, 0, 0.08) 0%, transparent 70%);"></div>
 
     <main class="relative z-10 mx-auto w-full max-w-6xl">
-      <div class="mb-3 flex flex-col gap-3 rounded-lg border border-[#DDEBE0] bg-[#F4FAF6]/82 p-4 backdrop-blur sm:p-5 lg:flex-row lg:items-start lg:justify-between">
+      <div class="mb-3 flex flex-col gap-3 rounded-lg border border-[#DDEBE0] bg-[#F4FAF6]/94 p-4 sm:p-5 lg:flex-row lg:items-start lg:justify-between">
         <div class="min-w-0">
           <p class="text-[12px] font-medium tracking-[0.16em] text-[#07C160]">本地检测</p>
           <h1 class="mt-1.5 text-[30px] font-semibold leading-tight tracking-[-0.04em] text-[#000000e6] sm:text-[38px]">
@@ -29,7 +29,7 @@
       </div>
 
       <div v-if="loading" class="flex min-h-[48vh] items-center justify-center">
-        <div class="w-full max-w-3xl rounded-lg border border-[#DDF4E7] bg-[#F7FDF9]/76 p-4 backdrop-blur sm:p-5">
+        <div class="w-full max-w-3xl rounded-lg border border-[#DDF4E7] bg-[#F7FDF9]/92 p-4 sm:p-5">
           <div class="flex flex-col gap-4">
             <div class="flex items-start justify-between gap-3">
               <div class="min-w-0">
@@ -99,21 +99,21 @@
             data-testid="detection-summary"
             class="grid grid-cols-1 gap-2.5 sm:grid-cols-3 lg:grid-cols-2"
           >
-            <div class="min-w-0 rounded-lg border border-[#CFEEDB] bg-[#EFFAF3]/82 p-3 backdrop-blur lg:col-span-2">
+            <div class="min-w-0 rounded-lg border border-[#CFEEDB] bg-[#EFFAF3]/94 p-3 lg:col-span-2">
               <p class="whitespace-nowrap text-[12px] font-medium text-[#5F6F66]">微信版本</p>
               <p data-testid="wechat-version-value" class="mt-1.5 break-all text-[22px] font-semibold text-[#000000e6]">{{ detectionResult.data?.wechat_version || '未知' }}</p>
             </div>
-            <div class="min-w-0 rounded-lg border border-[#DDEBE0] bg-[#F4FAF6]/82 p-3 backdrop-blur">
+            <div class="min-w-0 rounded-lg border border-[#DDEBE0] bg-[#F4FAF6]/94 p-3">
               <p class="whitespace-nowrap text-[12px] font-medium text-[#5F6F66]">检测账号</p>
               <p class="mt-1.5 text-[22px] font-semibold tabular-nums text-[#000000e6]">{{ detectionResult.data?.total_accounts || 0 }} 个</p>
             </div>
-            <div class="min-w-0 rounded-lg border border-[#CFEEDB] bg-[#F1FAF4]/82 p-3 backdrop-blur">
+            <div class="min-w-0 rounded-lg border border-[#CFEEDB] bg-[#F1FAF4]/94 p-3">
               <p class="whitespace-nowrap text-[12px] font-medium text-[#5F6F66]">数据库文件</p>
               <p class="mt-1.5 text-[22px] font-semibold tabular-nums text-[#000000e6]">{{ detectionResult.data?.total_databases || 0 }} 个</p>
             </div>
           </div>
 
-          <div class="rounded-lg border border-[#DDEBE0] bg-[#F4FAF6]/82 p-4 backdrop-blur sm:p-5">
+          <div class="rounded-lg border border-[#DDEBE0] bg-[#F4FAF6]/94 p-4 sm:p-5">
             <div class="flex items-center justify-between gap-2.5">
               <div>
                 <div class="text-[15px] font-medium text-[#000000e6]">手动补充路径</div>
@@ -143,7 +143,7 @@
             </button>
           </div>
 
-          <div class="rounded-lg border border-[#DDEBE0] bg-[#F4FAF6]/82 p-4 backdrop-blur sm:p-5">
+          <div class="rounded-lg border border-[#DDEBE0] bg-[#F4FAF6]/94 p-4 sm:p-5">
             <label for="wechatInstallPath" class="block text-[15px] font-medium text-[#000000e6]">
               微信安装目录
             </label>
@@ -169,7 +169,7 @@
           </div>
         </aside>
 
-        <div class="min-w-0 rounded-lg border border-[#DDEBE0] bg-[#F4FAF6]/82 p-4 backdrop-blur sm:p-5">
+        <div class="min-w-0 rounded-lg border border-[#DDEBE0] bg-[#F4FAF6]/94 p-4 sm:p-5">
           <div v-if="detectionResult?.error" class="flex min-h-[340px] flex-col justify-between gap-4">
             <div>
               <div class="flex items-center gap-2 text-[13px] font-medium text-[#D64A4A]">
@@ -300,6 +300,7 @@
 
 
 <script setup>
+import { appPrompt } from '~/composables/useAppDialog'
 import {computed, onMounted, ref} from 'vue'
 import {useApi} from '~/composables/useApi'
 import {withErrorLogGuidance} from '~/composables/useErrorNotice'
@@ -412,7 +413,7 @@ const pickDataDirectory = async () => {
       path = res.path
     } catch (e) {
       console.error('通过API唤起系统目录选择器失败:', e)
-      path = window.prompt(withErrorLogGuidance('无法直接唤起窗口，请输入微信数据目录的绝对路径:'))
+      path = await appPrompt(withErrorLogGuidance('无法直接唤起窗口，请输入微信数据目录的绝对路径:'), '', { title: '输入目录路径' })
       if (!path) return
     }
   }
@@ -455,7 +456,7 @@ const performPickWechatInstallDirectory = async () => {
         path = res.path
       } catch (e) {
         console.error('通过API唤起微信安装目录选择器失败:', e)
-        path = window.prompt(withErrorLogGuidance('无法直接唤起窗口，请输入微信安装目录或 Weixin.exe / WeChat.exe 的绝对路径:'))
+        path = await appPrompt(withErrorLogGuidance('无法直接唤起窗口，请输入微信安装目录或 Weixin.exe / WeChat.exe 的绝对路径:'), '', { title: '输入安装路径' })
         if (!path) return
       }
     }

@@ -12,8 +12,12 @@ from .account_identity import canonical_account_name, is_internal_account_direct
 from .account_source_policy import source_metadata_is_imported_snapshot
 from .app_paths import get_output_databases_dir
 from .key_store import get_account_keys_from_store, load_account_keys_store, normalize_key_store_path
+from .logging_config import get_logger
+from .runtime_caches import notify_active_account
+
+logger = get_logger(__name__)
 from .sqlite_diagnostics import is_usable_sqlite_db
-from .snapshot_registry import resolve_account_database_dir
+from .snapshot_registry import resolve_account_database_dir, snapshot_read_scope
 
 
 # Source aliases append a four-character discriminator to the wxid.  Wxids
@@ -70,8 +74,9 @@ def _is_valid_decrypted_sqlite(path: Path) -> bool:
 
 
 def _has_decrypted_chat_dbs(account_dir: Path) -> bool:
-    database_dir = resolve_account_database_dir(account_dir)
-    return _is_valid_decrypted_sqlite(database_dir / "session.db") and _is_valid_decrypted_sqlite(database_dir / "contact.db")
+    with snapshot_read_scope():
+        database_dir = resolve_account_database_dir(account_dir)
+        return _is_valid_decrypted_sqlite(database_dir / "session.db") and _is_valid_decrypted_sqlite(database_dir / "contact.db")
 
 
 def _load_source_json(account_dir: Path) -> dict[str, Any]:
@@ -126,9 +131,19 @@ def _key_state_from_media_keys_file(account_dir: Path) -> dict[str, Any]:
         }
 
     try:
+        from .credential_vault import CredentialVaultError, unseal_media_keys_dict
+
         data = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             data = {}
+        else:
+            data = unseal_media_keys_dict(
+                Path(account_dir).name,
+                data,
+                output_dir=Path(account_dir).parent.parent,
+            )
+    except CredentialVaultError:
+        raise
     except Exception:
         data = {}
 
@@ -175,9 +190,9 @@ def _maybe_write_source_info(account_dir: Path, source_info: dict[str, Any]) -> 
         merged = _merge_source_info(existing, payload, fallback_wins=True)
         if merged != existing:
             p.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:
+    except OSError as exc:
         # Source persistence is an optimization for existing helpers; do not fail account resolution.
-        pass
+        logger.warning("Failed to persist account source metadata for %s: %s", account_dir.name, exc)
 
 
 def _context_for_name(account: str) -> Optional[ChatAccountContext]:
@@ -185,17 +200,9 @@ def _context_for_name(account: str) -> Optional[ChatAccountContext]:
     if not account_name:
         return None
     account_dir = (get_output_databases_dir() / account_name).resolve()
-    # Pointer validation must occur outside the legacy optional-metadata catch.
-    database_dir = resolve_account_database_dir(account_dir)
-    has_dbs = False
-    source_from_dir: dict[str, Any] = {}
-    try:
-        if account_dir.exists() and account_dir.is_dir():
-            has_dbs = _has_decrypted_chat_dbs(database_dir)
-            source_from_dir = _load_source_json(account_dir)
-    except Exception:
-        has_dbs = False
-        source_from_dir = {}
+    # Resolve and read within one scope; an older generation can retire after it closes.
+    has_dbs = _has_decrypted_chat_dbs(account_dir)
+    source_from_dir = _load_source_json(account_dir)
 
     source_from_keys, key_present = _source_info_from_key_store(account_name)
     key_state = _key_state_from_key_store(account_name)
@@ -274,8 +281,8 @@ def list_chat_account_contexts() -> list[ChatAccountContext]:
                     n = _safe_account_name(p.name)
                     if n:
                         names.add(n)
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.warning("Failed to scan output databases directory %s: %s", output_databases_dir, exc)
 
     store = load_account_keys_store()
     if isinstance(store, dict):
@@ -306,7 +313,7 @@ def list_chat_account_names() -> list[str]:
     return [ctx.name for ctx in list_chat_account_contexts()]
 
 
-def resolve_chat_account_context(account: Optional[str]) -> ChatAccountContext:
+def resolve_chat_account_context(account: Optional[str], *, persist_source: bool = True) -> ChatAccountContext:
     contexts = list_chat_account_contexts()
     if not contexts:
         raise HTTPException(
@@ -345,13 +352,16 @@ def resolve_chat_account_context(account: Optional[str]) -> ChatAccountContext:
     if candidate != base and base not in candidate.parents:
         raise HTTPException(status_code=400, detail="Invalid account path.")
 
-    if ctx.source_info:
-        _maybe_write_source_info(candidate, ctx.source_info)
-    elif ctx.has_decrypted_dbs:
-        try:
-            candidate.mkdir(parents=True, exist_ok=True)
-        except Exception:
-            pass
+    if persist_source:
+        if ctx.source_info:
+            _maybe_write_source_info(candidate, ctx.source_info)
+        elif ctx.has_decrypted_dbs:
+            try:
+                candidate.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                logger.warning("Failed to ensure account directory %s: %s", candidate, exc)
+
+    notify_active_account(ctx.name)
 
     return ChatAccountContext(
         name=ctx.name,

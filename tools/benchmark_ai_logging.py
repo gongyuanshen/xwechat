@@ -25,7 +25,7 @@ def main():
     from wechat_decrypt_tool.logging_config import WeChatLogger
     WeChatLogger._initialized = True
     # 先导入现有数据访问模块，初始化开销不混入读写比较。
-    from wechat_decrypt_tool import chat_export_service, chat_helpers, account_source_policy
+    from wechat_decrypt_tool import chat_export_service, chat_helpers, account_source_policy  # noqa: F401 - warm imports
     logger = logging.Logger(diagnostics.logger.name, logging.INFO)
     results = []
     with tempfile.TemporaryDirectory(prefix='wda-ai-log-benchmark-') as folder:

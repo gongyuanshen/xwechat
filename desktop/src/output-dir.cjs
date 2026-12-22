@@ -230,6 +230,53 @@ function collectSnapshotManifestUpdates(sourceDir, previousDir, nextDir, manifes
   return updates;
 }
 
+function addRetentionLedgerUpdate(updates, sourceDir, copiedDir, manifest) {
+  const relative = path.join(".snapshot-retention", "ledger.json");
+  if (!manifest.files.some(entry => entry.relativePath === relative)) return;
+  const invalid = message => new Error(`无法迁移快照保留台账：${message}`);
+  const integer = value => {
+    if (!value || !/^(0|[1-9][0-9]*)$/.test(value.rawJSON)) throw invalid("数值字段无效");
+    return BigInt(value.rawJSON);
+  };
+  const ledger = JSON.parse(fs.readFileSync(path.join(sourceDir, relative), "utf8"), (_key, value, context) =>
+    typeof value === "number" ? JSON.rawJSON(context.source) : value);
+  if (!ledger || integer(ledger.version) !== 1n || !ledger.published || typeof ledger.published !== "object"
+      || Array.isArray(ledger.published)) throw invalid("记录格式无效");
+  const sequence = integer(ledger.sequence);
+  const directories = new Set(manifest.directories.map(entry => entry.relativePath));
+  for (const [name, record] of Object.entries(ledger.published)) {
+    if (!/^generation-[0-9a-f]{32}$/.test(name) || !record || typeof record.account !== "string"
+        || !record.account || /[\\/:\x00]/.test(record.account) || [".", ".."].includes(record.account)
+        || typeof record.retiring !== "boolean") throw invalid(`代次格式无效：${name}`);
+    const order = integer(record.sequence);
+    const dev = integer(record.device), ino = integer(record.inode);
+    if (order <= 0n || order > sequence || ino <= 0n) throw invalid(`发布记录无效：${name}`);
+    const live = path.join("verified_snapshots", name), retired = path.join(".snapshot-retention", name);
+    const liveExists = directories.has(live), retiredExists = directories.has(retired);
+    if (retiredExists && (!record.retiring || liveExists)) throw invalid(`清理记录不一致：${name}`);
+    if (!liveExists && !retiredExists) {
+      if (!record.retiring) throw invalid(`缺少已发布代次：${name}`);
+      continue; // A completed removal can have a pending ledger update.
+    }
+    const directory = liveExists ? live : retired;
+    const original = fs.lstatSync(path.join(sourceDir, directory), { bigint: true });
+    if (!original.isDirectory() || original.dev !== dev || original.ino !== ino) {
+      throw invalid(`原目录标识不符：${name}`);
+    }
+    const copied = fs.lstatSync(path.join(copiedDir, directory), { bigint: true });
+    if (!copied.isDirectory() || copied.ino <= 0n) throw invalid(`目标目录标识无效：${name}`);
+    record.device = JSON.rawJSON(String(copied.dev));
+    record.inode = JSON.rawJSON(String(copied.ino));
+  }
+  updates.set(relative, Buffer.from(JSON.stringify(ledger)));
+}
+
+class SnapshotCopyNotPrivateError extends Error {}
+
+function isSnapshotDatabase(relativePath) {
+  return /^(?:verified_snapshots|\.snapshot-retention)[\\/](?:generation-[0-9a-f]{32}|\.snapshot-[^\\/]+)[\\/]databases[\\/][^\\/]+[\\/][^\\/]+\.db$/i.test(relativePath);
+}
+
 async function verifyCopiedOutputTree(sourceDir, copiedDir, sourceManifest = null,
   { previousDir = sourceDir, nextDir = copiedDir } = {}) {
   const sentinels = collectSentinels(sourceDir);
@@ -253,7 +300,13 @@ async function verifyCopiedOutputTree(sourceDir, copiedDir, sourceManifest = nul
   const expected = sourceManifest || collectCopyManifest(sourceDir);
   const currentSource = collectCopyManifest(sourceDir);
   const actual = collectCopyManifest(copiedDir);
+  for (const file of actual.files) {
+    if (isSnapshotDatabase(file.relativePath) && (file.nlink !== 1n || !(file.mode & 0o200))) {
+      throw new SnapshotCopyNotPrivateError(`快照数据库不是可写的独立副本，已保留：${path.join(copiedDir, file.relativePath)}`);
+    }
+  }
   const snapshotUpdates = collectSnapshotManifestUpdates(sourceDir, previousDir, nextDir, currentSource);
+  addRetentionLedgerUpdate(snapshotUpdates, sourceDir, copiedDir, currentSource);
   const relocatedFiles = currentSource.files.map(entry => snapshotUpdates.has(entry.relativePath)
     ? { ...entry, size: snapshotUpdates.get(entry.relativePath).length } : entry);
   compareManifestPaths(expected.directories, currentSource.directories, "源目录");
@@ -341,20 +394,39 @@ async function retryFilesystemOperation(operation) {
   throw lastError || new Error("文件系统操作失败");
 }
 
-async function removePathWithRetry(targetPath) {
-  if (!pathExists(targetPath)) return false;
-  await retryFilesystemOperation(() => {
-    fs.rmSync(targetPath, {
-      recursive: true,
-      force: true,
-      maxRetries: 2,
-      retryDelay: 100,
-    });
-  });
-  if (pathExists(targetPath)) {
-    throw new Error(`无法删除目录：${targetPath}`);
+function removeOwnedOutputTree(targetPath, maxRetries) {
+  const root = fs.lstatSync(targetPath, { throwIfNoEntry: false });
+  if (!root) return false;
+  if (!root.isDirectory()) throw new Error(`迁移清理仅接受普通目录，已保留：${targetPath}`);
+
+  // A stale transaction may contain a live DB alias under an arbitrary filename.
+  const { files } = collectCopyManifest(targetPath);
+  const counts = new Map();
+  for (const file of files) {
+    if (file.nlink < 1n || (file.nlink > 1n && !file.identity)) {
+      throw new Error(`无法验证文件硬链接，已保留目录：${targetPath}（${file.relativePath}）`);
+    }
+    if (file.nlink > 1n) counts.set(file.identity, (counts.get(file.identity) || 0n) + 1n);
   }
+  for (const file of files) {
+    if (file.nlink > 1n && counts.get(file.identity) !== file.nlink) {
+      throw new Error(`迁移目录存在外部硬链接，已保留目录：${targetPath}（${file.relativePath}）`);
+    }
+  }
+  // Electron's recursive remover need not support Windows READONLY. Unlink the
+  // closed set explicitly; never make a source or surviving alias writable.
+  if (process.platform === "win32") {
+    for (const file of files) {
+      if (!(file.mode & 0o200)) fs.unlinkSync(path.join(targetPath, file.relativePath));
+    }
+  }
+  fs.rmSync(targetPath, { recursive: true, force: true, maxRetries, retryDelay: 100 });
+  if (fs.lstatSync(targetPath, { throwIfNoEntry: false })) throw new Error(`无法删除目录：${targetPath}`);
   return true;
+}
+
+async function removePathWithRetry(targetPath) {
+  return retryFilesystemOperation(() => removeOwnedOutputTree(targetPath, 2));
 }
 
 async function renamePathWithRetry(sourcePath, targetPath) {
@@ -404,7 +476,9 @@ async function restoreInterruptedSourceDirectory(currentPath, targetPath) {
           backupToRestore = candidate;
           matchedPromotedTarget = true;
           break;
-        } catch {}
+        } catch (err) {
+          if (err instanceof SnapshotCopyNotPrivateError) throw err;
+        }
       }
       if (!backupToRestore) {
         throw new Error("检测到中断的 output 迁移，但没有与目标内容匹配的旧目录备份，已保留所有副本");
@@ -525,12 +599,12 @@ function collectCopyManifest(sourceDir) {
     for (const dirent of dirEntries) {
       const relativePath = relativeDir ? path.join(relativeDir, dirent.name) : dirent.name;
       const absolutePath = path.join(sourceDir, relativePath);
-      const stat = fs.lstatSync(absolutePath);
+      const stat = fs.lstatSync(absolutePath, { bigint: true });
 
       if (dirent.isDirectory()) {
         directories.push({
           relativePath,
-          mode: stat.mode,
+          mode: Number(stat.mode),
           atime: stat.atime,
           mtime: stat.mtime,
         });
@@ -541,12 +615,14 @@ function collectCopyManifest(sourceDir) {
       if (dirent.isFile()) {
         files.push({
           relativePath,
-          size: stat.size,
-          mode: stat.mode,
+          size: Number(stat.size),
+          mode: Number(stat.mode),
+          nlink: stat.nlink,
+          identity: stat.nlink > 1n && stat.ino > 0n ? `${stat.dev}:${stat.ino}` : null,
           atime: stat.atime,
           mtime: stat.mtime,
         });
-        totalBytes += stat.size;
+        totalBytes += Number(stat.size);
         continue;
       }
 
@@ -568,9 +644,9 @@ function collectCopyManifest(sourceDir) {
   };
 }
 
-function applyStatMetadata(targetPath, statLike) {
+function applyStatMetadata(targetPath, statLike, copyMode = true) {
   try {
-    if (Number.isInteger(statLike?.mode)) {
+    if (copyMode && Number.isInteger(statLike?.mode)) {
       fs.chmodSync(targetPath, statLike.mode);
     }
   } catch {}
@@ -591,7 +667,7 @@ async function copyFileWithProgress({ sourcePath, targetPath, mode, onChunk }) {
   });
 
   const writeStream = fs.createWriteStream(targetPath, {
-    flags: "w",
+    flags: "wx",
     mode: Number.isInteger(mode) ? mode : undefined,
   });
 
@@ -626,11 +702,14 @@ async function copyOutputTree({ sourceDir, targetDir, manifest, snapshotUpdates,
     });
   }
 
+  const updates = new Map(snapshotUpdates);
+  addRetentionLedgerUpdate(updates, sourceDir, targetDir, manifest);
   for (const fileEntry of manifest.files) {
     const sourcePath = path.join(sourceDir, fileEntry.relativePath);
     const targetPath = path.join(targetDir, fileEntry.relativePath);
 
-    const relocated = snapshotUpdates.get(fileEntry.relativePath);
+    const privateDatabase = isSnapshotDatabase(fileEntry.relativePath);
+    const relocated = updates.get(fileEntry.relativePath);
     if (relocated) {
       const temporary = `${targetPath}.migrating-${crypto.randomUUID()}`;
       fs.writeFileSync(temporary, relocated, { flag: "wx", mode: fileEntry.mode });
@@ -640,7 +719,7 @@ async function copyOutputTree({ sourceDir, targetDir, manifest, snapshotUpdates,
       await copyFileWithProgress({
         sourcePath,
         targetPath,
-        mode: fileEntry.mode,
+        mode: privateDatabase ? fileEntry.mode | 0o200 : fileEntry.mode,
         onChunk: (delta) => {
           bytesTransferred += clampNonNegativeNumber(delta);
           emitProgress(onProgress, {
@@ -655,7 +734,7 @@ async function copyOutputTree({ sourceDir, targetDir, manifest, snapshotUpdates,
       });
     }
 
-    applyStatMetadata(targetPath, fileEntry);
+    applyStatMetadata(targetPath, fileEntry, !privateDatabase);
     itemsTransferred += 1;
     emitProgress(onProgress, {
       stage: "copying",
@@ -731,8 +810,8 @@ async function migrateOutputDirectory({ currentDir, nextDir, now = new Date(), o
       try {
         await verifyCopiedOutputTree(currentPath, targetPath, manifest);
         targetAlreadyPromoted = true;
-      } catch {
-        throw new Error("目标 output 目录已有内容，请先清空后再重试");
+      } catch (err) {
+        throw new Error(`目标 output 目录已有内容，已保留：${err.message}`, { cause: err });
       }
     }
   }
@@ -744,7 +823,9 @@ async function migrateOutputDirectory({ currentDir, nextDir, now = new Date(), o
         await verifyCopiedOutputTree(currentPath, candidate, manifest, { nextDir: targetPath });
         tempTarget = candidate;
         break;
-      } catch {}
+      } catch (err) {
+        if (err instanceof SnapshotCopyNotPrivateError) throw err;
+      }
     }
     await cleanupTransactionPaths(staleTargets, tempTarget);
   } else {
@@ -907,14 +988,8 @@ async function rollbackOutputDirectoryChange({ previousDir, currentDir, backupDi
 
 function cleanupOutputDirectoryBackup(backupDir) {
   const backupPath = normalizeDirectoryPath(backupDir);
-  if (!backupPath || !pathExists(backupPath)) return false;
-  fs.rmSync(backupPath, {
-    recursive: true,
-    force: true,
-    maxRetries: 5,
-    retryDelay: 100,
-  });
-  return !pathExists(backupPath);
+  if (!backupPath) return false;
+  return removeOwnedOutputTree(backupPath, 5);
 }
 
 module.exports = {

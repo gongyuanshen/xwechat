@@ -10,7 +10,7 @@ import MessageItem from '../components/chat/MessageItem.vue'
 const score = value => ({ score: value, reason: '原文体现', sources: ['a'] })
 const portrait = () => ({ summary: { text: '人物摘要', sources: ['a'] }, topics: [{ text: '日常话题', sources: ['a'] }], communication: [{ text: '直接表达', sources: ['a'] }], mood: { text: '轻松', sources: ['a'] }, traits: { energy: score(75), humor: score(null), calm: score(65), initiative: score(60), care: score(80), closeness: score(70) }, affinity: score(70), mbti: { EI: score(60), SN: score(50), TF: score(30), JP: score(null) }, uncertain: ['样本有限'] })
 function state() {
-  return { includeHidden: ref(false), historyConfirmation: ref(''), historyNotice: ref(''), removeHistory: vi.fn(), range: reactive({ start: 100, end: 200 }), engine: ref('api'), localModel: ref(null), localLoading: ref(false), localBusy: ref(false), localError: ref(''), localModelPath: ref(''), loadLocalModel: vi.fn(), downloadLocalModel: vi.fn(), pauseLocalModel: vi.fn(), importLocalModel: vi.fn(), member: ref(''), members: ref([]), membersLoading: ref(false), tasks: ref([]), activeTask: ref({ id: 't', created: 100, start: 100, end: 200, data_source: 'snapshot', model: { model: 'm' }, status: 'completed', stage: '完成', progress: { read: 10, analyzed: 10, batches: 1 }, coverage: { total: 15, text: 10, skipped: 5, target_text: 10, participants: 2 }, portrait: portrait(), error: null, references: [{ source: 'a', username: 'friend', anchor: 'db:table:1' }] }), labelsEnabled: ref(false), loading: ref(false), busy: ref(false), error: ref(''), running: ref(false), profiles: ref([]), profilesLoading: ref(false), profilesError: ref(''), modelChoice: ref({}), modelSelection: { state: {} }, create: vi.fn(), cancel: vi.fn(), selectTask: vi.fn(), loadProfiles: vi.fn(), loadHistory: vi.fn(), loadMembers: vi.fn() }
+  return { includeHidden: ref(false), historyConfirmation: ref(''), historyNotice: ref(''), removeHistory: vi.fn(), range: reactive({ start: 100, end: 200 }), member: ref(''), members: ref([]), membersLoading: ref(false), tasks: ref([]), activeTask: ref({ id: 't', created: 100, start: 100, end: 200, data_source: 'snapshot', model: { model: 'm' }, status: 'completed', stage: '完成', progress: { read: 10, analyzed: 10, batches: 1 }, coverage: { total: 15, text: 10, skipped: 5, target_text: 10, participants: 2 }, portrait: portrait(), error: null, references: [{ source: 'a', username: 'friend', anchor: 'db:table:1' }] }), labelsEnabled: ref(false), loading: ref(false), busy: ref(false), error: ref(''), running: ref(false), profilesLoading: ref(false), profilesError: ref(''), modelChoice: ref({ profile_id: 'p', model_id: 'm' }), create: vi.fn(), cancel: vi.fn(), selectTask: vi.fn(), loadProfiles: vi.fn(), loadHistory: vi.fn(), loadMembers: vi.fn() }
 }
 beforeEach(() => { vi.stubGlobal('crypto', webcrypto) })
 describe('画像展示与原文标签', () => {
@@ -20,11 +20,11 @@ describe('画像展示与原文标签', () => {
     ['INSIGHT_MODEL_REFUSED', 200],
   ])('画像阶段失败保留已保存标签数和原始诊断，不自动重试（%s，%s条）', async (code, analyzed) => {
     const s = state()
-    s.activeTask.value = { ...s.activeTask.value, engine: 'api', analysis_scope: 'peer', read_scope: 'peer', status: 'failed', stage: '分析失败', portrait: null,
+    s.activeTask.value = { ...s.activeTask.value, analysis_scope: 'peer', read_scope: 'peer', status: 'failed', stage: '分析失败', portrait: null,
       progress: { read: 690, analyzed, reused: 0, batches: 1 }, coverage: { total: 690, text: 683, skipped: 7, target_text: 683, participants: 1 },
       error: { phase: 'portrait', code, message: '原始模型错误', diagnostic_id: 'portrait-diag' } }
     s.tasks.value = [s.activeTask.value]
-    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'friend' } }, global: { stubs: { AgentModelPicker: true } } })
+    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'friend' } } })
     expect(wrapper.find('.insight-overview').text()).toContain(`消息标签：${analyzed} / 683`)
     expect(wrapper.find('.insight-overview').text()).toContain('状态：画像生成失败')
     expect(wrapper.find('.task-detail h3').text()).toBe('画像生成失败')
@@ -49,15 +49,13 @@ describe('画像展示与原文标签', () => {
     ['labels', 680, '消息标签识别失败'],
     [undefined, 683, '分析失败'],
     ['reading', 0, '消息读取失败'],
-    ['local', 683, '本地分析失败'],
   ])('失败阶段 %s 按原始阶段显示，%s 条计数不能推断画像失败', (phase, analyzed, status) => {
     const s = state()
     s.activeTask.value = { ...s.activeTask.value, status: 'failed', portrait: null, progress: { read: 683, analyzed, batches: 1 },
       coverage: { total: 683, text: 683, skipped: 0, target_text: 683, participants: 1 },
       error: { ...(phase ? { phase } : {}), code: 'INSIGHT_INVALID_OUTPUT', message: '输出错误', diagnostic_id: 'stage-diag' } }
-    if (phase === 'local') { s.engine.value = 'laya'; s.activeTask.value.engine = 'laya' }
-    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'friend' } }, global: { stubs: { AgentModelPicker: true } } })
-    expect(wrapper.find('.insight-overview').text()).toContain(`${phase === 'local' ? '已分析' : '消息标签'}：${analyzed} / 683`)
+    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'friend' } } })
+    expect(wrapper.find('.insight-overview').text()).toContain(`消息标签：${analyzed} / 683`)
     expect(wrapper.find('.insight-overview').text()).toContain(`状态：${status}`)
     expect(wrapper.find('.task-detail h3').text()).toBe(status)
     expect(wrapper.find('.portrait-failure').exists()).toBe(false)
@@ -70,7 +68,7 @@ describe('画像展示与原文标签', () => {
     s.activeTask.value = { ...s.activeTask.value, analysis_scope: 'conversation', status: 'running', stage: '整理最终画像', portrait: null,
       progress: { read: 700, analyzed: 200, reused, batches: 1 }, coverage: { total: 700, text: 665, skipped: 35, target_text: 665, participants: 5 } }
     s.running.value = true
-    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'g@chatroom', isGroup: true } }, global: { stubs: { AgentModelPicker: true } } })
+    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'g@chatroom', isGroup: true } } })
     expect(wrapper.find('.insight-overview').text()).toContain('消息标签：200 / 665')
     for (const section of ['.insight-overview', '.task-detail']) {
       expect(wrapper.find(section).text()).toContain(`其中复用 ${reused} 条，新识别 ${200 - reused} 条`)
@@ -93,7 +91,7 @@ describe('画像展示与原文标签', () => {
     const s = state()
     s.activeTask.value = { ...s.activeTask.value, analysis_scope: 'peer', read_scope: 'peer',
       progress: { read: 90, analyzed: 82, batches: 4 }, coverage: { total: 90, text: 82, skipped: 8, target_text: 82, participants: 1 } }
-    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'friend', name: '好友' } }, global: { stubs: { AgentModelPicker: true } } })
+    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'friend', name: '好友' } } })
     expect(wrapper.find('.analysis-launch').text()).toContain('只读取并分析对方')
     expect(wrapper.find('.insight-overview').text()).toContain('已读取对方消息：90')
     expect(wrapper.find('.insight-overview').text()).toContain('对方文本：82')
@@ -108,7 +106,7 @@ describe('画像展示与原文标签', () => {
     const s = state()
     s.activeTask.value = { ...s.activeTask.value, ...(analysisScope ? { analysis_scope: analysisScope, read_scope: 'conversation' } : {}),
       progress: { read: 209, analyzed: 187, batches: 9 }, coverage: { total: 209, text: 187, skipped: 22, target_text: 82, participants: 2 } }
-    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'friend', name: '好友' } }, global: { stubs: { AgentModelPicker: true } } })
+    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'friend', name: '好友' } } })
     expect(wrapper.find('.insight-overview').text()).toContain('已扫描会话消息：209')
     expect(wrapper.find('.insight-overview').text()).toContain('对方文本：82')
     expect(wrapper.find('.insight-overview').text()).toContain('消息标签：187 / 187')
@@ -121,7 +119,7 @@ describe('画像展示与原文标签', () => {
     const s = state(); s.member.value = 'member-a'; s.members.value = [{ username: 'member-a', displayName: 'STU' }]
     s.activeTask.value = { ...s.activeTask.value, member_username: 'member-a', analysis_scope: 'member', read_scope: 'member',
       progress: { read: 114, analyzed: 38, batches: 38 }, coverage: { total: 114, text: 113, skipped: 1, target_text: 113, participants: 1 } }
-    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'g@chatroom', isGroup: true } }, global: { stubs: { AgentModelPicker: true } } })
+    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'g@chatroom', isGroup: true } } })
     const launch = wrapper.find('[aria-label="分析对象与启动"]')
     expect(launch.find('[aria-label="选择分析对象"]').text()).toContain('STU')
     expect(launch.find('.start-analysis').text()).toContain('STU')
@@ -134,77 +132,37 @@ describe('画像展示与原文标签', () => {
     expect(wrapper.find('.task-detail').text()).toContain('消息标签 38 / 113')
     expect(wrapper.find('.portrait-hero').text()).not.toContain('发言人数')
     s.running.value = true; s.activeTask.value.status = 'running'; await flushPromises()
-    for (const selector of ['[aria-label="选择分析对象"]', '[aria-label="画像分析对象"]', '[aria-label="画像分析方式"]', '[aria-label="画像分析历史"]']) expect(wrapper.find(selector).attributes('disabled')).toBeDefined()
+    for (const selector of ['[aria-label="选择分析对象"]', '[aria-label="画像分析对象"]', '[aria-label="画像分析历史"]']) expect(wrapper.find(selector).attributes('disabled')).toBeDefined()
     expect(launch.text()).toContain('取消当前分析后再切换对象')
     expect(launch.findAll('button').some(b => b.text() === '取消分析')).toBe(true)
     wrapper.unmount()
   })
   it('成员任务按保存的分析范围显示进度，扫描总数不混作模型工作量，旧历史保持全会话范围', async () => {
-    const s = state(); s.engine.value = 'laya'; s.member.value = 'member-a'
-    s.activeTask.value = { ...s.activeTask.value, engine: 'laya', member_username: 'member-a', analysis_scope: 'member', status: 'cancelled', portrait: null,
+    const s = state(); s.member.value = 'member-a'
+    s.activeTask.value = { ...s.activeTask.value, member_username: 'member-a', analysis_scope: 'member', status: 'cancelled', portrait: null,
       progress: { read: 705, analyzed: 18, batches: 18 }, coverage: { total: 705, text: 583, skipped: 122, target_text: 113, participants: 8 } }
-    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'g@chatroom', isGroup: true } }, global: { stubs: { AgentModelPicker: true } } })
-    expect(wrapper.find('.insight-overview').text()).toContain('已分析：18 / 113')
+    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'g@chatroom', isGroup: true } } })
+    expect(wrapper.find('.insight-overview').text()).toContain('消息标签：18 / 113')
     expect(wrapper.find('.insight-overview').text()).toContain('已扫描会话消息：705')
     expect(wrapper.find('.insight-overview').text()).toContain('目标成员文本：113')
     expect(wrapper.find('.task-detail').text()).toContain('已扫描 705')
     expect(wrapper.find('.task-detail').text()).toContain('会话文本 583')
     expect(wrapper.find('.analysis-scope').text()).toContain('仅分析所选成员')
     delete s.activeTask.value.analysis_scope; await flushPromises()
-    expect(wrapper.find('.insight-overview').text()).toContain('已分析：18 / 583')
+    expect(wrapper.find('.insight-overview').text()).toContain('消息标签：18 / 583')
     expect(wrapper.find('.analysis-scope').text()).toContain('历史任务的分析范围为全会话文本')
     s.activeTask.value.progress.analyzed = 583; await flushPromises()
-    expect(wrapper.find('.insight-overview').text()).toContain('已分析：583 / 583')
+    expect(wrapper.find('.insight-overview').text()).toContain('消息标签：583 / 583')
     s.activeTask.value = { ...s.activeTask.value, analysis_scope: 'conversation', member_username: '' }; s.member.value = ''; await flushPromises()
-    expect(wrapper.find('.insight-overview').text()).toContain('已分析：583 / 583')
+    expect(wrapper.find('.insight-overview').text()).toContain('消息标签：583 / 583')
     expect(wrapper.find('.analysis-scope').exists()).toBe(false)
     wrapper.unmount()
   })
-  it('切换本地展示模型下载管理和统计画像说明，不显示API选择及上下文预算', async () => {
+  it('配置链接不调用模型；两个启动按钮显式选择是否重算', async () => {
     const s = state()
-    const wrapper = mount(ChatInsightsPanel, { props: { state: s }, global: { stubs: { AgentModelPicker: true } } })
-    await wrapper.find('[aria-label="画像分析方式"]').setValue('laya')
-    s.activeTask.value = null; s.localModel.value = { name: 'Laya', state: 'missing', total_bytes: 681000000, downloaded_bytes: 0, device: 'cpu', error: null }
-    await flushPromises()
-    expect(wrapper.findComponent({ name: 'AgentModelPicker' }).exists()).toBe(false)
-    expect(wrapper.text()).toContain('统计规则整理画像')
-    expect(wrapper.text()).toContain('CPU')
-    expect(wrapper.find('.start-analysis').attributes('disabled')).toBeDefined()
-    await wrapper.find('[aria-label="下载本地画像模型"]').trigger('click')
-    expect(s.downloadLocalModel).toHaveBeenCalledOnce(); expect(s.create).not.toHaveBeenCalled()
-    s.localModel.value = { ...s.localModel.value, state: 'downloading', downloaded_bytes: 340500000 }; await flushPromises()
-    expect(wrapper.find('progress').attributes('value')).toBe('340500000')
-    await wrapper.find('[aria-label="暂停本地模型下载"]').trigger('click'); expect(s.pauseLocalModel).toHaveBeenCalledOnce()
-    s.localModel.value.state = 'paused'; await flushPromises()
-    expect(wrapper.find('[aria-label="下载本地画像模型"]').text()).toContain('继续下载')
-    s.localModel.value.state = 'ready'; await flushPromises()
-    expect(wrapper.find('.start-analysis').attributes('disabled')).toBeUndefined()
-    expect(wrapper.text()).not.toContain('258,000')
-    wrapper.unmount()
-  })
-  it('导入已有模型复用桌面目录选择并需明确导入，失败展示原始诊断', async () => {
-    const s = state(); s.engine.value = 'laya'; s.localModel.value = { state: 'failed', total_bytes: 681000000, downloaded_bytes: 50, error: { code: 'HASH', message: '哈希校验失败', diagnostic_id: 'local-diag' } }
-    window.wechatDesktop = { chooseDirectory: vi.fn(async () => ({ canceled: false, filePaths: ['G:\\models\\laya'] })) }
-    const wrapper = mount(ChatInsightsPanel, { props: { state: s }, global: { stubs: { AgentModelPicker: true } } })
-    await wrapper.find('[aria-label="选择已有模型目录"]').trigger('click'); await flushPromises()
-    expect(s.localModelPath.value).toBe('G:\\models\\laya')
-    expect(s.importLocalModel).not.toHaveBeenCalled()
-    await wrapper.find('[aria-label="导入已有画像模型"]').trigger('click')
-    expect(s.importLocalModel).toHaveBeenCalledOnce()
-    expect(wrapper.text()).toContain('HASH：哈希校验失败')
-    expect(wrapper.text()).toContain('local-diag')
-    wrapper.unmount(); delete window.wechatDesktop
-  })
-  it('真实模型选择器的手动submit不启动分析；两个启动按钮显式选择是否重算', async () => {
-    vi.stubGlobal('useAiApi', () => ({ request: async () => ({ metadata: {} }) }))
-    const s = state(); s.profiles.value = [{ id: 'p', model: 'm', name: '测试服务' }]; s.modelChoice.value = { profile_id: 'p', model_id: 'm' }
-    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'friend' } } })
-    await wrapper.find('[aria-label="切换模型"]').trigger('click')
-    await wrapper.find('.manual-toggle').trigger('click')
-    await wrapper.find('[aria-label="手动模型 ID"]').setValue('manual')
-    expect(s.create).not.toHaveBeenCalled()
-    await wrapper.find('.model-list form').trigger('submit'); await flushPromises()
-    expect(s.modelChoice.value.model_id).toBe('manual')
+    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'friend' }, showSettings: true } })
+    await wrapper.findAll('button').find(b => b.text() === 'AI 服务').trigger('click')
+    expect(wrapper.emitted('configure')).toHaveLength(1)
     expect(s.create).not.toHaveBeenCalled()
     await wrapper.find('.start-analysis').trigger('click')
     expect(s.create.mock.calls).toEqual([[]])
@@ -214,7 +172,7 @@ describe('画像展示与原文标签', () => {
   })
   it('隐私模式模糊当前成员与成员候选身份', async () => {
     const s = state(); s.members.value = [{ username: 'secret', displayName: '隐私姓名' }]; s.member.value = 'secret'
-    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'g@chatroom', isGroup: true }, privacyMode: true }, global: { stubs: { AgentModelPicker: true } } })
+    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'g@chatroom', isGroup: true }, privacyMode: true } })
     const trigger = wrapper.find('[aria-label="选择分析对象"]')
     expect(trigger.element.closest('.privacy-blur')).not.toBe(null)
     await trigger.trigger('click')
@@ -268,7 +226,7 @@ describe('画像展示与原文标签', () => {
   })
   it('画像显示真实覆盖、快照、MBTI四轴，证据不足不编完整类型；原文可定位', async () => {
     const s = state(), locate = vi.fn(async () => true)
-    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'friend', name: '好友' }, locateSource: locate }, global: { stubs: { AgentModelPicker: true } } })
+    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'friend', name: '好友' }, locateSource: locate } })
     expect(wrapper.text()).toContain('snapshot')
     expect(wrapper.text()).toContain('跳过 5')
     expect(wrapper.text()).toContain('人物摘要')
@@ -287,7 +245,7 @@ describe('画像展示与原文标签', () => {
   })
   it('仪表盘设置可展开并返回聊天，读取成员只在选择面板展开时发起', async () => {
     const s = state()
-    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'g@chatroom', isGroup: true } }, global: { stubs: { AgentModelPicker: true } } })
+    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'g@chatroom', isGroup: true } } })
     expect(s.loadMembers).not.toHaveBeenCalled()
     await wrapper.find('[aria-label="选择分析对象"]').trigger('click')
     expect(s.loadMembers).toHaveBeenCalledOnce()
@@ -299,7 +257,7 @@ describe('画像展示与原文标签', () => {
   })
   it('人物仪表盘按原始四轴展示互补比例，未知轴不填默认值；定位成功返回聊天', async () => {
     const s = state(), locate = vi.fn(async () => true)
-    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'friend', name: '好友' }, locateSource: locate }, global: { stubs: { AgentModelPicker: true } } })
+    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'friend', name: '好友' }, locateSource: locate } })
     expect(wrapper.find('.insight-overview').text()).toContain('会话消息：15')
     expect(wrapper.find('.mbti-card').text()).toContain('E 60% · I 40%')
     expect(wrapper.find('[data-mbti-axis="JP"]').text()).toContain('证据不足')
@@ -313,7 +271,7 @@ describe('画像展示与原文标签', () => {
   })
   it('群整体展示交流氛围与实际发言人数，不展示人物MBTI或亲近分', () => {
     const s = state(); s.activeTask.value.portrait.mbti = null; s.activeTask.value.portrait.affinity = null
-    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'g@chatroom', name: '群聊', isGroup: true } }, global: { stubs: { AgentModelPicker: true } } })
+    const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'g@chatroom', name: '群聊', isGroup: true } } })
     expect(wrapper.find('.group-atmosphere').text()).toContain('轻松')
     expect(wrapper.find('.portrait-hero').text()).toContain('发言人数')
     expect(wrapper.find('.mbti-card').exists()).toBe(false)
@@ -324,7 +282,7 @@ describe('画像展示与原文标签', () => {
   })
   it('从模型配置入口打开时直接展示分析设置；来源定位失败保留原始错误', async () => {
     const s = state()
-    const wrapper = mount(ChatInsightsPanel, { props: { state: s, showSettings: true, contact: { username: 'friend' }, locateSource: async () => { throw new Error('消息读取失败') } }, global: { stubs: { AgentModelPicker: true } } })
+    const wrapper = mount(ChatInsightsPanel, { props: { state: s, showSettings: true, contact: { username: 'friend' }, locateSource: async () => { throw new Error('消息读取失败') } } })
     expect(wrapper.find('.analysis-settings').element.open).toBe(true)
     await wrapper.find('.summary-card [data-source="a"]').trigger('click'); await flushPromises()
     expect(wrapper.find('[role=alert]').text()).toContain('消息读取失败')
@@ -335,7 +293,7 @@ describe('画像展示与原文标签', () => {
     for (const fails of [false, true]) {
       const s = state(); let finish
       const pending = new Promise((resolve, reject) => { finish = () => fails ? reject(new Error('旧会话定位失败')) : resolve(true) })
-      const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'friend' }, locateSource: () => pending }, global: { stubs: { AgentModelPicker: true } } })
+      const wrapper = mount(ChatInsightsPanel, { props: { state: s, contact: { username: 'friend' }, locateSource: () => pending } })
       await wrapper.find('.summary-card [data-source="a"]').trigger('click')
       s.activeTask.value = { ...s.activeTask.value, id: 'new-chat-task' }
       finish(); await flushPromises()

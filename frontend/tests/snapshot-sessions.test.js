@@ -49,6 +49,17 @@ describe('快照更新会话列表', () => {
     expect(state.contacts.value.map(row => row.id)).toEqual(['new'])
   })
 
+  it('会话刷新在切换之后返回时只更新当前会话的对象', async () => {
+    const { api, state } = setup(), listing = deferred()
+    state.selectedContact.value = { username: 'first' }
+    api.listChatSessions.mockReturnValueOnce(listing.promise)
+    const refresh = state.refreshSessionsForSelectedAccount({ force: true })
+    state.selectedContact.value = { username: 'second' }
+    listing.resolve({ sessions: [{ username: 'first' }, { username: 'second' }] })
+    await refresh
+    expect(state.selectedContact.value).toBe(state.contacts.value.find(contact => contact.username === 'second'))
+  })
+
   it('快照调用方收到会话刷新失败，手动重试成功清除错误', async () => {
     const { api, state } = setup()
     api.listChatSessions.mockRejectedValueOnce(new Error('corrupt snapshot')).mockResolvedValueOnce({ sessions: [] })

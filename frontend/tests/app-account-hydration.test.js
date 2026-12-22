@@ -19,7 +19,8 @@ const Guide = defineComponent({ props: ['open'], setup: props => () => props.ope
 const createApp = () => {
   const instance = createSSRApp(App)
   instance.use(createPinia())
-  for (const name of ['SidebarRail', 'DesktopTitleBar', 'SettingsDialog']) instance.component(name, Empty)
+  instance.component('SidebarRail', { render: () => h('nav') })
+  for (const name of ['DesktopTitleBar', 'SettingsDialog']) instance.component(name, Empty)
   instance.component('GuideDialog', Guide)
   instance.component('NuxtPage', defineComponent({ inheritAttrs: false, render: () => h(AgentPage) }))
   instance.component('ErrorNotice', defineComponent({ props: ['message'], setup: props => () => h('p', { role: 'alert' }, props.message) }))
@@ -34,7 +35,8 @@ beforeEach(() => {
   fetchAccounts = vi.fn(() => response)
   for (const [name, value] of Object.entries({
     computed, ref, watch, onMounted, onBeforeUnmount, storeToRefs,
-    useRoute: () => route, useApiBase: () => '/api', $fetch: fetchAccounts,
+    useRoute: () => route, useRouter: () => ({ currentRoute: ref(route) }),
+    useApiBase: () => '/api', $fetch: fetchAccounts,
     useSettingsDialog: () => ({ open: ref(false), focusTarget: ref(''), closeDialog: vi.fn() }),
     useHead: vi.fn(), useState: () => ref(null), navigateTo: vi.fn(),
   })) vi.stubGlobal(name, value)
@@ -49,7 +51,7 @@ afterEach(() => {
 const hydrate = async () => {
   const html = await renderToString(createApp())
   expect(fetchAccounts).not.toHaveBeenCalled()
-  expect(html).toContain('请导入微信账号，或在设置的“资料备份”中恢复应用资料。')
+  expect(html).toContain('请导入微信账号，或在设置的“备份应用资料”中恢复应用资料。')
   container = document.createElement('div')
   container.innerHTML = html
   document.body.append(container)
@@ -63,13 +65,22 @@ const hydrate = async () => {
   expect(fetchAccounts.mock.calls.map(([path]) => path).sort()).toEqual(['/api/library/accounts', '/chat/accounts'])
 }
 
+it('连接向导直接启动时，带尾斜杠的路径与预渲染页使用相同的无侧栏布局', async () => {
+  route.path = '/connection'
+  const html = await renderToString(createApp())
+  expect(html).toContain('theme-app-shell-setup')
+  expect(html).not.toContain('<nav>')
+  route.path = '/connection/'
+  expect(await renderToString(createApp())).toBe(html)
+})
+
 describe('初次进入助手页的账号初始化', () => {
   it('完成 hydration 后才显示加载状态，空资料账号展示恢复入口说明', async () => {
     await hydrate()
     expect(container.textContent).toContain('正在加载账号…')
     resolveAccounts({ accounts: [], chat_accounts: [] })
     await flushPromises()
-    expect(container.textContent).toContain('请导入微信账号，或在设置的“资料备份”中恢复应用资料。')
+    expect(container.textContent).toContain('请导入微信账号，或在设置的“备份应用资料”中恢复应用资料。')
     expect(container.querySelector('[role="dialog"]')).toBeNull()
     route.path = '/'
     await flushPromises()

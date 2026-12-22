@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image
 from .agent_budget import pieces, size
+from .providers import ProviderFailure
 
 
 # PDFium forbids simultaneous calls from different threads, even for separate
@@ -192,10 +193,10 @@ class MediaService:
         return await self._enrich(account, message, options, vision_profile, checkpoint, unit_callback, progress_callback)
 
     async def _overview(self, account, result, data, suffix, options, profile, checkpoint,
-                        key, skip_images, unit_callback, progress_callback):
+                        key, unit_callback, progress_callback):
         cursor = options.get('media_cursor') or {'part_offset': 0, 'text_offset': 0}
         start, text_offset = cursor['part_offset'], cursor['text_offset']
-        parts = iter_document(data, suffix, include_images=suffix == '.pdf' and not skip_images, scan_only=True)
+        parts = iter_document(data, suffix, include_images=suffix == '.pdf', scan_only=True)
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='media-parser')
         fragments, index, consumed, text_bytes, images = [], 0, 0, 0, 0
         completed = 0
@@ -224,7 +225,7 @@ class MediaService:
                     skipped = True
                 elif 'image' in part:
                     if not profile.get('vision'):
-                        raise ValueError('该附件包含扫描图片，请配置视觉模型后重试')
+                        raise ProviderFailure('该附件包含扫描图片，请配置视觉模型后重试', reason='vision_required')
                     partial_key = f'{key}:{index}'
                     partial = self.store.get('media_cache', partial_key)
                     images += 1
@@ -237,7 +238,7 @@ class MediaService:
                         prompt = f'根据这份附件的{label}简要提取标题、用途、主要内容。无法辨认时明确说明，不推断未读页面。'
                         if options.get('question'):
                             prompt += '\n本次问题：' + options['question']
-                        description = await self.models.invoke(profile, prompt, images=[part['image']], account=account)
+                        description = await self.models.invoke(profile, prompt, images=[part['image']], account=account, checkpoint=checkpoint)
                         if not description.strip():
                             raise ValueError('视觉分析未返回可用内容')
                         self.store.put('media_cache', {'text': description}, id=partial_key, account=account)
@@ -302,10 +303,6 @@ class MediaService:
             raise ValueError('附件分析模式必须是 overview 或 full')
         if not options.get("media", True):
             return result | {"coverage": "未启用媒体分析"}
-        skip_images = bool(options.get('skip_unsupported_images') and not vision_profile.get('vision'))
-        skipped_notice = '当前模型不支持图片，已跳过图片内容'
-        if skip_images and message['kind'] == 'image':
-            return result | {'coverage': skipped_notice}
         parts = None
         executor = None
         try:
@@ -313,8 +310,8 @@ class MediaService:
                 progress_callback({'phase': 'extracting', 'label': '定位附件', 'completed_units': 0})
             data, suffix = await asyncio.to_thread(resolve_media, account, message, options.get("max_attachment_mb", 20))
             diagnostic_event('media.located', suffix=suffix, bytes=len(data))
-            signature = {"version": 2, "profile": vision_profile.get("id"), "model": vision_profile.get('model'),
-                         "revision": vision_profile.get("revision"), "suffix": suffix, 'skip_images': skip_images}
+            signature = {"version": 3, "profile": vision_profile.get("id"), "model": vision_profile.get('model'),
+                         "revision": vision_profile.get("revision"), "suffix": suffix, 'purpose': vision_profile.get('route', {}).get('feature')}
             if mode == 'overview':
                 signature.update(analysis_mode=mode, media_cursor=options.get('media_cursor'), overview_version=1)
             question = str(options.get('question') or '').strip()
@@ -336,12 +333,12 @@ class MediaService:
                     **{k: cached[k] for k in ('analysis_mode', 'coverage_detail') if k in cached}}
             if mode == 'overview':
                 return await self._overview(account, result, data, suffix, options, vision_profile, checkpoint,
-                    key, skip_images, unit_callback, progress_callback)
-            parts = iter([{ "label": "图片", "image": image_url(data)}]) if suffix == ".image" else iter_document(data, suffix, include_images=not skip_images)
+                    key, unit_callback, progress_callback)
+            parts = iter([{ "label": "图片", "image": image_url(data)}]) if suffix == ".image" else iter_document(data, suffix)
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='media-parser')
             text, index, units = [], -1, 0
             local_text = []
-            skipped, has_text = False, False
+            has_text = False
             while True:
                 checkpoint()
                 unit_started = time.monotonic()
@@ -355,12 +352,9 @@ class MediaService:
                 index += 1
                 checkpoint()
                 label = part["label"]
-                if part.get('skipped_image'):
-                    skipped = True
-                    continue
                 if "image" in part:
                     if not vision_profile.get("vision"):
-                        raise ValueError("该附件包含图片，请配置视觉模型后重试")
+                        raise ProviderFailure("该附件包含图片，请配置视觉模型后重试", reason="vision_required")
                     partial_key = f"{key}:{index}"
                     partial = self.store.get("media_cache", partial_key)
                     units += 1
@@ -375,7 +369,7 @@ class MediaService:
                         prompt = f"描述这份聊天资料中的{label}，完整提取可辨认文字、表格和关键信息。不能辨认的内容请说明。"
                         if question:
                             prompt += '\n重点核查本次问题：' + question
-                        description = await self.models.invoke(vision_profile, prompt, images=[part["image"]], account=account)
+                        description = await self.models.invoke(vision_profile, prompt, images=[part["image"]], account=account, checkpoint=checkpoint)
                         if not description.strip():
                             raise ValueError('视觉分析未返回可用内容')
                         self.store.put("media_cache", {"text": description}, id=partial_key, account=account)
@@ -399,10 +393,10 @@ class MediaService:
                 diagnostic_event('media.page.finished', index=index, duration_ms=(time.monotonic()-unit_started)*1000)
                 if progress_callback:
                     progress_callback({'phase': 'extracting', 'label': label, 'completed_units': index + 1})
-            if not has_text and not units and not skipped:
+            if not has_text and not units:
                 raise ValueError('附件未提取到可分析内容')
             combined = "\n".join(text)
-            coverage = ('已分析附件文字；' + skipped_notice) if skipped and has_text else (skipped_notice if skipped else '已分析')
+            coverage = '已分析'
             self.store.put("media_cache", {"text": combined, "units": units, 'parts_read': index + 1, 'coverage': coverage}, id=key, account=account)
             if progress_callback:
                 progress_callback({'phase': 'completed', 'label': '附件分析完成', 'completed_units': index + 1})

@@ -11,7 +11,8 @@ import threading
 import time
 
 from .. import chat_helpers as chat
-from ..account_identity import resolve_account_self_rowid
+from ..account_identity import resolve_account_self_rowid, resolve_account_self_username
+from ..sqlite_diagnostics import open_sqlite_readonly
 from ..account_workers import account_to_thread
 from ..app_paths import get_output_dir
 from ..independent_snapshot import _source_manifest
@@ -30,6 +31,72 @@ class AutoReplySourceError(WeChatBridgeError):
     def __init__(self, stage: str, message: str, status_code: int = 409):
         super().__init__(message, code="AUTO_REPLY_SOURCE_" + stage.upper(), status_code=status_code)
         self.stage = stage
+
+
+def verify_members(root, session):
+    with snapshot_read_scope(independent=True) as pins:
+        pins.clear()
+        selected = set(session['group_members'])
+        directory = resolve_account_database_dir(root)
+        try:
+            with closing(open_sqlite_readonly(directory / 'contact.db')) as db:
+                members = {row[0] for row in db.execute("""SELECT n.username FROM chat_room r
+                    JOIN chatroom_member m ON m.room_id=r.id JOIN name2id n ON n.rowid=m.member_id
+                    WHERE r.username=?""", (session['session_id'],))}
+        except sqlite3.Error as exc:
+            raise AutoReplySourceError('members', '读取群成员失败，请检查当前账号的通讯录快照') from exc
+        if not selected or resolve_account_self_username(root) in selected or not selected <= members:
+            raise AutoReplySourceError('members', '指定成员已退群或名单无效，请更新群成员名单')
+
+
+def _continuous(page, session_id, offset):
+    return (page['source'] == 'decrypted' and page['username'] == session_id and not page['warning']
+            and page['offset'] == offset and type(page['has_more']) is bool
+            and page['next_offset'] == (offset + len(page['messages']) if page['has_more'] else None))
+
+
+def _window(account, session_id, owner, newest, previous, lookback, checkpoint):
+    """Read back to the confirmed second, including every identity at that boundary."""
+    start = max(0, previous['time'] - lookback)
+
+    def gap(reason):
+        error = AutoReplySourceError('gap', f'{reason}，请重新核对缺失区间')
+        error.interval = dict(start=previous['time'], end=newest)
+        return error
+
+    if 'owner' in previous and owner != previous['owner']:
+        raise gap('快照中的本人身份发生变化')
+    if newest is None:
+        if previous['ids']:
+            raise gap('无法找到上次确认的消息')
+        return [], {'time': 0, 'ids': []}
+    messages, seen, offset, more = [], set(), 0, True
+    try:
+        with closing(iter_message_pages(account, session_id, start, None, descending=True,
+                                        checkpoint=checkpoint)) as pages:
+            for page in pages:
+                checkpoint()
+                if not more or not _continuous(page, session_id, offset) or not page['messages']:
+                    raise gap('消息分页不连续')
+                offset += len(page['messages'])
+                more = page['has_more']
+                for message in page['messages']:
+                    if message['identity'] in seen:
+                        continue
+                    if message['time'] > (messages[-1]['time'] if messages else newest):
+                        raise gap('消息顺序与快照不符')
+                    seen.add(message['identity'])
+                    messages.append(message)
+    except (KeyError, ValueError, OSError, sqlite3.Error) as exc:
+        raise gap('读取会话消息页失败') from exc
+    if more or not messages or messages[0]['time'] != newest:
+        raise gap('未能完整读取最新消息')
+    boundary = {m['identity'] for m in messages if m['time'] == previous['time']}
+    if not boundary.issuperset(previous['ids']) or newest < previous['time']:
+        raise gap('无法找到上次确认的消息')
+    # The reader merges shards by create_time, sort_seq and local_id. Keep that order within a second.
+    messages.reverse()
+    return messages, advance_cursor(messages)
 
 
 class AutoReplySource:
@@ -206,50 +273,76 @@ class AutoReplySource:
             raise AutoReplySourceError("conversation", "已验证快照中没有目标会话的准确消息表")
         return self_id, newest, min(context_times) if context_times else None
 
+    @staticmethod
+    def _verify_fresh(directory, source, deadline, checkpoint):
+        def fresh_checkpoint():
+            checkpoint()
+            if time.monotonic() >= deadline:
+                raise AutoReplySourceError("timeout", "新鲜快照核验超时", 504)
+        fresh_checkpoint()
+        manifest = json.loads((directory.parents[1] / "manifest.json").read_text(encoding="utf-8"))
+        if _source_manifest(source, checkpoint=fresh_checkpoint) != manifest["manifest"]:
+            raise AutoReplySourceError("stale", "微信数据文件与当前快照不一致，无法确认消息已同步；请等待同步完成后重试")
+        fresh_checkpoint()
+
+    async def introductions(self, account, owner, introducers, start, binding):
+        from .reply_style import verified_owner, verified_messages
+        deadline = await self._refresh(account)
+
+        def collect(checkpoint):
+            root, directory, source, current = self._snapshot(account, binding)
+            now = int(time.time())
+            conversations = {}
+            # Read every page in the same pinned generation. Cutting a busy chat at
+            # the first page could hide a second referral or a later correction.
+            for name in introducers:
+                if name == owner or verified_owner(root, name, checkpoint) != owner:
+                    raise AutoReplySourceError('changed', '介绍人会话与本人身份不符')
+                messages = conversations[name] = []
+                with closing(iter_message_pages(account, name, start, now, descending=True,
+                                                message_kind='text', checkpoint=checkpoint)) as pages:
+                    for page in pages:
+                        checkpoint()
+                        messages.extend(verified_messages(page, name, owner, 'text'))
+            self.verify_binding(account, current)
+            self._verify_fresh(directory, source, deadline, checkpoint)
+            return current, conversations
+
+        return await self._worker(account, collect)
+
     async def read(self, account, session_id, *, cursor=None, fresh=False, baseline=False,
-                   binding=None, needs_mentions=False):
+                   binding=None, needs_mentions=False, lookback=0):
         deadline = await self._refresh(account) if fresh else None
 
         def collect(checkpoint):
             account_dir, directory, source, current_binding = self._snapshot(account, binding)
             self_id, newest, context_start = self._layout(account_dir, session_id, needs_mentions, checkpoint)
-            latest = {"time": 0, "ids": []}
-            if newest is not None:
-                with closing(iter_message_pages(account, session_id, newest, newest,
-                        emit_cursor=True, checkpoint=checkpoint)) as pages:
-                    for page in pages:
-                        latest = advance_cursor(page["messages"], latest)
+            previous = {'time': newest or 0, 'ids': []} if baseline else cursor
+            if previous is None:
+                raise AutoReplySourceError('gap', '读取新消息需要已确认的会话起点')
+            messages, latest = _window(account, session_id, self_id, newest, previous, lookback, checkpoint)
             context = []
             if context_start is not None:
+                offset, more = 0, True
                 with closing(iter_message_pages(account, session_id, context_start, None,
                         descending=True, message_kind="text", page_size=CONTEXT_MESSAGES, checkpoint=checkpoint)) as pages:
                     for page in pages:
-                        context.extend(m for m in page["messages"] if m["media"]["type"] == 1)
+                        if not more or not _continuous(page, session_id, offset):
+                            raise AutoReplySourceError('gap', '会话上下文分页不连续，请重新核对')
+                        offset += len(page['messages'])
+                        more = page['has_more']
+                        context.extend(m for m in page["messages"] if m["media"]["type"] == 1 and not m["media"].get('isRevoked'))
                         if len(context) >= CONTEXT_MESSAGES:
                             break
+                if more and len(context) < CONTEXT_MESSAGES:
+                    raise AutoReplySourceError('gap', '会话上下文读取中断，请重新核对')
                 context = list(reversed(context[:CONTEXT_MESSAGES]))
-            messages, consumed = [], {"time": 0, "ids": []} if cursor is None else cursor
-            if baseline:
-                consumed = latest
-            else:
-                with closing(iter_message_pages(account, session_id, None, None,
-                        cursor=consumed, emit_cursor=True, checkpoint=checkpoint)) as pages:
-                    for page in pages:
-                        messages.extend(page["messages"])
-                        consumed = page["cursor"]
             self.verify_binding(account, current_binding)
             checkpoint()
             if fresh:
-                def fresh_checkpoint():
-                    checkpoint()
-                    if time.monotonic() >= deadline:
-                        raise AutoReplySourceError("timeout", "自动回复新鲜快照核验超时", 504)
-                fresh_checkpoint()
-                manifest = json.loads((directory.parents[1] / "manifest.json").read_text(encoding="utf-8"))
-                if _source_manifest(source, checkpoint=fresh_checkpoint) != manifest["manifest"]:
-                    raise AutoReplySourceError("stale", "微信数据文件与当前快照不一致，无法确认消息已同步；请等待同步完成后重新应用自动回复设置")
-                fresh_checkpoint()
+                self._verify_fresh(directory, source, deadline, checkpoint)
             return {"binding": current_binding, "self_id": self_id, "messages": messages,
-                    "cursor": consumed, "latest_cursor": latest, "context": context}
+                    "cursor": latest, "latest_cursor": latest, "context": context,
+                    "snapshotGeneration": directory.parents[1].name}
 
         return await self._worker(account, collect)

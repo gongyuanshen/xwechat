@@ -8,6 +8,7 @@ on:
       - 'src/wechat_decrypt_tool/ai/**'
       - 'src/wechat_decrypt_tool/local_search/**'
       - 'src/wechat_decrypt_tool/routers/ai*.py'
+      - 'src/wechat_decrypt_tool/routers/auto_reply.py'
       - 'src/wechat_decrypt_tool/routers/local_search.py'
       - 'src/wechat_decrypt_tool/resources/local_search*.json'
       - 'desktop/src/ai-notifications.cjs'
@@ -16,12 +17,12 @@ on:
       - 'desktop/tests/ai-*.test.cjs'
       - 'desktop/tests/renderer-startup.test.cjs'
       - 'tools/verify_ai_runtime.py'
+      - 'tools/tests/**'
       - 'frontend/components/**'
       - 'frontend/composables/useAiApi.js'
       - 'frontend/composables/useApi.js'
       - 'frontend/composables/chat/useChatSearch.js'
-      - 'frontend/tests/chat-calendar.test.js'
-      - 'src/wechat_decrypt_tool/chat_realtime_reader.py'
+      - 'frontend/tests/**'
       - 'src/wechat_decrypt_tool/routers/chat.py'
       - 'pyproject.toml'
       - 'uv.lock'
@@ -57,7 +58,7 @@ jobs:
         run: uv run python tools/verify_ai_runtime.py
       - run: npm ci
         working-directory: frontend
-      - run: npx vitest run
+      - run: npm test
         working-directory: frontend
       - run: npm run generate
         working-directory: frontend

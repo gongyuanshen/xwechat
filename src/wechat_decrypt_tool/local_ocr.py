@@ -3,6 +3,7 @@ import hashlib
 import io
 from pathlib import Path
 import threading
+import time
 import warnings
 from contextlib import contextmanager
 
@@ -99,6 +100,7 @@ class OcrJob:
         self.choice = manager.select('ocr', self.model, self.settings['device'], self.settings['device_identity'])
         self.ready = None
         self.device_history = []
+        self.last_elapsed_ms = None
         self.using_fallback, self.reason = self.choice.get('using_fallback', False), self.choice['reason']
 
     def _run(self, image):
@@ -112,6 +114,7 @@ class OcrJob:
 
     def recognize(self, image):
         global _last_runtime
+        started = time.perf_counter()
         try:
             result = self._run(image)
         except Exception as error:
@@ -123,8 +126,10 @@ class OcrJob:
                 raise
             self.using_fallback, self.reason = True, str(error)
             self.choice = self.manager.select('ocr', self.model, 'cpu', None)
+            started = time.perf_counter()
             # Only this failed, unreturned image is replayed; the scope then stays CPU.
             result = self._run(image)
+        self.last_elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
         if not self.device_history or self.device_history[-1] != self.choice['backend']:
             self.device_history.append(self.choice['backend'])
         status = self.metadata()
@@ -142,13 +147,16 @@ class OcrJob:
         return ENGINE_NAME + ' / ' + devices
 
     def metadata(self):
-        return {**(self.ready or {}), 'actual_device': self.choice['backend'] if self.device_history else None,
+        data = {**(self.ready or {}), 'actual_device': self.choice['backend'] if self.device_history else None,
                 'device_identity': self.choice['device_identity'], 'device_name': self.choice['device_name'],
                 'using_fallback': self.using_fallback, 'reason': self.reason,
                 'device_history': list(self.device_history), 'settings_revision': self.settings['revision'],
                 'requested_device': self.settings['device'], 'model': self.model,
                 'active': bool(self.ready and self.device_history),
-                'evidence': {key: self.ready[key] for key in ('gpu_nodes', 'cpu_nodes', 'stages')} if self.ready else {}}
+                'evidence': {key: self.ready[key] for key in ('gpu_nodes', 'cpu_nodes', 'stages', 'sample_ms') if key in self.ready} if self.ready else {}}
+        if self.last_elapsed_ms is not None:
+            data['elapsed_ms'] = self.last_elapsed_ms
+        return data
 
 
 def _record_inactive():

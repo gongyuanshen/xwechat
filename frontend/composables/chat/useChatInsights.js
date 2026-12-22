@@ -1,20 +1,17 @@
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { agentModelSelection } from '../../lib/agent-model-selection'
+import { approveModels, usesPlan } from '../../lib/ai-routing'
 
-const modelKey = choice => JSON.stringify(['profile_id', 'model_id', 'reasoning_effort', 'thinking_mode', 'thinking_budget'].map(key => choice[key] ?? null))
+const modelKey = choice => JSON.stringify(['profile_id', 'model_id', 'revision', 'reasoning_effort', 'thinking_mode', 'thinking_budget'].map(key => choice[key] ?? null))
 
-export function useChatInsights({ account, contact, open, api, shared }) {
+export function useChatInsights({ account, contact, open, api }) {
   const end = Math.floor(Date.now() / 1000)
   const range = reactive({ start: end - 7 * 86400, end })
-  const engine = ref('laya')
-  const localModel = ref(null), localLoading = ref(false), localBusy = ref(false), localError = ref(''), localModelPath = ref('')
   const selectedMember = ref(''), members = ref([]), membersLoading = ref(false)
   const tasks = ref([]), activeTask = ref(null), labels = ref({}), labelsEnabled = ref(false)
   const includeHidden = ref(false), historyConfirmation = ref(''), historyNotice = ref('')
   const loading = ref(false), busy = ref(false), error = ref('')
-  const profiles = ref([]), profilesLoading = ref(false), profilesError = ref('')
-  const modelSelection = agentModelSelection(shared, api.request)
-  const modelChoice = computed({ get: () => modelSelection.state.choice, set: value => { void modelSelection.choose(value) } })
+  const profilesLoading = ref(false), profilesError = ref('')
+  const modelChoice = ref({}), recognitionChoice = ref({}), draftUsesPlan = ref(false)
   const running = computed(() => ['queued', 'running'].includes(activeTask.value?.status))
   const member = computed({
     get: () => selectedMember.value,
@@ -24,43 +21,31 @@ export function useChatInsights({ account, contact, open, api, shared }) {
       selectedMember.value = value
     },
   })
-  const scope = computed(() => JSON.stringify([account.value, contact.value?.username, member.value, engine.value, engine.value === 'api' ? modelChoice.value : null]))
+  const scope = computed(() => JSON.stringify([account.value, contact.value?.username, member.value, modelChoice.value]))
   let generation = 0, selected = 0, detailRequest = 0, labelRequest = 0, memberRequest = 0, profilesRequest = 0, historyRequest = 0
-  let disposed = false, suspended = false, refreshing = false, refreshQueued = false, closeEvents, timer, localRequest = 0
+  let disposed = false, suspended = false, refreshing = false, refreshQueued = false, closeEvents, timer = null
   const invalidateDetail = () => { detailRequest++; refreshing = false; refreshQueued = false }
   const current = ticket => !disposed && ticket === generation
-  const query = () => ({ account: account.value, username: contact.value.username, member_username: member.value, engine: engine.value })
+  const query = () => ({ account: account.value, username: contact.value.username, member_username: member.value })
   const showError = (err, ticket) => { if (current(ticket)) error.value = `${err.message}${err.diagnostic_id ? ` · 诊断 ${err.diagnostic_id}` : ''}` }
   const loadProfiles = async () => {
     if (suspended) return
-    const ticket = ++profilesRequest, modelTicket = modelSelection.beginLoad()
+    const ticket = ++profilesRequest
     profilesLoading.value = true; profilesError.value = ''
     try {
       const data = await api.request('/settings')
       if (disposed || ticket !== profilesRequest) return
-      if (!Array.isArray(data.profiles)) throw new Error('模型配置返回格式异常')
-      profiles.value = data.profiles; modelSelection.loaded(data, modelTicket)
-    } catch (err) { if (!disposed && ticket === profilesRequest) profilesError.value = err.message }
+      const { effective, errors } = data.routing
+      modelChoice.value = effective.portrait ?? {}
+      recognitionChoice.value = effective.recognition ?? {}
+      draftUsesPlan.value = !!effective.draft && usesPlan(data.profiles, effective.draft.profile_id)
+      profilesError.value = [errors.portrait, errors.recognition].filter(Boolean).join('；')
+    } catch (err) {
+      if (!disposed && ticket === profilesRequest) {
+        profilesError.value = err.message; modelChoice.value = {}; recognitionChoice.value = {}; draftUsesPlan.value = false
+      }
+    }
     finally { if (!disposed && ticket === profilesRequest) profilesLoading.value = false }
-  }
-  const requestLocalModel = async (action, body) => {
-    if (suspended || localBusy.value || (!action && localLoading.value)) return
-    const request = ++localRequest
-    localLoading.value = !action; localBusy.value = Boolean(action); localError.value = ''
-    try {
-      const status = await api.request(`/insights/local-model${action ? `/${action}` : ''}`, action ? { method: 'POST', ...(body ? { body } : {}) } : undefined)
-      if (disposed || request !== localRequest) return
-      if (!['missing', 'downloading', 'verifying', 'ready', 'paused', 'failed'].includes(status.state) || !Number.isFinite(status.total_bytes) || !Number.isFinite(status.downloaded_bytes)) throw new Error('本地模型状态返回格式异常')
-      localModel.value = status
-    } catch (err) { if (!disposed && request === localRequest) localError.value = `${err.message}${err.diagnostic_id ? ` · 诊断 ${err.diagnostic_id}` : ''}` }
-    finally { if (!disposed && request === localRequest) { localLoading.value = false; localBusy.value = false } }
-  }
-  const loadLocalModel = () => requestLocalModel()
-  const downloadLocalModel = () => requestLocalModel('download')
-  const pauseLocalModel = () => requestLocalModel('pause')
-  const importLocalModel = () => {
-    if (!localModelPath.value.trim()) { localError.value = '请填写已有模型目录'; return }
-    return requestLocalModel('import', { path: localModelPath.value.trim() })
   }
   const loadLabels = async () => {
     if (suspended) return
@@ -109,26 +94,25 @@ export function useChatInsights({ account, contact, open, api, shared }) {
     if (suspended) return
     const ticket = generation, version = selected, request = ++historyRequest
     if (!account.value || !contact.value?.username) return
-    const taskId = activeTask.value?.id, selectedScope = query(), selectedModel = engine.value === 'api' ? { ...modelChoice.value } : null
+    const taskId = activeTask.value?.id, selectedScope = query(), selectedModel = { ...modelChoice.value }
     historyConfirmation.value = ''
     loading.value = true; error.value = ''
     try {
       const data = await api.request('/insights/tasks', { query: { ...selectedScope, include_hidden: includeHidden.value, limit: 50, offset: 0 } })
       if (!current(ticket) || version !== selected || request !== historyRequest) return
       if (!Array.isArray(data)) throw new Error('画像历史返回格式异常')
-      // 升级前任务未存 engine；这些任务明确属于 API 模式。
-      tasks.value = data.filter(t => (t.engine ?? 'api') === engine.value)
+      tasks.value = data
       if (taskId) {
         const currentTask = tasks.value.find(t => t.id === taskId)
         if (currentTask) await adopt(currentTask)
         return
       }
-      if (suspended || (selectedModel && (!selectedModel.profile_id || !selectedModel.model_id))) return
+      if (suspended || !selectedModel.profile_id || !selectedModel.model_id) return
       const saved = await api.request('/insights/tasks', { query: { ...selectedScope, include_hidden: true, limit: 1, offset: 0,
-        ...(selectedModel ? { selected_model: JSON.stringify(selectedModel) } : {}) } })
+        selected_model: JSON.stringify(selectedModel) } })
       if (!current(ticket) || version !== selected || request !== historyRequest) return
       if (!Array.isArray(saved)) throw new Error('已保存画像返回格式异常')
-      const restored = saved.find(t => (t.engine ?? 'api') === selectedScope.engine && (!selectedModel || modelKey(t.selected_model) === modelKey(selectedModel)))
+      const restored = saved.find(t => t.selected_model && modelKey(t.selected_model) === modelKey(selectedModel))
       if (restored) await adopt(restored)
     } catch (err) { if (version === selected && request === historyRequest) showError(err, ticket) }
     finally { if (current(ticket) && request === historyRequest) loading.value = false }
@@ -151,7 +135,7 @@ export function useChatInsights({ account, contact, open, api, shared }) {
     busy.value = true; loading.value = false; error.value = ''; historyNotice.value = ''; historyConfirmation.value = ''
     try {
       const result = await api.request(all ? '/insights/tasks/history' : `/insights/tasks/${encodeURIComponent(task.id)}/history`, {
-        method: 'DELETE', query: all ? selectedScope : { account: selectedScope.account },
+        method: 'DELETE', query: all ? { ...selectedScope, history_id: (task || tasks.value[0]).id } : { account: selectedScope.account },
       })
       if (!current(ticket) || version !== selected) return
       if (!Number.isInteger(result.removed) || result.removed < 0) throw new Error('移除画像历史返回格式异常')
@@ -169,10 +153,10 @@ export function useChatInsights({ account, contact, open, api, shared }) {
     busy.value = true; error.value = ''
     try {
       if (!account.value || !contact.value?.username) throw new Error('请选择账号和聊天')
-      if (engine.value === 'api' && (!modelChoice.value.profile_id || !profiles.value.some(p => p.id === modelChoice.value.profile_id))) throw new Error('请先选择可用模型')
-      if (engine.value === 'laya' && localModel.value?.state !== 'ready') throw new Error('本地模型尚未就绪，请先下载或导入并完成校验')
+      if (!modelChoice.value.profile_id) throw new Error('请先在设置 → AI 服务选择画像模型')
       if (!Number.isInteger(range.start) || !Number.isInteger(range.end) || range.start < 0 || range.end <= range.start) throw new Error('结束时间必须晚于开始时间')
-      const task = await api.request('/insights/tasks', { method: 'POST', body: { ...query(), start: range.start, end: range.end, selected_model: engine.value === 'api' ? { ...modelChoice.value } : null, reuse_existing: !force } })
+      if (!await approveModels(api.request, account.value, 'portrait', [modelChoice.value], () => current(ticket) && version === selected)) return
+      const task = await api.request('/insights/tasks', { method: 'POST', body: { ...query(), start: range.start, end: range.end, selected_model: { ...modelChoice.value }, reuse_existing: !force } })
       if (!current(ticket) || version !== selected) return
       includeHidden.value = false; historyConfirmation.value = ''; historyNotice.value = ''
       tasks.value = [task, ...tasks.value.filter(item => !item.history_hidden)]; await adopt(task)
@@ -209,6 +193,23 @@ export function useChatInsights({ account, contact, open, api, shared }) {
       if (!suspended && current(ticket) && event.kind === 'insight' && event.body.task_id === activeTask.value?.id) void refresh()
     })
   }
+  const stopPolling = () => {
+    if (timer !== null) {
+      clearInterval(timer)
+      timer = null
+    }
+  }
+  const syncPolling = () => {
+    if (!disposed && !suspended && open.value) {
+      if (timer === null) {
+        timer = setInterval(() => {
+          if (open.value && running.value) void refresh()
+        }, 3000)
+      }
+    } else {
+      stopPolling()
+    }
+  }
   watch([account, () => contact.value?.username], () => { selectedMember.value = ''; members.value = []; membersLoading.value = false; labelsEnabled.value = false }, { flush: 'sync' })
   watch(scope, () => {
     invalidateDetail()
@@ -216,32 +217,24 @@ export function useChatInsights({ account, contact, open, api, shared }) {
     includeHidden.value = false; historyConfirmation.value = ''; historyNotice.value = ''
     connect(); if (open.value) void loadHistory()
   }, { flush: 'sync' })
-  const loadEngine = () => { if (engine.value === 'api') void loadProfiles(); else void loadLocalModel() }
-  watch(engine, () => {
-    profilesRequest++; profilesLoading.value = false
-    if (open.value) loadEngine()
-  })
-  watch(open, value => { connect(); if (value) { loadEngine(); void loadHistory() } })
+  watch(open, value => { connect(); syncPolling(); if (value) { void loadProfiles(); void loadHistory() } })
   watch(labelsEnabled, value => { labelRequest++; if (value) void loadLabels(); else labels.value = {} })
-  const startPolling = () => {
-    timer = setInterval(() => {
-      if (open.value && running.value) void refresh()
-      if (open.value && engine.value === 'laya' && ['downloading', 'verifying'].includes(localModel.value?.state)) void loadLocalModel()
-    }, 3000)
-  }
   onMounted(() => {
-    if (open.value) { connect(); loadEngine(); void loadHistory() }
-    startPolling()
+    window.addEventListener('xwechat:ai-routing-changed', loadProfiles)
+    void loadProfiles()
+    if (open.value) { connect(); void loadHistory() }
+    syncPolling()
   })
-  onDeactivated(() => { suspended = true; closeEvents?.(); closeEvents = undefined; clearInterval(timer) })
+  onDeactivated(() => { suspended = true; closeEvents?.(); closeEvents = undefined; stopPolling() })
   onActivated(() => {
     if (!suspended) return
-    suspended = false; startPolling()
-    if (open.value) { connect(); loadEngine(); if (activeTask.value) void refresh(); else void loadHistory() }
+    suspended = false; syncPolling()
+    void loadProfiles()
+    if (open.value) { connect(); if (activeTask.value) void refresh(); else void loadHistory() }
   })
-  onUnmounted(() => { disposed = true; generation++; closeEvents?.(); clearInterval(timer) })
-  return { range, engine, localModel, localLoading, localBusy, localError, localModelPath, loadLocalModel, downloadLocalModel, pauseLocalModel, importLocalModel,
+  onUnmounted(() => { window.removeEventListener('xwechat:ai-routing-changed', loadProfiles); disposed = true; generation++; closeEvents?.(); stopPolling() })
+  return { range, recognitionChoice, draftUsesPlan,
     member, members, membersLoading, tasks, activeTask, labels, labelsEnabled, loading, busy, error, running,
     includeHidden, historyConfirmation, historyNotice, removeHistory,
-    profiles, profilesLoading, profilesError, modelSelection, modelChoice, loadProfiles, loadHistory, loadMembers, selectTask, create, cancel, refresh }
+    profilesLoading, profilesError, modelChoice, loadProfiles, loadHistory, loadMembers, selectTask, create, cancel, refresh }
 }

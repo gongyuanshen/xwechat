@@ -231,6 +231,22 @@ describe('echo world lifecycle', () => {
     } finally { wrapper.unmount() }
   })
 
+  it('pins only the current export frame, releasing it on privacy change and export exit', async () => {
+    const wrapper = mount(EchoWorld, { props: { year: 2024, data: empty(), scene: 1, exportMode: true } })
+    try {
+      const canvas = wrapper.get('canvas').element
+      const encode = vi.spyOn(canvas, 'toDataURL').mockReturnValue('data:image/png;base64,AA==')
+      await wrapper.vm.prepareCapture()
+      expect(encode).toHaveBeenCalledWith('image/png')
+      expect(wrapper.get('.echo-world__still').attributes('src')).toBe(encode.mock.results[0].value)
+      await wrapper.setProps({ privacy: true })
+      expect(wrapper.find('.echo-world__still').exists()).toBe(false)
+      await wrapper.vm.prepareCapture()
+      await wrapper.setProps({ exportMode: false })
+      expect(wrapper.find('.echo-world__still').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
   it('shows a WebGL failure without a ready event and rejects capture', async () => {
     gpu.fail = new Error('unavailable')
     const wrapper = mount(EchoWorld, { props: { year: 2024, data: empty(), scene: 0 } })

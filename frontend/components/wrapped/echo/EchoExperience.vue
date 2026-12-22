@@ -3,7 +3,7 @@
     <EchoWorld :key="worldKey" ref="world" :scene="scene" :year="year" :data="worldData" :selection="worldSelection" :privacy="privacy" :motion="motion" :export-mode="exportMode" @pick="pick" @error="worldFailed" />
     <div class="echo-shade" aria-hidden="true" />
     <div class="echo-ui">
-    <header class="echo-brand"><span class="echo-glyph">◌</span><div>回声异境<small>ECHOES / {{ year }}</small></div></header>
+    <header class="echo-brand"><span class="echo-glyph">◌</span><div>回声异境<small>ECHOES / {{ periodTag }}<template v-if="scopeBadgeText"> · {{ scopeBadgeText }}</template></small></div></header>
     <div class="echo-stamp" aria-hidden="true">ROOM <b>{{ String(scene).padStart(2, '0') }}</b>{{ info.kicker }}</div>
 
     <main :key="scene" class="echo-copy" data-world-block>
@@ -20,17 +20,18 @@
       </template>
       <template v-else-if="scene === 1">
         <h1>这一天，<br>回声特别响。</h1>
-        <template v-if="overview.peakDay"><p class="echo-lead">{{ overview.peakDay.date }} · 全年的收发峰值</p><p class="echo-number">{{ num(overview.peakDay.count) }}<small>条消息</small></p></template>
-        <p v-else class="echo-lead">这一年，还没有留下可统计的消息。</p>
+        <template v-if="overview.peakDay"><p class="echo-lead">{{ overview.peakDay.date }} · {{ isCustomRange ? '所选时段的收发峰值' : '全年的收发峰值' }}</p><p class="echo-number">{{ num(overview.peakDay.count) }}<small>条消息</small></p></template>
+        <p v-else class="echo-lead">{{ isCustomRange ? '所选时段还没有留下可统计的消息。' : '这一年，还没有留下可统计的消息。' }}</p>
         <p class="echo-caption">{{ overview.activeDays }} 个日子里，你与世界交换过消息。</p>
-        <div class="echo-actions"><button v-if="overview.peakDay" class="echo-primary" @click="detail('day',overview.peakDay.date)">回到这一天 ↗</button><button class="echo-secondary" @click="openLocal('calendar')">展开全年日历</button></div>
+        <div class="echo-actions"><button v-if="overview.peakDay" class="echo-primary" @click="detail('day',overview.peakDay.date)">回到这一天 ↗</button><button class="echo-secondary" @click="openLocal('calendar')">{{ isCustomRange ? '展开区间日历' : '展开全年日历' }}</button></div>
       </template>
       <template v-else-if="scene === 2">
         <h1>那一端，<br>有人接起回声。</h1>
         <p class="echo-lead">每一段往来，都有自己的节奏。</p>
         <label v-if="contacts.length" class="echo-select">接通一位联系人<select v-model.number="selection.contact"><option v-if="selection.contact===-1" :value="-1" disabled>此前选择已不在当前记录，请重新选择</option><option v-for="(person,i) in contacts" :key="person.username" :value="i">{{ personName(person,i) }}</option></select></label>
         <div v-if="contact" class="echo-facts"><div v-if="contact.totalMessages != null"><b>{{ num(contact.totalMessages) }}</b><span>条双方消息</span></div><div v-if="contact.replyCount != null"><b>{{ num(contact.replyCount) }}</b><span>次本人回复样本</span></div></div>
-        <p v-else class="echo-caption">{{ contacts.length ? '此前选中的联系人已不在当前记录，请重新选择。' : '没有可展示的单聊往来。' }}</p>
+        <div v-if="relationship" class="echo-facts"><div><b>{{ relationship.sentRatioPct }}%</b><span>本人发送占比</span></div><div><b>{{ relationship.balanceRatio }}</b><span>互动均衡度</span></div><div><b>{{ relationship.longestStreakDays }}</b><span>最长连续天</span></div></div>
+        <p v-else-if="!contact" class="echo-caption">{{ contacts.length ? '此前选中的联系人已不在当前记录，请重新选择。' : (activeChatScope?.isGroup ? '当前为单群聊分析；群内互动指标已汇总至关系洞察。' : '没有可展示的单聊往来。') }}</p>
         <p class="echo-caption">分别查看你和对方的回复分布，以及对应的真实消息。</p>
         <button v-if="contact" class="echo-primary" @click="detail('contact',contact.username)">展开双向往来 ↗</button>
       </template>
@@ -97,7 +98,7 @@
 
     <Teleport to="body"><dialog v-if="localPanel" ref="dialog" class="echo-local-dialog" :aria-label="localTitle" @cancel.prevent="closeOverlays"><div class="echo-dialog-top"><p>回声异境 / {{ year }}</p><button aria-label="关闭" @click="closeOverlays">×</button></div><h2>{{ localTitle }}</h2>
       <div v-if="localPanel==='map'" class="echo-map-grid"><button v-for="s in scenes" :key="s.id" @click="closeOverlays();$emit('scene',s.id)"><small>{{ String(s.id).padStart(2,'0') }} / {{ s.kicker }}</small><strong>{{ s.title }}</strong><span>{{ s.id===scene ? '你在这里' : '前往这个空间 ↗' }}</span></button></div>
-      <template v-else-if="localPanel==='calendar'"><p>每格为当天收发消息数，点击可查看具体记录。</p><label>月份 <select v-model.number="selection.calendarMonth"><option v-for="n in 12" :key="n" :value="n">{{ n }} 月</option></select></label><div class="echo-calendar-grid"><span v-for="d in ['一','二','三','四','五','六','日']" :key="d">{{ d }}</span><span v-for="n in calendarOffset" :key="`blank-${n}`"/><button v-for="(n,i) in calendar.counts" :key="i" :class="{ 'echo-calendar-peak':dateString(calendar.month,i+1)===overview.peakDay?.date }" :aria-label="`${dateString(calendar.month,i+1)}，${n}条收发消息`" @click="closeOverlays();detail('day',dateString(calendar.month,i+1))"><span>{{ i+1 }}</span><b>{{ num(n) }}</b></button></div><p class="echo-dialog-note">全年 {{ num(totalReceivedAndSent) }} 条收发 · {{ overview.activeDays }} 个活跃日</p></template>
+      <template v-else-if="localPanel==='calendar'"><p>每格为当天收发消息数，点击可查看具体记录。</p><label>月份 <select v-model.number="selection.calendarMonth"><option v-for="(bucket, idx) in calendarBuckets" :key="bucket.key || bucket.month" :value="isCustomRange ? idx : bucket.month">{{ bucket.label || `${bucket.month} 月` }}</option></select></label><div class="echo-calendar-grid"><span v-for="d in ['一','二','三','四','五','六','日']" :key="d">{{ d }}</span><span v-for="n in calendarOffset" :key="`blank-${n}`"/><button v-for="(n,i) in calendar.counts" :key="i" :class="{ 'echo-calendar-peak':calendarDateString(i)===overview.peakDay?.date }" :aria-label="`${calendarDateString(i)}，${n}条收发消息`" @click="closeOverlays();detail('day',calendarDateString(i))"><span>{{ calendarDayLabel(i) }}</span><b>{{ num(n) }}</b></button></div><p class="echo-dialog-note">{{ isCustomRange ? '区间' : '全年' }} {{ num(totalReceivedAndSent) }} 条收发 · {{ overview.activeDays }} 个活跃日</p></template>
       <template v-else-if="localPanel==='month' && month.winner"><p>{{ privacy ? '本月伙伴' : month.winner.displayName }} · {{ selection.month }} 月</p><dl><div><dt>互动量 · 40%</dt><dd>{{ num(month.raw.totalMessages) }} 条双方消息</dd></div><div><dt>回复速度 · 30%</dt><dd>{{ duration(month.raw.avgReplySeconds) }}</dd></div><div><dt>活跃天 · 20%</dt><dd>{{ month.raw.activeDays }} 天</dd></div><div><dt>时段覆盖 · 10%</dt><dd>{{ month.raw.timeBucketsCount }} 个时段</dd></div><div><dt>综合分数</dt><dd>{{ num(month.winner.score100) }} / 100</dd></div></dl><p class="echo-dialog-note">评选需要至少 8 条双方消息、双方各 3 条、1 次回复样本和 2 个活跃日。分数用来比较该月的记录，不代表关系的价值。</p><button class="echo-dialog-action" @click="closeOverlays();detail('contact',month.winner.username,'all',selection.month)">查看这位伙伴的本月往来 ↗</button></template>
       <template v-else-if="localPanel==='voice'"><dl><div><dt>发出 / 收到字符</dt><dd>{{ num(voice.sentChars) }} / {{ num(voice.receivedChars) }}</dd></div><div><dt>发出语音</dt><dd>{{ voice.voice.sentCount }} 条 · {{ duration(voice.voice.sentSeconds) }}</dd></div><div><dt>收到语音</dt><dd>{{ voice.voice.receivedCount }} 条 · {{ duration(voice.voice.receivedSeconds) }}</dd></div><div><dt>语音 / 视频通话</dt><dd>{{ voice.calls.voiceCount }} / {{ voice.calls.videoCount }} 次</dd></div><div><dt>通话记录总时长</dt><dd>{{ duration(voice.calls.totalSeconds) }}</dd></div><div><dt>接通 / 未接通或取消</dt><dd>{{ voice.calls.connectedCount }} / {{ voice.calls.missedOrCanceledCount }} 次</dd></div></dl><p class="echo-dialog-note">字符来自渲染后的消息文本，去除空白符，包含标点。语音和通话依据单聊记录计算，各自独立；记录时长不等于实际收听时长。</p><template v-if="voice.typedPhrases?.length"><h3>输入短句摘录</h3><p class="echo-dialog-note">从本人发送的中文短句中选取，摘录去除了空格；不代表年度高频排行。</p><div class="echo-typed-phrases"><span v-for="(p,i) in voice.typedPhrases" :key="i">{{ privacy ? `短句 ${i+1} · 内容已隐藏` : p.text }}</span></div><button class="echo-dialog-action" @click="closeOverlays();$emit('scene',5)">去广播厅查看完整短句与来源 ↗</button></template></template>
     </dialog></Teleport>
@@ -107,9 +108,9 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import EchoWorld from './EchoWorld.vue'
-import { ECHO_SCENES, cardData, calendarMonths, echoContacts, echoEmojis, echoNumber, echoDuration, periodDayCount, scheduleHours } from '~/lib/wrapped-echo-model'
+import { ECHO_SCENES, cardData, calendarMonths, echoContacts, echoEmojis, echoNumber, echoDuration, periodDayCount, rangeCalendarMonths, rangeDayCount, scheduleHours, worldCalendarMonths } from '~/lib/wrapped-echo-model'
 
-const props=defineProps({scene:{type:Number,required:true},year:{type:Number,required:true},cards:{type:Object,required:true},privacy:{type:Boolean,default:true},motion:{type:Boolean,default:true},exportMode:{type:Boolean,default:false},resolveMedia:{type:Function,default:url=>url}})
+const props=defineProps({scene:{type:Number,required:true},year:{type:Number,required:true},cards:{type:Object,required:true},scope:{type:Object,default:null},privacy:{type:Boolean,default:true},motion:{type:Boolean,default:true},exportMode:{type:Boolean,default:false},resolveMedia:{type:Function,default:url=>url}})
 const emit=defineEmits(['scene','retry','detail','share','error'])
 const scenes=ECHO_SCENES, num=echoNumber, duration=echoDuration
 const root=ref(null),world=ref(null),worldKey=ref(0),renderError=ref(''),localPanel=ref(''),dialog=ref(null)
@@ -124,16 +125,24 @@ const ready=computed(()=>info.value.cards.every(id=>props.cards[id]?.status==='o
 const canRetry=computed(()=>info.value.cards.some(id=>['building','error'].includes(props.cards[id]?.status)))
 const pendingMessage=computed(()=>failedCard.value?'本章读取失败。':canRetry.value?'聊天索引正在准备，完成后可重新读取本章。':'正在寻找这一年的回声…')
 const overview=computed(()=>cardData(props.cards,0)),schedule=computed(()=>cardData(props.cards,1)),voice=computed(()=>cardData(props.cards,2))
+const activeTimeRange=computed(()=>props.scope?.timeRange||overview.value?.timeRange||null)
+const isCustomRange=computed(()=>Boolean(activeTimeRange.value?.isCustom&&activeTimeRange.value?.startDate&&activeTimeRange.value?.endDate))
+const activeChatScope=computed(()=>props.scope?.chatScope||overview.value?.chatScope||null)
+const relationship=computed(()=>overview.value?.relationship||null)
+const periodTag=computed(()=>isCustomRange.value?`${activeTimeRange.value.startDate} ~ ${activeTimeRange.value.endDate}`:String(props.year))
+const scopeBadgeText=computed(()=>!activeChatScope.value?'':props.privacy?(activeChatScope.value.isGroup?'单群聊（已匿名）':'单聊（已匿名）'):activeChatScope.value.displayName)
 const contacts=computed(()=>echoContacts(cardData(props.cards,3))),contact=computed(()=>contacts.value[selection.contact])
 const month=computed(()=>cardData(props.cards,4)?.months[selection.month-1])
 const phrases=computed(()=>{const words=cardData(props.cards,6)?.keywords||[];return words.map(p=>({...p,count:selection.phraseMonth?p.monthlyCounts[selection.phraseMonth-1]:p.count})).filter(p=>p.count>0).sort((a,b)=>selection.phraseOrder==='text'?a.word.localeCompare(b.word,'zh-CN'):b.count-a.count||a.word.localeCompare(b.word,'zh-CN'))}),phrase=computed(()=>phrases.value[selection.phrase])
 const emojis=computed(()=>echoEmojis(cardData(props.cards,5),props.resolveMedia).filter(e=>e.kind===selection.emojiKind)),emoji=computed(()=>emojis.value[selection.emoji])
-const months=computed(()=>overview.value?calendarMonths(props.year,overview.value.annualHeatmap.dailyCounts):[])
-const calendar=computed(()=>months.value[selection.calendarMonth-1])
-const calendarOffset=computed(()=>(new Date(Date.UTC(props.year,selection.calendarMonth-1,1)).getUTCDay()+6)%7)
+const months=computed(()=>overview.value?worldCalendarMonths(props.year,overview.value.annualHeatmap.dailyCounts,activeTimeRange.value):[])
+const calendarBuckets=computed(()=>!overview.value?[]:(isCustomRange.value?rangeCalendarMonths(activeTimeRange.value.startDate,activeTimeRange.value.endDate,overview.value.annualHeatmap.dailyCounts):calendarMonths(props.year,overview.value.annualHeatmap.dailyCounts)))
+const calendar=computed(()=>isCustomRange.value?(calendarBuckets.value[selection.calendarMonth]||calendarBuckets.value[0]):(calendarBuckets.value[selection.calendarMonth-1]||calendarBuckets.value[0]))
+const calendarOffset=computed(()=>isCustomRange.value?(calendar.value?.firstWeekdayOffset||0):(new Date(Date.UTC(props.year,(calendar.value?.month??selection.calendarMonth)-1,1)).getUTCDay()+6)%7)
 const hours=computed(()=>schedule.value?scheduleHours(schedule.value.matrix,selection.period):[])
-const hourValue=computed(()=>hours.value[selection.hour]/(selection.average?periodDayCount(props.year,selection.period):1))
-const totalReceivedAndSent=computed(()=>months.value.reduce((s,m)=>s+m.counts.reduce((a,b)=>a+b,0),0))
+const hourDenominator=computed(()=>isCustomRange.value?Math.max(1,rangeDayCount(activeTimeRange.value.startDate,activeTimeRange.value.endDate,selection.period)):periodDayCount(props.year,selection.period))
+const hourValue=computed(()=>hours.value[selection.hour]/(selection.average?hourDenominator.value:1))
+const totalReceivedAndSent=computed(()=>overview.value?overview.value.annualHeatmap.dailyCounts.reduce((a,b)=>a+b,0):0)
 const contactStart=computed(()=>Math.max(0,Math.floor(selection.contact/3)*3)),phraseStart=computed(()=>Math.max(0,Math.floor(selection.phrase/5)*5)),emojiStart=computed(()=>Math.max(0,Math.floor(selection.emoji/5)*5))
 const worldData=computed(()=>({months:months.value,hours:hours.value,contacts:contacts.value.slice(contactStart.value,contactStart.value+3),phrases:phrases.value.slice(phraseStart.value,phraseStart.value+5),emojis:emojis.value.slice(emojiStart.value,emojiStart.value+5)}))
 const worldSelection=computed(()=>({month:selection.month,hour:selection.hour,contact:selection.contact-contactStart.value,phrase:selection.phrase-phraseStart.value,emoji:selection.emoji-emojiStart.value,metric:selection.metric,gather:selection.gather}))
@@ -154,8 +163,10 @@ function setSelection(value){const {targets,...controls}=value;selectionRestored
 watch(()=>[props.cards[3]?.status,props.cards[6]?.status,props.cards[5]?.status,contacts.value,phrases.value,emojis.value],applyReadingTargets)
 function personName(person,index){return props.privacy?`联系人 ${index+1}`:person.displayName}
 function dateString(month,day){return `${props.year}-${String(month).padStart(2,'0')}-${String(day).padStart(2,'0')}`}
+function calendarDateString(dayIndex){return isCustomRange.value?calendar.value.dates[dayIndex]:dateString(calendar.value.month,dayIndex+1)}
+function calendarDayLabel(dayIndex){return isCustomRange.value?Number(calendar.value.dates[dayIndex].slice(8,10)):dayIndex+1}
 function detail(kind,value,period='all',month=null){emit('detail',{kind,value,period,...(month?{month}:{})})}
-function pick(kind,value){if(props.exportMode)return;if(kind==='entry')emit('scene',1);else if(kind==='chapter')emit('scene',value);else if(kind==='share')emit('share');else if(kind==='month'){selection.month=value;selection.calendarMonth=value;if(props.scene===1)openLocal('calendar')}else if(kind==='contact')selection.contact=contactStart.value+value;else if(kind==='phrase')selection.phrase=phraseStart.value+value;else if(kind==='emoji')selection.emoji=emojiStart.value+value;else if(kind==='hour')selection.hour=value;else if(kind==='metric')selection.metric=value}
+function pick(kind,value){if(props.exportMode)return;if(kind==='entry')emit('scene',1);else if(kind==='chapter')emit('scene',value);else if(kind==='share')emit('share');else if(kind==='month'){selection.month=value;if(isCustomRange.value){const idx=calendarBuckets.value.findIndex(b=>b.month===value);selection.calendarMonth=idx>=0?idx:0}else selection.calendarMonth=value;if(props.scene===1)openLocal('calendar')}else if(kind==='contact')selection.contact=contactStart.value+value;else if(kind==='phrase')selection.phrase=phraseStart.value+value;else if(kind==='emoji')selection.emoji=emojiStart.value+value;else if(kind==='hour')selection.hour=value;else if(kind==='metric')selection.metric=value}
 async function openLocal(panel){previousFocus=document.activeElement;localPanel.value=panel;await nextTick();dialog.value.showModal()}
 function closeOverlays(){dialog.value?.close();localPanel.value='';previousFocus?.focus();previousFocus=null}
 function worldFailed(error){renderError.value=error.message;emit('error',error)}
@@ -163,7 +174,14 @@ function mediaFailed(){worldFailed(new Error('这枚表情的图片读取失败�
 function retryWorld(){renderError.value='';worldKey.value++}
 function navigateKey(event){if(props.exportMode||localPanel.value||event.altKey||event.ctrlKey||event.metaKey||/INPUT|SELECT|TEXTAREA|BUTTON/.test(event.target.tagName))return;if(event.key==='ArrowRight'&&props.scene<9){event.preventDefault();emit('scene',props.scene+1)}if(event.key==='ArrowLeft'&&props.scene>0){event.preventDefault();emit('scene',props.scene-1)}}
 watch(()=>props.scene,()=>{closeOverlays();renderError.value=''})
-watch(()=>overview.value?.peakDay?.date,date=>{if(date)selection.calendarMonth=Number(date.slice(5,7))},{immediate:true})
+watch(()=>[overview.value?.peakDay?.date,isCustomRange.value,calendarBuckets.value.length],([date,custom])=>{
+  if(custom){
+    if(date){const idx=calendarBuckets.value.findIndex(b=>b.key===date.slice(0,7));selection.calendarMonth=idx>=0?idx:0}
+    else selection.calendarMonth=0
+    return
+  }
+  if(date)selection.calendarMonth=Number(date.slice(5,7))
+},{immediate:true})
 watch(()=>schedule.value, data=>{if(data&&!selectionRestored){const h=scheduleHours(data.matrix);selection.hour=h.indexOf(Math.max(...h))}},{immediate:true})
 watch(()=>props.exportMode,active=>{if(active)closeOverlays()})
 watch(()=>props.privacy,()=>{renderError.value=''})
@@ -196,9 +214,13 @@ defineExpose({closeOverlays,getSelection,setSelection,getWorldState:()=>world.va
 .echo-readout{position:absolute;right:6.2%;bottom:18%;width:22%;padding:1.5em;background:#102027b8;backdrop-filter:blur(12px);border-top:1px solid #dce6c888}.echo-readout h2{font:400 1.6em/1.5 'STSong','SimSun',serif;margin:.4em 0;overflow-wrap:anywhere}.echo-readout p:not(.echo-eyebrow){font-size:.81em;line-height:1.9;color:var(--muted)}.echo-readout>span{display:block;border-top:1px solid var(--line);padding-top:1em;margin-top:1.2em;color:var(--acid);font-size:.72em}.echo-hint{position:absolute;right:6.2%;bottom:11%;max-width:38%;font-size:.74em;color:var(--muted);pointer-events:none;text-align:right}.echo-journey{position:absolute;bottom:0;left:0;right:0;height:9%;min-height:52px;padding:0 4%;display:flex;align-items:center;justify-content:space-between;border-top:1px solid var(--line);background:#07121982;backdrop-filter:blur(8px)}.echo-journey button{background:transparent;border:0;font-size:.8em}.echo-nav-tools{display:flex;gap:1em}.echo-reset{color:var(--muted)!important}.echo-map{color:var(--muted)!important}.echo-dots{display:flex;gap:.4em}.echo-dots button{padding:.4em .6em;font:.82em Consolas,monospace;min-width:2.5em;border-bottom:1px solid transparent}.echo-dots button[aria-current=page]{color:var(--acid);border-bottom-color:var(--acid)}.echo-arrows{display:flex;align-items:center;gap:1em}.echo-arrows button{font-size:1.5em;min-height:1.7em}.echo-arrows span{font:.8em Consolas,monospace}.echo-error{padding:.8em;border-left:2px solid #ffb199;background:#322524;color:#ffcebf;font-size:.84em;line-height:1.7}.echo-error button{background:transparent;border:1px solid #ba8e83;padding:.3em .8em;margin-left:.5em}.echo-state{font-size:1em;line-height:1.8;color:var(--muted)}.echo-capture .echo-phrase-filters,.echo-capture .echo-actions,.echo-capture .echo-tabs,.echo-capture .echo-select,.echo-capture .echo-range input,.echo-capture .echo-check,.echo-capture .echo-copy>button{display:none}.echo-still .echo-copy{animation:none}.echo-capture .echo-copy{overflow:visible;animation:none}@keyframes echo-arrive{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:translateY(0)}}@media(prefers-reduced-motion:reduce){.echo-copy{animation:none}}
 @container (max-aspect-ratio: 1.15){.echo-ui{--ui:3.4cqw}.echo-shade{background:linear-gradient(180deg,#071113b0,transparent 26%,#07111350 50%,#071113e6 86%)}.echo-brand{top:3.5%;left:7%;font-size:1.05em}.echo-stamp{right:7%;top:4%;font-size:.6em}.echo-stamp b{font-size:2.3em}.echo-copy{top:17%;width:88%;max-height:65%;padding:0 1% 2% 0}.echo-copy h1{font-size:8.5cqw;line-height:1.23;max-width:90%}.echo-lead{max-width:90%;font-size:1em}.echo-readout{display:none}.echo-number{font-size:12cqw}.echo-time{font-size:8cqw}.echo-caption{font-size:.88em;max-width:94%}.echo-primary,.echo-secondary{font-size:.91em!important}.echo-select,.echo-range{max-width:95%;font-size:.92em}.echo-tabs button{font-size:.85em}.echo-hint{display:none}.echo-journey{height:12%;padding:1% 6%;min-height:0;flex-wrap:wrap;align-content:center;gap:.35em}.echo-map{font-size:.9em!important}.echo-arrows{margin-left:auto}.echo-dots{order:3;width:100%;justify-content:space-between;gap:0}.echo-dots button{min-width:0;min-height:2em;font-size:.86em;padding:.3em .4em}.echo-facts{gap:2em}.echo-person{font-size:1.8em}.echo-emoji-fact img{width:3.6em;height:3.6em}}
 @container (min-aspect-ratio: 1.15) and (max-height: 700px){.echo-brand{top:9%}.echo-copy{top:23%;max-height:64%}.echo-copy h1{font-size:5.8cqh}.echo-lead{margin:.6em 0}.echo-caption{margin:.7em 0}.echo-actions{margin-top:.9em}.echo-number{font-size:8cqh}.echo-facts{margin:.8em 0}.echo-range,.echo-select,.echo-tabs{margin:.8em 0}.echo-readout{bottom:17%}.echo-time{font-size:5.5cqh}}
+html[data-compositor='software'] .echo-secondary{-webkit-backdrop-filter:none;backdrop-filter:none;background:#102524e6}
+html[data-compositor='software'] .echo-readout{-webkit-backdrop-filter:none;backdrop-filter:none;background:#102027eb}
+html[data-compositor='software'] .echo-journey{-webkit-backdrop-filter:none;backdrop-filter:none;background:#071219e8}
 </style>
 
 <style>
 .echo-local-dialog{box-sizing:border-box;color:#f1eedc;background:#122126;border:1px solid #61736c;padding:28px;width:min(820px,calc(100vw - 32px));max-height:calc(100dvh - 32px);margin:auto;overflow:auto;font:14px/1.8 'Microsoft YaHei',sans-serif;box-shadow:0 30px 120px #000a;touch-action:pan-y}.echo-local-dialog::backdrop{background:#030a0dcc;backdrop-filter:blur(8px)}.echo-local-dialog button,.echo-local-dialog select{font:inherit;cursor:pointer;color:inherit;min-height:44px}.echo-local-dialog button:focus-visible,.echo-local-dialog select:focus-visible{outline:2px solid #deecaa;outline-offset:3px}.echo-dialog-top{display:flex;justify-content:space-between;align-items:center;color:#c5ccbd;font:11px Consolas,monospace;letter-spacing:.12em}.echo-dialog-top button{border:0;background:none;font:28px Arial;min-width:44px}.echo-local-dialog h2{font:400 34px/1.4 'STSong','SimSun',serif;margin:20px 0}.echo-map-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.echo-map-grid button{border:1px solid #65786b;background:linear-gradient(150deg,#243939,#17252b);padding:20px;text-align:left}.echo-map-grid small{font:10px Consolas,monospace;color:#deecaa}.echo-map-grid strong{display:block;font:400 20px 'STSong','SimSun',serif;margin:16px 0 8px}.echo-map-grid span{font-size:11px;color:#c5ccbd}.echo-local-dialog select{background:#203238;border:1px solid #61736c;margin-left:12px;padding:0 16px}.echo-calendar-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px;margin:24px 0;text-align:center}.echo-calendar-grid button{border:1px solid #526d65;background:#203b38;padding:7px 3px;font-size:12px}.echo-calendar-grid button span,.echo-calendar-grid button b{display:block}.echo-calendar-grid button b{font:17px 'Bahnschrift',Arial,sans-serif;margin-top:4px}.echo-calendar-grid .echo-calendar-peak{background:#deecaa;color:#19261c}.echo-local-dialog dl>div{display:flex;align-items:center;justify-content:space-between;gap:20px;border-bottom:1px solid #dbe7c633;padding:16px 0}.echo-local-dialog dd{margin:0;text-align:right;font-size:17px;color:#deecaa}.echo-local-dialog dt{color:#c5ccbd}.echo-dialog-note{padding:14px;border-left:2px solid #a5bd89;background:#203234;font-size:12px;line-height:1.9;color:#cbd4c4;margin-top:24px}.echo-typed-phrases{display:flex;flex-wrap:wrap;gap:10px}.echo-typed-phrases span{border:1px solid #61736c;padding:8px 14px}.echo-dialog-action{border:1px solid #deecaa;background:#deecaa;color:#19261c!important;padding:10px 20px;margin-top:12px}
 @media(max-width:500px){.echo-local-dialog{padding:20px;font-size:13px}.echo-local-dialog h2{font-size:28px}.echo-map-grid{gap:8px}.echo-map-grid button{padding:13px}.echo-map-grid strong{font-size:17px}.echo-map-grid small{font-size:9px}.echo-calendar-grid{gap:4px}.echo-calendar-grid button b{font-size:14px}.echo-local-dialog dd{font-size:15px}}
+html[data-compositor='software'] .echo-local-dialog::backdrop{-webkit-backdrop-filter:none;backdrop-filter:none;background:#030a0de6}
 </style>

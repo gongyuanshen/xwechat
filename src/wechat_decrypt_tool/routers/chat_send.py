@@ -1,46 +1,96 @@
 """
 src/wechat_decrypt_tool/routers/chat_send.py
 ============================================
-FastAPI Router for WeChat message sending, status probing, and AI reply suggestion.
-Adheres strictly to Debug-First Policy (no silent fallbacks, Let-it-Fail, fail-fast).
+FastAPI Router for native-hook WeChat message sending, read-only status/probe,
+and AI reply suggestion.
+
+All legacy UIA / minimized-silent send modes and `/chat/send/mode` routes have
+been removed. `/chat/send/image` and `/chat/send/file` fail fast with HTTP 422
+(`WECHAT_NATIVE_ATTACHMENT_UNSUPPORTED`).
 """
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime
+import inspect
 import time
-from typing import Literal, Optional
+from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.routing import APIRoute
-from langchain_core.messages import HumanMessage, SystemMessage
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from ..access_control import local_only
 from ..ai.messages import read_messages
-from ..ai.model_selection import SelectedModel, selected_model
+from .ai_request import watch_request
+from ..ai.model_access import target
+from ..ai.model_selection import SelectedModel, reference
 from ..ai.providers import ProviderFailure
 from ..ai.service import AIService, get_ai_service
-from ..logging_config import get_logger
-from ..wechat_ui_bridge import (
-    FileSendReceipt,
-    SendReceipt,
-    WeChatBridge,
-    WeChatStatus,
+from ..ai.diagnostics import event
+from ..native_send.errors import NativeAttachmentUnsupportedError, NativeValidationError
+from ..native_send.models import (
+    MESSAGE_LEDGER_STATUSES,
+    AbiStatusKind,
+    ConfirmationKind,
+    MessageLedgerEntry,
+    MessageLedgerStatus,
+    MessageReviewResolution,
+    NativeMentionTarget,
+    NativeProbeReport,
+    NativeQuoteAction,
+    NativeSendAction,
+    NativeSendReceipt,
+    validate_intent_id,
+    validate_review_note,
+    validate_send_receipt,
 )
+from ..wechat_ui_bridge import WeChatBridge
 
-logger = get_logger(__name__)
 
 router = APIRouter(route_class=APIRoute)
 
 
 # ---------------------------------------------------------------------------
-# Request & Response Schemas
+# Request & Response Schemas (Spec Section 7.1)
 # ---------------------------------------------------------------------------
+class QuoteInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    message_key: str = Field(..., min_length=1, max_length=1024, validation_alias=AliasChoices("message_key", "messageKey"))
+    server_id: str = Field(..., validation_alias=AliasChoices("server_id", "serverId"))
+    local_id: int = Field(..., gt=0, validation_alias=AliasChoices("local_id", "localId"))
+    create_time: int = Field(..., gt=0, validation_alias=AliasChoices("create_time", "createTime"))
+    local_type: int = Field(default=1, ge=0, validation_alias=AliasChoices("local_type", "localType"))
+    author_id: str = Field(..., min_length=1, max_length=256, validation_alias=AliasChoices("author_id", "authorId"))
+    display_name: str = Field(..., min_length=1, max_length=200, validation_alias=AliasChoices("display_name", "displayName"))
+    text: str = Field(..., min_length=1, max_length=12000)
+    fingerprint: str = Field(..., min_length=64, max_length=64)
+
+    @field_validator("server_id", mode="before")
+    @classmethod
+    def coerce_server_id(cls, value: Any) -> str:
+        if isinstance(value, bool) or value is None:
+            raise ValueError("server_id 无效")
+        return str(value).strip()
+
+
+class MentionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    member_id: str = Field(..., min_length=1, max_length=256, validation_alias=AliasChoices("member_id", "memberId"))
+    display_name: str = Field(..., min_length=1, max_length=200, validation_alias=AliasChoices("display_name", "displayName"))
+
+
 class SendChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     account: str = Field(..., min_length=1, description="当前登录微信账号/目录名")
     username: str = Field(..., min_length=1, description="目标联系人或群聊 username (如 wxid_xxx 或 xxx@chatroom)")
-    display_name: Optional[str] = Field(None, description="目标联系人或群聊展示名称 (优先作为会话搜索标题)")
+    display_name: Optional[str] = Field(None, description="目标联系人或群聊展示名称（仅作展示，原生发送按 username 定向）")
     content: str = Field(..., min_length=1, description="待发送的消息正文")
+    intent_id: Optional[str] = Field(None, min_length=1, max_length=128, description="可选幂等意图 ID")
+    quote: Optional[QuoteInput] = Field(None, description="可选私聊原生引用消息元数据")
+    mentions: Optional[list[MentionInput]] = Field(None, description="可选群聊 @成员列表（禁止 notify@all）")
 
     @field_validator("account", "username", "content")
     @classmethod
@@ -50,64 +100,105 @@ class SendChatRequest(BaseModel):
             raise ValueError("字段不能为空或纯空白字符")
         return v
 
+    @field_validator("intent_id")
+    @classmethod
+    def validate_optional_intent_id(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        try:
+            return validate_intent_id(v)
+        except NativeValidationError as exc:
+            raise ValueError(exc.detail) from exc
+
 
 class SendChatResponse(BaseModel):
-    success: bool = True
+    success: bool
+    account: str
     session: str
+    operation_id: str
+    intent_id: str
+    status: MessageLedgerStatus
     content_length: int
     duration_ms: float
     timestamp: float
+    confirmation: ConfirmationKind
+    server_message_id: Optional[str] = None
+    local_id: Optional[int] = None
+
+
+class SendOperationItem(BaseModel):
+    operation_id: str
+    intent_id: str
+    account: str
+    username: str
+    status: MessageLedgerStatus
+    attempted: bool
+    needs_review: bool
+    confirmation: Optional[ConfirmationKind] = None
+    local_id: Optional[int] = None
+    server_message_id: Optional[str] = None
+    error_code: Optional[str] = None
+    retry_count: int = 0
+    created_at: float
+    updated_at: float
+    review_resolution: Optional[MessageReviewResolution] = None
+    review_note: str = ""
+    reviewed_at: Optional[float] = None
+
+
+class SendOperationsListResponse(BaseModel):
+    status: str = "success"
+    total: int
+    needs_review_count: int
+    operations: list[SendOperationItem]
+
+
+class ReviewSendOperationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resolution: MessageReviewResolution
+    note: str = Field(default="", max_length=1024)
+
+    @field_validator("note")
+    @classmethod
+    def _validate_note(cls, value: str) -> str:
+        try:
+            return validate_review_note(value)
+        except NativeValidationError as exc:
+            raise ValueError(exc.detail) from exc
+
+
+class ReviewSendOperationResponse(BaseModel):
+    status: str = "success"
+    operation: SendOperationItem
 
 
 class SendImageRequest(BaseModel):
-    account: str = Field(..., min_length=1, description="当前登录微信账号/目录名")
-    username: str = Field(..., min_length=1, description="目标联系人或群聊 username")
-    display_name: Optional[str] = Field(None, description="目标展示名称，优先作为会话搜索标题")
-    image_path: str = Field(..., min_length=1, description="单张本地 JPG/JPEG/PNG 图片的绝对路径")
-
-    @field_validator("account", "username", "image_path")
-    @classmethod
-    def validate_non_empty(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("字段不能为空或纯空白字符")
-        return value
-
-
-class SendImageResponse(BaseModel):
-    success: bool
-    session: str
-    image_name: str
-    image_format: Literal["JPEG", "PNG"]
-    image_size_bytes: int
-    duration_ms: float
-    timestamp: float
-    confirmation: Literal["local_outgoing_image"]
-    server_id: str = Field(..., pattern=r"^[1-9][0-9]*$")
-    match_kind: Literal["exact_bytes", "exact_rgba"]
-    generation: str
+    account: Optional[str] = Field(None, description="当前登录微信账号/目录名")
+    username: Optional[str] = Field(None, description="目标联系人或群聊 username")
+    display_name: Optional[str] = Field(None, description="目标展示名称")
+    image_path: Optional[str] = Field(None, description="图片路径（原生注入版本暂不支持）")
 
 
 class SendFileRequest(BaseModel):
-    account: str = Field(..., min_length=1, description="当前登录微信账号/目录名")
-    username: str = Field(..., min_length=1, description="目标联系人或群聊 username")
-    display_name: Optional[str] = Field(None, description="目标展示名称，优先作为会话搜索标题")
-    file_path: str = Field(..., min_length=1, description="单个本地普通文件的绝对路径；JPG/JPEG/PNG 使用图片接口")
-
-    @field_validator("account", "username", "file_path")
-    @classmethod
-    def validate_non_empty(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("字段不能为空或纯空白字符")
-        return value
+    account: Optional[str] = Field(None, description="当前登录微信账号/目录名")
+    username: Optional[str] = Field(None, description="目标联系人或群聊 username")
+    display_name: Optional[str] = Field(None, description="目标展示名称")
+    file_path: Optional[str] = Field(None, description="文件路径（原生注入版本暂不支持）")
 
 
-class SendFileResponse(BaseModel):
-    success: bool
-    session: str
-    file_name: str
-    file_size_bytes: int
-    duration_ms: float
-    timestamp: float
+class NativeChannelStatusResponse(BaseModel):
+    ready: bool
+    wechat_version: Optional[str] = None
+    abi_status: AbiStatusKind
+    account_matched: Optional[bool]
+    quarantined: bool
+    can_quote: bool
+    can_mention_members: bool
+    can_send_group: bool
+    can_accept_friend: bool
+    detail: str = ""
+    error_code: Optional[str] = None
 
 
 class WeChatStatusResponse(BaseModel):
@@ -116,14 +207,22 @@ class WeChatStatusResponse(BaseModel):
     window_found: bool
     hwnd: Optional[int] = None
     locked: bool
+    native: NativeChannelStatusResponse
+
+
+class NativeProbeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    account: Optional[str] = Field(None, description="要执行只读自检的微信账号标识")
 
 
 class SuggestReplyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     account: str = Field(..., min_length=1, description="微信账号标识")
     username: str = Field(..., min_length=1, description="联系人或群聊 username")
     display_name: Optional[str] = Field(None, description="联系人或群聊展示名")
+    selected_model: SelectedModel
     count: int = Field(default=10, ge=1, le=20, description="读取最近消息数量上下文 (1-20)")
-    selected_model: Optional[SelectedModel] = Field(None, description="点击建议时的顶部 AI 模型选择；未传时使用已保存的选择")
 
     @field_validator("account", "username")
     @classmethod
@@ -146,140 +245,248 @@ _wechat_bridge: Optional[WeChatBridge] = None
 
 
 def get_wechat_bridge() -> WeChatBridge:
-    """Retrieve shared WeChatBridge instance."""
+    """Retrieve shared WeChatBridge facade instance."""
     global _wechat_bridge
     if _wechat_bridge is None:
         _wechat_bridge = WeChatBridge()
     return _wechat_bridge
 
 
+def _build_native_action(req: SendChatRequest) -> Optional[NativeSendAction]:
+    if req.quote is None and not req.mentions:
+        return None
+    quote_obj = (
+        NativeQuoteAction(
+            message_key=req.quote.message_key,
+            server_id=req.quote.server_id,
+            local_id=req.quote.local_id,
+            create_time=req.quote.create_time,
+            local_type=req.quote.local_type,
+            author_id=req.quote.author_id,
+            display_name=req.quote.display_name,
+            text=req.quote.text,
+            fingerprint=req.quote.fingerprint,
+        )
+        if req.quote is not None
+        else None
+    )
+    mentions_tuple = tuple(
+        NativeMentionTarget(member_id=m.member_id, display_name=m.display_name)
+        for m in (req.mentions or [])
+    )
+    return NativeSendAction(quote=quote_obj, mentions=mentions_tuple)
+
+
+def _probe_report_to_response(report: NativeProbeReport | dict) -> WeChatStatusResponse:
+    payload = report.to_dict() if isinstance(report, NativeProbeReport) else report
+    try:
+        return WeChatStatusResponse.model_validate(payload, strict=True)
+    except ValidationError as exc:
+        # Do not expose raw diagnostic input or turn missing checks into negative results.
+        raise HTTPException(502, "原生通道返回了不完整或无效的状态，无法确认就绪") from exc
+
+
 # ---------------------------------------------------------------------------
-# Endpoints
+# Endpoints (Spec Section 7.1)
 # ---------------------------------------------------------------------------
-@router.post("/chat/send", response_model=SendChatResponse, summary="向指定微信会话发送消息")
+@router.post(
+    "/chat/send",
+    response_model=SendChatResponse,
+    dependencies=[Depends(local_only)],
+    summary="通过原生通道向指定微信会话发送文字消息",
+)
 async def send_chat_message(
     req: SendChatRequest,
     bridge: WeChatBridge = Depends(get_wechat_bridge),
 ) -> SendChatResponse:
-    """
-    Send text message to target WeChat session:
-    - Session target is display_name.strip() if present and non-empty, otherwise username.strip().
-    - Invokes bridge.send_message(session_title, content).
-    - Let-It-Fail: All WeChatBridgeErrors propagate to global exception handler.
-    """
-    session_title = (
-        req.display_name.strip()
-        if req.display_name and req.display_name.strip()
-        else req.username.strip()
+    """Send text (or native quote / group @mention) directly by `username`."""
+    action = _build_native_action(req)
+    receipt: NativeSendReceipt = await bridge.send_message(
+        account=req.account.strip(),
+        username=req.username.strip(),
+        content=req.content,
+        display_name=req.display_name,
+        intent_id=req.intent_id,
+        action=action,
     )
-    receipt: SendReceipt = await bridge.send_message(session_title=session_title, content=req.content)
+    validate_send_receipt(
+        receipt, account=req.account.strip(), session=req.username.strip(), content=req.content, intent_id=req.intent_id
+    )
     return SendChatResponse(
         success=receipt.success,
-        session=receipt.session_title,
+        account=receipt.account,
+        session=receipt.session,
+        operation_id=receipt.operation_id,
+        intent_id=receipt.intent_id,
+        status=receipt.status,
         content_length=receipt.content_length,
         duration_ms=receipt.duration_ms,
         timestamp=receipt.timestamp,
+        confirmation=receipt.confirmation,
+        server_message_id=receipt.server_message_id,
+        local_id=receipt.local_id,
     )
 
 
-@router.post("/chat/send/image", response_model=SendImageResponse, summary="向指定微信会话发送单张本地图片")
-async def send_chat_image(
-    req: SendImageRequest,
+def _entry_to_operation_item(entry: MessageLedgerEntry) -> SendOperationItem:
+    return SendOperationItem(**entry.to_api_dict())
+
+
+@router.get(
+    "/chat/send/operations",
+    response_model=SendOperationsListResponse,
+    dependencies=[Depends(local_only)],
+    summary="查询本地原生发送账本操作记录与待人工核实项",
+)
+def list_send_operations(
+    account: Optional[str] = Query(default=None, description="按账号筛选"),
+    username: Optional[str] = Query(default=None, description="按会话 username 筛选"),
+    intent_id: Optional[str] = Query(default=None, description="按客户端 intent_id 精确筛选"),
+    needs_review: Optional[bool] = Query(default=None, description="是否仅返回待人工核实操作"),
+    status: Optional[str] = Query(default=None, description="按状态筛选（支持逗号分隔多值）"),
+    limit: int = Query(default=50, ge=1, le=200, description="返回数量上限 (1-200)"),
     bridge: WeChatBridge = Depends(get_wechat_bridge),
-) -> SendImageResponse:
-    """Confirm an exact new local outgoing image, retaining uncertainty on failure."""
-    session_title = (
-        req.display_name.strip()
-        if req.display_name and req.display_name.strip()
-        else req.username.strip()
+) -> SendOperationsListResponse:
+    statuses: Optional[tuple[MessageLedgerStatus, ...]] = None
+    if status is not None and status.strip():
+        parsed: list[MessageLedgerStatus] = []
+        for part in status.split(","):
+            token = part.strip()
+            if not token:
+                continue
+            if token not in MESSAGE_LEDGER_STATUSES:
+                raise NativeValidationError(f"无效的发送状态筛选值: {token}")
+            parsed.append(token)  # type: ignore[arg-type]
+        if not parsed:
+            raise NativeValidationError("状态筛选参数不能为空")
+        statuses = tuple(dict.fromkeys(parsed))
+
+    entries, total, needs_review_count = bridge.service.list_operations(
+        account=account,
+        username=username,
+        intent_id=intent_id,
+        needs_review=needs_review,
+        statuses=statuses,
+        limit=limit,
     )
-    receipt = await bridge.send_image(session_title=session_title, image_path=req.image_path,
-                                      account=req.account, username=req.username)
-    return SendImageResponse(success=receipt.success, session=receipt.session_title,
-        image_name=receipt.image_name, image_format=receipt.image_format,
-        image_size_bytes=receipt.image_size_bytes, duration_ms=receipt.duration_ms, timestamp=receipt.timestamp,
-        confirmation="local_outgoing_image", server_id=receipt.server_id,
-        match_kind=receipt.match_kind, generation=receipt.generation)
+    return SendOperationsListResponse(
+        status="success",
+        total=total,
+        needs_review_count=needs_review_count,
+        operations=[_entry_to_operation_item(e) for e in entries],
+    )
 
 
-@router.post("/chat/send/file", response_model=SendFileResponse, summary="向指定微信会话发送单个本地文件")
-async def send_chat_file(
-    req: SendFileRequest,
+@router.post(
+    "/chat/send/operations/{operation_id}/review",
+    response_model=ReviewSendOperationResponse,
+    dependencies=[Depends(local_only)],
+    summary="对结果不确定的发送操作执行人工核销（绝不自动重发）",
+)
+def review_send_operation(
+    operation_id: str,
+    req: ReviewSendOperationRequest,
     bridge: WeChatBridge = Depends(get_wechat_bridge),
-) -> SendFileResponse:
-    """The bridge validates the file; success confirms local submission only."""
-    session_title = (
-        req.display_name.strip()
-        if req.display_name and req.display_name.strip()
-        else req.username.strip()
+) -> ReviewSendOperationResponse:
+    entry = bridge.service.review_operation(
+        operation_id,
+        resolution=req.resolution,
+        note=req.note,
     )
-    receipt: FileSendReceipt = await bridge.send_file(session_title=session_title, file_path=req.file_path)
-    return SendFileResponse(
-        success=receipt.success, session=receipt.session_title,
-        file_name=receipt.file_name, file_size_bytes=receipt.file_size_bytes,
-        duration_ms=receipt.duration_ms, timestamp=receipt.timestamp,
+    return ReviewSendOperationResponse(
+        status="success",
+        operation=_entry_to_operation_item(entry),
     )
 
 
-@router.get("/chat/send/status", response_model=WeChatStatusResponse, summary="探测微信客户端及窗口状态")
-@router.get("/chat/status", response_model=WeChatStatusResponse, include_in_schema=False)
-async def get_send_status(
+@router.post(
+    "/chat/send/image",
+    dependencies=[Depends(local_only)],
+    summary="图片发送（当前原生注入版本暂不支持）",
+)
+def send_chat_image(
+    _req: Optional[SendImageRequest] = Body(default=None),
+) -> None:
+    """Fail fast with HTTP 422 WECHAT_NATIVE_ATTACHMENT_UNSUPPORTED (no fallback, never drop)."""
+    raise NativeAttachmentUnsupportedError()
+
+
+@router.post(
+    "/chat/send/file",
+    dependencies=[Depends(local_only)],
+    summary="文件发送（当前原生注入版本暂不支持）",
+)
+def send_chat_file(
+    _req: Optional[SendFileRequest] = Body(default=None),
+) -> None:
+    """Fail fast with HTTP 422 WECHAT_NATIVE_ATTACHMENT_UNSUPPORTED (no fallback, never drop)."""
+    raise NativeAttachmentUnsupportedError()
+
+
+@router.get(
+    "/chat/send/status",
+    response_model=WeChatStatusResponse,
+    dependencies=[Depends(local_only)],
+    summary="探测微信客户端及原生发送通道状态",
+)
+@router.get(
+    "/chat/status",
+    response_model=WeChatStatusResponse,
+    dependencies=[Depends(local_only)],
+    include_in_schema=False,
+)
+def get_send_status(
+    account: Optional[str] = Query(default=None, description="可选账号标识，用于查询已缓存的原生自检状态"),
     bridge: WeChatBridge = Depends(get_wechat_bridge),
 ) -> WeChatStatusResponse:
-    """
-    Probe WeChat process, main window, and workstation locked status.
-    """
-    status_info: WeChatStatus = bridge.probe_status()
-    if status_info.window_found and not status_info.locked:
-        try:
-            if bridge.get_send_mode() == "minimized_silent":
-                await asyncio.to_thread(bridge.refresh_silent_geometry)
-        except Exception:
-            logger.warning("Silent-send geometry refresh failed during status probe", exc_info=True)
-    return WeChatStatusResponse(
-        running=status_info.running,
-        pid=status_info.pid,
-        window_found=status_info.window_found,
-        hwnd=status_info.hwnd,
-        locked=status_info.locked,
-    )
+    """Non-injecting probe of WeChat process, window, lock, quarantine, and native capabilities."""
+    sig = inspect.signature(bridge.probe_status)
+    if "account" in sig.parameters:
+        report = bridge.probe_status(account=account)
+    else:
+        report = bridge.probe_status()
+    return _probe_report_to_response(report)
 
 
-class SendModeBody(BaseModel):
-    model_config = {"extra": "forbid"}
-    mode: Literal["standard", "minimized_silent"]
+@router.post(
+    "/chat/send/native/probe",
+    response_model=WeChatStatusResponse,
+    dependencies=[Depends(local_only)],
+    summary="执行只读原生通道自检（不发送消息、不通过好友）",
+)
+async def probe_native_send(
+    req: Optional[NativeProbeRequest] = Body(default=None),
+    bridge: WeChatBridge = Depends(get_wechat_bridge),
+) -> WeChatStatusResponse:
+    """Local-only read-only self-test: identity_probe -> resolve_abi -> dryProbe + friendDry -> detach."""
+    account = req.account if req is not None else None
+    report = await bridge.probe_native(account=account, include_friend=True)
+    return _probe_report_to_response(report)
 
 
-@router.get("/chat/send/mode", summary="读取发送模式")
-async def get_send_mode(bridge: WeChatBridge = Depends(get_wechat_bridge)) -> dict:
-    return {"mode": bridge.get_send_mode()}
-
-
-@router.put("/chat/send/mode", summary="设置发送模式")
-async def put_send_mode(body: SendModeBody, bridge: WeChatBridge = Depends(get_wechat_bridge)) -> dict:
-    service = get_ai_service()
-    service.store.put("wechat_send_mode", {"mode": body.mode}, id="global")
-    cached = False
-    if body.mode == "minimized_silent":
-        # Best effort: needs the window visible once; otherwise sending explains what to do.
-        cached = await asyncio.to_thread(bridge.refresh_silent_geometry)
-    return {"mode": body.mode, "button_position_cached": cached}
-
-
-@router.post("/chat/suggest_reply", response_model=SuggestReplyResponse, summary="基于会话最近上下文生成智能回复建议")
+@router.post("/chat/suggest_reply", dependencies=[Depends(local_only)], response_model=SuggestReplyResponse, summary="基于会话最近上下文生成智能回复建议")
 async def suggest_chat_reply(
     req: SuggestReplyRequest,
+    request: Request,
     service: AIService = Depends(get_ai_service),
 ) -> SuggestReplyResponse:
-    """
-    Generate an AI reply suggestion based on recent chat history:
-    1. Read recent messages via read_messages.
-    2. Fail-fast with HTTP 400 if history is empty.
-    3. Resolve the same selected model as the AI conversation; fail-fast if unavailable.
-    4. Format multi-turn conversation transcript with sender differentiation.
-    5. Invoke LLM client with concise Chinese conversational instructions.
-    6. Return suggestion draft, context count, and model used.
-    """
+    """Generate an AI reply suggestion based on recent chat history."""
+    try:
+        profile = target(service.models, req.account, 'draft')
+        if req.selected_model != reference(profile):
+            raise ProviderFailure('回复草稿模型已变化，请重新获取建议。', reason='scope_changed')
+    except ProviderFailure as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": exc.reason or "AI_MODEL_NOT_CONFIGURED", "message": str(exc)},
+        ) from exc
+    except Exception as exc:
+        event('draft.failed', error=exc, phase='selection')
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "AI_MODEL_RESOLVE_FAILED", "message": "读取 AI 模型配置失败，请查看后端日志"},
+        ) from exc
+
     now_ts = int(time.time())
     try:
         raw_result = read_messages(
@@ -290,50 +497,19 @@ async def suggest_chat_reply(
             count=req.count,
         )
     except Exception as exc:
-        logger.error("Failed to read chat messages for suggest_reply: %s", exc)
+        event('draft.failed', error=exc, phase='read')
         raise HTTPException(
             status_code=500,
-            detail={"code": "CHAT_HISTORY_READ_FAILED", "message": f"读取会话历史记录失败: {str(exc)}"},
+            detail={"code": "CHAT_HISTORY_READ_FAILED", "message": "读取会话历史记录失败，请查看后端日志"},
         ) from exc
 
-    if isinstance(raw_result, dict):
-        messages = raw_result.get("messages", [])
-    elif isinstance(raw_result, list):
-        messages = raw_result
-    else:
-        messages = []
-
-    # Fail-fast on empty history
+    messages = raw_result['messages']
     if not messages:
         raise HTTPException(
             status_code=400,
             detail={"code": "NO_CHAT_HISTORY", "message": "该会话暂无历史消息，无法生成回复建议"},
         )
 
-    # Use the global AI conversation selection, including its native reasoning settings.
-    try:
-        choice = req.selected_model.model_dump() if req.selected_model is not None else selected_model(service.store)
-        if not choice.get("profile_id"):
-            raise ProviderFailure("未选择可用的 AI 模型，请在顶部 AI 中选择模型，或前往设置 → AI 服务配置")
-        profile = service.models.resolve_turn(
-            choice["profile_id"], choice.get("model_id", ""), choice.get("reasoning_effort"),
-            choice.get("thinking_mode"), choice.get("thinking_budget"),
-        )
-        if not profile or not profile.get("model"):
-            raise ProviderFailure("所选 AI 模型配置缺少模型名称，请前往设置 → AI 服务检查配置")
-    except ProviderFailure as exc:
-        raise HTTPException(
-            status_code=422,
-            detail={"code": "AI_MODEL_NOT_CONFIGURED", "message": str(exc)},
-        ) from exc
-    except Exception as exc:
-        logger.exception("Failed to resolve AI model for suggest_reply: account=%s username=%s", req.account, req.username)
-        raise HTTPException(
-            status_code=500,
-            detail={"code": "AI_MODEL_RESOLVE_FAILED", "message": "读取 AI 模型配置失败，请查看后端日志"},
-        ) from exc
-
-    # Build chat transcript
     transcript_lines: list[str] = []
     peer_name = (
         req.display_name.strip()
@@ -368,7 +544,6 @@ async def suggest_chat_reply(
 
     transcript = "\n".join(transcript_lines)
 
-    # Format prompt
     system_prompt = (
         "你是一个微信聊天助手。请根据提供的最近聊天记录，以“我”的口吻生成一条简短、自然、得体、贴切的回复草稿。\n"
         "要求：\n"
@@ -378,32 +553,11 @@ async def suggest_chat_reply(
     )
     user_prompt = f"以下是与【{peer_name}】的最近聊天记录：\n\n{transcript}\n\n请直接生成回复草稿："
 
-    # Invoke LLM client
     try:
-        client = service.models.client(profile)
-        response = await client.ainvoke([
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=user_prompt),
-        ])
-    except Exception as exc:
-        logger.exception("AI client inference failed: %s", exc)
-        raise HTTPException(
-            status_code=502,
-            detail={"code": "AI_UPSTREAM_ERROR", "message": f"AI 服务调用失败: {str(exc)}"},
-        ) from exc
-
-    # Extract response text
-    if hasattr(response, "content"):
-        response_text = response.content
-        if isinstance(response_text, list):
-            response_text = "".join(
-                part.get("text", "") if isinstance(part, dict) else str(part)
-                for part in response_text
-            )
-        else:
-            response_text = str(response_text)
-    else:
-        response_text = str(response)
+        response_text = await watch_request(request, service.models.invoke(
+            profile, user_prompt, account=req.account, system_prompt=system_prompt))
+    except ProviderFailure as exc:
+        raise HTTPException(502, detail={"code": exc.reason or "AI_UPSTREAM_ERROR", "message": str(exc)}) from None
 
     suggestion = response_text.strip()
     if (suggestion.startswith('"') and suggestion.endswith('"')) or (
@@ -411,6 +565,8 @@ async def suggest_chat_reply(
     ):
         suggestion = suggestion[1:-1].strip()
 
+    if not suggestion:
+        raise HTTPException(502, detail={"code": "AI_OUTPUT_EMPTY", "message": "模型未返回有效的草稿"})
     return SuggestReplyResponse(
         suggestion=suggestion,
         context_count=len(messages),

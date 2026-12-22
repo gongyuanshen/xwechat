@@ -8,13 +8,15 @@
       aria-modal="true"
       aria-labelledby="library-save-title"
       @submit.prevent="save"
-      @keydown.esc.stop="$emit('close')"
+      @keydown.esc="onDialogEsc"
       @keydown.tab="trapFocus"
     >
       <h2 id="library-save-title">保存到本地资料夹</h2>
       <p v-if="item?.kind === 'attachment'">复制附件文件并保存来源；原文件不可用时会提示失败。</p>
       <p v-else-if="item?.kind === 'message'">保存消息原文与来源，不包含附件文件。要保留附件，请选择“保存附件副本到资料夹”。</p>
       <p v-else-if="item?.kind === 'extracted_text'">保存已识别或提取的全文与出处，不包含附件文件。识别结果请核对原图或原文档。</p>
+      <p v-else-if="item?.kind === 'favorite'">保存微信收藏正文与稳定来源标识（含收藏编号与原会话信息，若可核实则保留原消息锚点），不包含附件实体文件。</p>
+      <p v-else-if="item?.kind === 'biz'">保存公众号文章或服务号通知正文、来源公众号、发布时间与外链出处，不抓取外部网页内容。</p>
       <p v-else>保存报告副本和来源信息，不修改原始回答。</p>
       <p v-if="item?.kind === 'attachment'">图片保存本机当前可读取的版本，可能是缩略图，不保证原图。</p>
       <p v-if="error" role="alert" class="library-error" :class="{ 'privacy-blur': privacyMode }">{{ error }}</p>
@@ -59,9 +61,9 @@
         <button type="button" @click="$emit('close')">取消</button
         ><button
           type="submit"
-          :disabled="loading || busy || !folderId || !account"
+          :disabled="loading || busy || suspended || !folderId || !account"
         >
-          {{ busy ? "正在保存…" : item?.kind === 'attachment' ? "保存附件副本" : item?.kind === 'extracted_text' ? "保存文字" : "保存副本" }}
+          {{ busy ? "正在保存…" : item?.kind === 'attachment' ? "保存附件副本" : item?.kind === 'extracted_text' ? "保存文字" : item?.kind === 'favorite' ? "保存收藏副本" : item?.kind === 'biz' ? "保存公众号内容" : "保存副本" }}
         </button>
       </footer>
     </form>
@@ -69,12 +71,16 @@
 </template>
 <script setup>
 import { useLibraryApi } from "~/composables/useLibraryApi";
-import { ref, watch, nextTick, onUnmounted } from "vue";
+import { useDesktopSuspended } from "~/composables/useDesktopSuspended";
+import { ref, watch, nextTick, onMounted, onUnmounted } from "vue";
 import { storeToRefs } from "pinia";
 import { usePrivacyStore } from "~/stores/privacy";
+import { isImeComposing } from "~/utils/ime";
+import { hasBlockingModal, TOP_PRIORITY_MODAL_SELECTOR } from "~/utils/modal";
 const props = defineProps({ open: Boolean, account: String, item: Object });
-const emit = defineEmits(["close", "saved"]);
+const emit = defineEmits(["close", "saved", "locked"]);
 const api = useLibraryApi();
+const suspended = useDesktopSuspended();
 const { privacyMode } = storeToRefs(usePrivacyStore());
 const folders = ref([]),
   folderId = ref(""),
@@ -102,7 +108,26 @@ watch(
   },
   { immediate: true },
 );
-onUnmounted(() => previousFocus?.focus());
+const onDialogEsc = (event) => {
+  if (event.defaultPrevented || isImeComposing(event) || hasBlockingModal(TOP_PRIORITY_MODAL_SELECTOR)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  emit("close");
+};
+const onDocumentKeydown = (event) => {
+  if (!props.open || event?.key !== "Escape" || event.defaultPrevented || isImeComposing(event)) return;
+  if (hasBlockingModal(TOP_PRIORITY_MODAL_SELECTOR)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  emit("close");
+};
+onMounted(() => {
+  if (typeof document !== "undefined") document.addEventListener("keydown", onDocumentKeydown);
+});
+onUnmounted(() => {
+  if (typeof document !== "undefined") document.removeEventListener("keydown", onDocumentKeydown);
+  previousFocus?.focus();
+});
 function trapFocus(event) {
   const controls = [
     ...dialog.value.querySelectorAll("button, input, select, textarea"),
@@ -118,7 +143,23 @@ function trapFocus(event) {
   }
 }
 let generation = 0;
-const message = (e) => typeof e.data?.detail === 'string' ? e.data.detail : e.data?.detail?.message || e.message;
+const message = (e) => typeof e?.data?.detail === 'string' ? e.data.detail : e?.data?.detail?.message || e?.message || '操作失败';
+const isLockedError = (e) => Number(e?.status || e?.statusCode || e?.response?.status || 0) === 423;
+watch(
+  suspended,
+  (blocked) => {
+    if (!blocked) return;
+    generation++;
+    error.value = busy.value
+      ? "保存结果未确认，请先在本地资料夹中核对，避免重复保存。"
+      : "桌面已锁定或服务已切换，请解锁后重试。";
+    folders.value = [];
+    folderId.value = "";
+    busy.value = false;
+    loading.value = false;
+  },
+  { immediate: true, flush: "sync" },
+);
 watch(
   () => [props.open, props.account, props.item],
   async () => {
@@ -130,17 +171,25 @@ watch(
     busy.value = false;
     title.value = props.item?.title || "";
     notes.value = "";
-    tags.value = "";
-    if (!props.open || !props.account) {
+    tags.value = Array.isArray(props.item?.tags) ? props.item.tags.filter(Boolean).join(", ") : "";
+    if (!props.open || !props.account || suspended.value) {
       loading.value = false;
       return;
     }
     loading.value = true;
     try {
       const result = await api.listFolders(props.account);
-      if (token === generation) folders.value = result;
+      if (token === generation && !suspended.value) folders.value = result;
     } catch (e) {
-      if (token === generation) error.value = message(e);
+      if (token === generation && !suspended.value) {
+        if (isLockedError(e)) {
+          folders.value = [];
+          error.value = message(e);
+          emit("locked", e);
+          return;
+        }
+        error.value = message(e);
+      }
     } finally {
       if (token === generation) loading.value = false;
     }
@@ -148,6 +197,7 @@ watch(
   { immediate: true },
 );
 async function createFolder() {
+  if (suspended.value) return;
   const token = generation;
   busy.value = true;
   error.value = "";
@@ -155,17 +205,26 @@ async function createFolder() {
     const folder = await api.createFolder(props.account, {
       name: folderName.value.trim(),
     });
-    if (token !== generation) return;
+    if (token !== generation || suspended.value) return;
     folders.value.push(folder);
     folderId.value = folder.id;
     folderName.value = "";
   } catch (e) {
-    if (token === generation) error.value = message(e);
+    if (token === generation && !suspended.value) {
+      if (isLockedError(e)) {
+        folders.value = [];
+        error.value = message(e);
+        emit("locked", e);
+        return;
+      }
+      error.value = message(e);
+    }
   } finally {
     if (token === generation) busy.value = false;
   }
 }
 async function save() {
+  if (suspended.value) return;
   const token = generation;
   busy.value = true;
   error.value = "";
@@ -180,9 +239,19 @@ async function save() {
         .map((t) => t.trim())
         .filter(Boolean),
     });
-    if (token === generation) emit("saved", saved);
+    if (token === generation && !suspended.value) emit("saved", saved);
   } catch (e) {
-    if (token === generation) error.value = message(e);
+    if (token === generation && !suspended.value) {
+      if (isLockedError(e)) {
+        generation++;
+        folders.value = [];
+        busy.value = false;
+        error.value = message(e);
+        emit("locked", e);
+        return;
+      }
+      error.value = message(e);
+    }
   } finally {
     if (token === generation) busy.value = false;
   }

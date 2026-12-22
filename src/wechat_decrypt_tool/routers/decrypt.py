@@ -327,7 +327,7 @@ async def build_database_snapshot(request: DecryptRequest):
 
 
 @router.post("/api/decrypt", summary="解密微信数据库")
-async def decrypt_databases(request: DecryptRequest):
+def decrypt_databases(request: DecryptRequest):
     """使用提供的密钥解密指定账户的微信数据库
 
     参数:
@@ -439,7 +439,7 @@ async def decrypt_databases_stream(
         yield _sse({"type": "scanning", "message": "正在扫描数据库文件..."})
         await asyncio.sleep(0)
 
-        scan_result = scan_account_databases_from_path(p)
+        scan_result = await asyncio.to_thread(scan_account_databases_from_path, p)
         if scan_result["status"] == "error":
             payload = {"type": "error", "message": scan_result["message"]}
             detected_accounts = scan_result.get("detected_accounts") or []
@@ -515,8 +515,8 @@ async def decrypt_databases_stream(
                         ),
                         encoding="utf-8",
                     )
-                except Exception:
-                    pass
+                except OSError as exc:
+                    logger.warning("Failed to write _source.json for account=%s: %s", account, exc)
 
                 account_success = 0
                 account_processed: list[str] = []

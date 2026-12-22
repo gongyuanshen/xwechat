@@ -567,7 +567,7 @@ class LocalSearch(ProgressiveIndex, MessageTotals):
             if ticket:
                 cached = self.queries.get(ticket)
                 if cached and cached['key'] == key and cached['expires'] > time.time():
-                    diagnostic_event('search.ticket.hit', ticket_id=ticket, offset=offset, cached=True)
+                    diagnostic_event('search.ticket.hit', offset=offset, cached=True)
                     return {**cached['response'], 'hits': cached['hits'][offset:offset+limit],
                             'offset': offset, 'limit': limit,
                             'hasMore': offset+limit < len(cached['hits']), 'resetSearch':False}

@@ -72,6 +72,23 @@ class TopicMaterials:
                 if not report.get('evidence'):
                     self.gaps.append(f"报告“{item['title']}”未保存原始引用证据，只能核对已保存报告文字。")
                 self.gaps.extend(report.get('coverage_warnings', []))
+            elif kind == 'favorite':
+                source = item['source']
+                fav_label = source.get('type_label') or '收藏'
+                fav_id = source.get('favorite_id') or source.get('anchor') or ''
+                self._add(
+                    item, 'content', item['content'],
+                    f'保存的微信收藏内容（{fav_label}，收藏编号 {fav_id}）；属于收藏快照副本，不等同于完整聊天上下文。',
+                    source,
+                )
+            elif kind == 'biz':
+                source = item['source']
+                biz_name = source.get('biz_name') or source.get('sender') or source.get('username') or '公众号'
+                self._add(
+                    item, 'content', item['content'],
+                    f'保存的公众号/服务号内容（{biz_name}）；属于已保存归档副本，未抓取外链网页正文。',
+                    source,
+                )
             elif kind == 'attachment':
                 metadata = item['attachment']
                 self._add(item, 'attachment_metadata', json.dumps(metadata, ensure_ascii=False, indent=2),
@@ -117,7 +134,11 @@ class TopicMaterials:
             original_source = {key: original_source[key] for key in (
                 'source', 'username', 'anchor', 'sender', 'sender_id', 'time', 'create_time',
                 'render_type', 'kind', 'name', 'library_scope', 'library_item_id',
-                'component', 'material_kind', 'coverage', 'verified') if key in original_source}
+                'component', 'material_kind', 'coverage', 'verified',
+                'source_kind', 'favorite_id', 'local_id', 'server_id', 'favorite_type',
+                'type_label', 'url', 'original_chat', 'biz_name', 'biz_type', 'item_kind',
+                'article_index', 'title',
+            ) if key in original_source}
         self.materials[source] = {
             'source': source, 'kind': 'library', 'material_kind': item['kind'],
             'component': component, 'library_item_id': item['id'], 'library_scope': scope,

@@ -5,8 +5,11 @@ import AttachmentBrowser from '../components/search/AttachmentBrowser.vue';
 import { saveAttachmentDownload } from '../utils/attachmentDownload';
 
 const state = vi.hoisted(() => ({ privacy: null, api: null, openAcceleration: vi.fn() }));
+vi.mock('~/composables/useLibraryApi', () => ({ useLibraryApi: () => state.library }))
+vi.mock('~/composables/useDesktopSuspended', () => ({ useDesktopSuspended: () => state.locked }))
 vi.mock('~/composables/useSettingsDialog', () => ({ useSettingsDialog: () => ({ openLocalAcceleration: state.openAcceleration }) }));
 vi.mock('~/stores/privacy', () => ({ usePrivacyStore: () => state.privacy }));
+vi.mock('~/stores/chatAccounts', () => ({ useChatAccountsStore: () => ({ selectedAccount: 'account-a', setSelectedAccount: vi.fn() }) }));
 vi.mock('pinia', () => ({ storeToRefs: store => store }));
 vi.mock('~/composables/useAttachmentsApi', () => ({ useAttachmentsApi: () => state.api }));
 vi.mock('~/utils/attachmentDownload', () => ({ saveAttachmentDownload: vi.fn() }));
@@ -14,7 +17,7 @@ let wrapper, navigation;
 const file = (id = 'message_0:Msg_room:1') => ({ id, username: 'room', name: '说明.txt', kind: 'file', conversation_name: '项目组', sender: 'alice', sender_name: 'Alice', create_time: 10, size: 20, extraction: { status: 'not_extracted', text_excerpt: '', text_characters: 0, message: '' } });
 const fullText = (extra = {}) => ({ text: '第一行\n第二行\n第三行\n摘录之外的完整第四行', status: 'complete', complete: true, extraction_method: 'local_ocr', ocr_units: 1, ocr_engine: 'RapidOCR', file_hash: 'f'.repeat(64), version: 2, cache_token: 'a'.repeat(64), updated: 1791676800, ...extra });
 const recognizedImage = () => ({ ...file(), kind: 'image', name: '凭证图片', extraction: { status: 'complete', extraction_method: 'local_ocr', text_characters: 25, text_excerpt: '仅有摘录' } });
-const result = (items = [file()], extra = {}) => ({ status: 'success', items, coverage: { message: '正文搜索仅覆盖已提取内容', total_files: 3, total_images: 2, complete: 0, partial: 0 }, has_more: false, next_offset: 40, ...extra });
+const result = (items = [file()], extra = {}) => ({ account: 'account-a', snapshotGeneration: 'legacy', status: 'success', items, coverage: { message: '正文搜索仅覆盖已提取内容', total_files: 3, total_images: 2, complete: 0, partial: 0 }, has_more: false, next_offset: 40, ...extra });
 const button = text => wrapper.findAll('button').find(row => row.text() === text);
 const open = async (props = {}) => {
   const scroll = document.createElement('div'); document.body.appendChild(scroll);
@@ -25,12 +28,13 @@ beforeEach(() => {
   state.openAcceleration.mockClear();
   state.privacy = { privacyMode: ref(false) };
   state.api = {
-    list: vi.fn(async () => result()),
+    list: vi.fn(async account => result([file()], { account })),
     filters: vi.fn(async () => ({ status: 'success', conversations: [{ value: 'room', label: '项目组' }], senders: [{ value: 'alice', label: 'Alice' }] })),
     extract: vi.fn(), text: vi.fn(async () => fullText()), download: vi.fn(), contentUrl: vi.fn(() => '/content'),
   };
   navigation = ref(null);
-  vi.stubGlobal('useState', () => navigation);
+  const states = { 'ai-navigation-target': navigation };
+  vi.stubGlobal('useState', key => states[key] ??= ref(null));
   vi.stubGlobal('navigateTo', vi.fn(async () => true));
   vi.stubGlobal('navigator', { clipboard: { writeText: vi.fn(async () => {}) } });
 });
@@ -68,17 +72,40 @@ it.each(['filters', 'list', 'index'])('masks private %s errors without hiding th
 
 it('opens shared acceleration settings and displays recorded OCR partition evidence', async () => {
   const image = recognizedImage();
-  image.extraction.runtime = { actual_device: 'dml', device_name: 'AMD RX', evidence: { cpu_nodes: 2 } };
+  image.extraction.runtime = { actual_device: 'dml', device_name: 'AMD RX', elapsed_ms: 140, evidence: { gpu_nodes: 964, cpu_nodes: 4 } };
   state.api.list.mockResolvedValue(result([image]));
   await open();
-  await button('管理本地加速').trigger('click');
+  await wrapper.get('[data-testid="attachment-accel-pill"]').trigger('click');
   expect(state.openAcceleration).toHaveBeenCalledOnce();
-  expect(wrapper.text()).toContain('GPU + 部分 CPU');
+  expect(wrapper.get('[data-testid="ocr-runtime-pill"]').text()).toBe('GPU 99% · 140 ms');
+  expect(wrapper.text()).toContain('GPU 执行（99% 算子在显卡）');
+});
+
+it('shows live OCR GPU readiness pill and surfaces status read failures honestly', async () => {
+  const aiRequest = vi.fn(async () => ({
+    hardware: { status: 'ready', devices: [{ identity: 'PCI\\AMD', name: 'RX 6750 GRE', vendor: 'amd', eligible: true }] },
+    components: { dml: { installed: true, supported: true } },
+    features: [{
+      id: 'ocr', name: '图片与 PDF OCR', supported_backends: ['cpu', 'dml'],
+      settings: { device: 'auto', device_identity: null }, runtime: { actual_device: null },
+      validations: [{ backend: 'dml', device_identity: 'PCI\\AMD', status: 'passed' }],
+    }],
+    jobs: [],
+  }));
+  vi.stubGlobal('useAiApi', () => ({ request: aiRequest }));
+  await open();
+  expect(wrapper.get('[data-testid="attachment-accel-pill"]').text()).toContain('GPU 已就绪 · RX 6750 GRE');
+
+  wrapper.unmount();
+  aiRequest.mockRejectedValueOnce(new Error('后端超时'));
+  await open();
+  expect(wrapper.get('[data-testid="attachment-accel-pill"]').text()).toContain('本地加速 · 读取失败');
+  expect(wrapper.get('[data-testid="attachment-accel-pill"]').attributes('title')).toContain('后端超时');
 });
 
 it('browses without keywords and applies all filters with local calendar bounds', async () => {
   await open();
-  expect(state.api.list).toHaveBeenCalledWith('account-a', expect.objectContaining({ q: '', kind: 'all', offset: 0 }), expect.any(AbortSignal));
+  expect(state.api.list).toHaveBeenCalledWith('account-a', expect.objectContaining({ q: '', kind: 'file', offset: 0 }), expect.any(AbortSignal));
   const selects = wrapper.findAll('.attachment-filters select');
   await selects[0].setValue('body'); await selects[1].setValue('file'); await selects[2].setValue('room'); await selects[3].setValue('alice');
   await wrapper.setProps({ q: '正文', start: '2026-10-01', end: '2026-10-09' });
@@ -129,7 +156,42 @@ it('account switch suppresses extraction completion and offers only authoritativ
   await button('加入资料夹').trigger('click');
   expect(wrapper.findComponent({ name: 'LibrarySaveDialog' }).props()).toEqual({ account: 'account-b', item: { kind: 'attachment', source: { username: 'room', anchor: file().id }, title: '说明.txt' } });
   await button('原消息').trigger('click'); await flushPromises();
-  expect(navigation.value).toEqual({ kind: 'source', origin: 'search', account: 'account-b', username: 'room', anchor: file().id });
+  expect(navigation.value).toEqual({ kind: 'source', origin: 'search', account: 'account-b', username: 'room', anchor: file().id, signal: expect.any(AbortSignal), snapshotGeneration: 'legacy' });
+});
+
+it('restores a second page without querying page one and preserves the row on a failed navigation', async () => {
+  state.api.list.mockResolvedValueOnce(result()).mockResolvedValueOnce(result([file()], { has_more: true }))
+    .mockResolvedValueOnce(result([file('x:Msg_peer:42')], { next_offset: 45 }));
+  await open();
+  await wrapper.findAll('.attachment-filters select')[1].setValue('file');
+  await wrapper.vm.search();
+  await button('下一页').trigger('click'); await flushPromises();
+  await button('原消息').trigger('click'); await flushPromises();
+  const saved = useState('search-visit').value;
+  wrapper.unmount();
+  state.api.list.mockClear();
+  await open({ restored: saved });
+  expect(state.api.list).not.toHaveBeenCalled();
+  expect(wrapper.text()).toContain('第 2 页');
+  expect(wrapper.findAll('.attachment-filters select')[1].element.value).toBe('file');
+  expect(wrapper.get('.search-returned').attributes('data-search-key')).toBe('room:x:Msg_peer:42');
+  navigateTo.mockResolvedValueOnce(false);
+  await button('原消息').trigger('click'); await flushPromises();
+  expect(wrapper.get('.attachment-row [role=alert]').text()).toContain('未能打开来源');
+  expect(navigation.value).toBeNull();
+  expect(useState('search-visit').value).toBeNull();
+});
+
+it('rejects attachment page boundaries across snapshots until a fresh search', async () => {
+  const changed = result([{ ...file('message_0:Msg_room:41'), name: '新快照.txt' }], { snapshotGeneration: 'second' });
+  state.api.list.mockResolvedValueOnce(result([file()], { has_more: true })).mockResolvedValue(changed);
+  await open();
+  await button('下一页').trigger('click'); await flushPromises();
+  expect(wrapper.text()).toContain('资料快照已更换');
+  expect(wrapper.text()).not.toContain('新快照.txt');
+  await wrapper.vm.search(); await flushPromises();
+  expect(wrapper.text()).toContain('新快照.txt');
+  expect(wrapper.text()).not.toContain('资料快照已更换');
 });
 
 it('surfaces structured download and extraction failures without success notices', async () => {
@@ -508,7 +570,7 @@ it('resets account-specific filters and suppresses late filter choices after cha
   state.api.filters.mockResolvedValue({ status: 'success', conversations: [{ value: 'new-room', label: '新账号会话' }], senders: [] });
   await wrapper.setProps({ account: 'account-b' }); await flushPromises();
   expect(oldSignal.aborted).toBe(true);
-  expect(state.api.list).toHaveBeenLastCalledWith('account-b', expect.objectContaining({ search_in: 'all', kind: 'all', username: '', sender: '' }), expect.any(AbortSignal));
+  expect(state.api.list).toHaveBeenLastCalledWith('account-b', expect.objectContaining({ search_in: 'all', kind: 'file', username: '', sender: '' }), expect.any(AbortSignal));
   finish({ status: 'success', conversations: [{ value: 'secret', label: '旧账号筛选秘密' }], senders: [] }); await flushPromises();
   expect(wrapper.text()).toContain('新账号会话');
   expect(wrapper.text()).not.toContain('旧账号筛选秘密');
@@ -556,4 +618,136 @@ it('aborts pending attachment and filter requests when its mode is unmounted', a
   expect(filterSignal.aborted).toBe(true);
   finishList(result()); finishFilters({ status: 'success', conversations: [], senders: [] }); await flushPromises();
   expect(document.querySelector('.attachment-browser')).toBeNull();
+});
+
+
+async function archiveSelection(archiveAttachment) {
+  state.locked = ref(false)
+  state.library = { listFolders: async () => [{ id: 'folder', name: '项目资料' }], archiveAttachment }
+  state.api.list.mockResolvedValue(result([1, 2, 3].map(i => file(`message_0:Msg_room:${i}`))))
+  await open()
+  await wrapper.get('.archive-selection input').setValue(true)
+  expect(wrapper.findAll('.select-attachment:checked')).toHaveLength(3)
+  await wrapper.findAll('.select-attachment')[1].setValue(false)
+  await button('批量归档（2）').trigger('click')
+  await flushPromises()
+  await wrapper.get('dialog.archive select').setValue('folder')
+  await button('检查所选来源').trigger('click')
+  await flushPromises()
+}
+
+const receipt = (body, state) => ({
+  ...body.source, account: 'account-a', folder_id: 'folder', item_id: state === 'saved' ? 'record' : undefined, state
+})
+
+it('archives selected equal names only, reconciles an unknown response without a second copy and retries one failure', async () => {
+  const api = vi.fn()
+    .mockImplementationOnce(async (_, body) => receipt(body, 'located'))
+    .mockImplementationOnce(async (_, body) => receipt(body, 'missing'))
+    .mockRejectedValueOnce(new Error('lost receipt'))
+    .mockImplementation(async (_, body) => receipt(body, 'saved'))
+  await archiveSelection(api)
+  await button('归档已定位项（1）').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('.archive').text()).toContain('结果未知')
+  await button('核对落盘结果').trigger('click')
+  await flushPromises()
+  await button('只重试失败项（1）').trigger('click')
+  await flushPromises()
+  expect(button('完成')).toBeDefined()
+  expect(api.mock.calls.map(([, b]) => b.action + ':' + b.source.anchor.slice(-1))).toEqual(['check:1', 'check:3', 'copy:1', 'check:1', 'copy:3'])
+})
+
+it.each(['stop', 'lock', 'switch'])('stops before the next item on %s and rejects stale work', async reason => {
+  let resolve
+  const api = vi.fn((_, body) => body.action === 'check' ? receipt(body, 'located') :
+    new Promise(done => { resolve = () => done(receipt(body, 'saved')) }))
+  await archiveSelection(api)
+  await button('归档已定位项（2）').trigger('click')
+  if (reason === 'stop') await button('停止后续任务').trigger('click')
+  if (reason === 'lock') state.locked.value = true
+  if (reason === 'switch') await wrapper.setProps({ account: 'account-b' })
+  resolve()
+  await flushPromises()
+  expect(api).toHaveBeenCalledTimes(3)
+  expect(api.mock.calls[2][2].aborted).toBe(reason !== 'stop')
+  if (reason === 'stop') expect(button('归档已定位项（1）')).toBeDefined()
+  else expect(wrapper.find('.archive').exists()).toBe(false)
+})
+
+it('browses voice kind with duration/local-ASR filters, provenance badges, inline audio, and anchor jump', async () => {
+  const voiceItem = {
+    id: 'message_0:Msg_room:201',
+    username: 'room',
+    name: '语音消息 · 12秒',
+    kind: 'voice',
+    conversation_name: '项目组',
+    sender: 'alice',
+    sender_name: 'Alice',
+    create_time: 100,
+    size: null,
+    voice: {
+      server_id: '9007199254741001',
+      duration_ms: 12000,
+      duration_seconds: 12,
+      has_local_transcript: true,
+      has_native_transcript: true,
+      transcript_source: 'both',
+      primary_transcript_source: 'local_asr',
+      transcript_text: '季度预算审批通过',
+      transcript_model: 'turbo',
+      transcript_model_label: 'Turbo',
+      local_transcript: { text: '季度预算审批通过', model: 'turbo', model_label: 'Turbo', language: 'zh', duration: 12.0, updated_at: 200 },
+      native_transcript: { text: '微信原生转写内容', source: 'wechat_native', label: '微信原生转写' },
+    },
+  };
+  state.api.voiceAudioUrl = vi.fn(() => '/api/attachments/voice/audio?anchor=201');
+  state.api.exportVoiceBatch = vi.fn();
+  state.api.downloadVoiceExport = vi.fn();
+  state.api.list.mockResolvedValue({
+    account: 'account-a',
+    snapshotGeneration: 'legacy',
+    status: 'success',
+    items: [voiceItem],
+    coverage: { message: '语音中心覆盖说明', total_voices: 5, local_transcribed: 2, native_transcribed: 2, untranscribed: 2 },
+    has_more: false,
+    next_offset: 1,
+  });
+  await open();
+  await wrapper.findAll('.attachment-filters select')[1].setValue('voice');
+  await flushPromises();
+  expect(wrapper.find('.voice-filters').exists()).toBe(true);
+  const voiceInputs = wrapper.findAll('.voice-filters input');
+  await voiceInputs[0].setValue('10');
+  await voiceInputs[1].setValue('30');
+  await wrapper.get('.voice-filters select').setValue('true');
+  await wrapper.vm.search();
+  await flushPromises();
+
+  expect(state.api.filters).toHaveBeenLastCalledWith('account-a', expect.any(AbortSignal), 'voice');
+  expect(state.api.list).toHaveBeenLastCalledWith(
+    'account-a',
+    expect.objectContaining({ kind: 'voice', min_duration: 10, max_duration: 30, has_local_transcript: true }),
+    expect.any(AbortSignal),
+  );
+  expect(wrapper.get('[data-transcript-provenance="local_asr"]').text()).toContain('Turbo');
+  expect(wrapper.get('[data-transcript-provenance="wechat_native"]').text()).toContain('微信原生转写');
+  expect(wrapper.find('audio').exists()).toBe(false);
+
+  await button('试听').trigger('click');
+  await flushPromises();
+  expect(wrapper.get('audio').attributes('src')).toBe('/api/attachments/voice/audio?anchor=201');
+  expect(button('收起播放')).toBeDefined();
+
+  await button('原消息').trigger('click');
+  await flushPromises();
+  expect(navigation.value).toEqual({
+    kind: 'source',
+    origin: 'search',
+    account: 'account-a',
+    username: 'room',
+    anchor: 'message_0:Msg_room:201',
+    signal: expect.any(AbortSignal),
+    snapshotGeneration: 'legacy',
+  });
 });

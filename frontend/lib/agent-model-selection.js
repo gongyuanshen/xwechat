@@ -1,47 +1,53 @@
-const controllers = new WeakMap()
-const fields = value => ({ profile_id: value.profile_id, model_id: value.model_id, reasoning_effort: value.reasoning_effort ?? null,
-  ...(value.thinking_mode != null ? { thinking_mode: value.thinking_mode } : {}),
-  ...(value.thinking_budget != null ? { thinking_budget: value.thinking_budget } : {}),
-})
+import { reactive } from 'vue'
+import { approveModels, changeModels } from './ai-routing'
 
-// 与聊天视图共用应用状态；保存队列不随面板卸载而中断。
-export function agentModelSelection(shared, request) {
-  shared.modelSelection ||= { choice: {}, version: 0, pending: 0, dirty: false, notice: '' }
-  const state = shared.modelSelection
-  if (controllers.has(state)) return controllers.get(state)
-  let queue = Promise.resolve()
-  const controller = {
-    state,
-    choose(value) {
-      const choice = fields(value), version = ++state.version
-      state.choice = choice; state.dirty = true; state.notice = ''; state.pending++
-      queue = queue.then(async () => {
-        try {
-          await request('/selected-model', { method: 'PUT', body: choice })
-          if (version === state.version) { state.dirty = false; state.notice = '' }
-        } catch {
-          if (version === state.version) state.notice = '模型选择未保存，当前选择仍可发送；请重试保存。'
-        } finally { state.pending-- }
-      })
-      return queue
-    },
-    beginLoad() { return { version: state.version, pending: state.pending } },
-    loaded(data, ticket) {
-      // 加载前后有主动切换或保存请求时，不采纳可能过时的选择快照。
-      if (ticket.version !== state.version || ticket.pending || state.pending) return
-      if (state.choice.profile_id && !data.profiles.some(p => p.id === state.choice.profile_id)) {
-        state.choice = {}; state.dirty = false; state.version++
-        state.notice = '已选服务已删除，请重新选择模型。'
-        return
-      }
-      if (state.dirty) return
-      const choice = data.selected_model || {}
-      state.choice = choice.profile_id ? fields(choice) : {}
-      state.notice = !choice.unavailable ? ''
-        : choice.reason === 'profile_changed' ? '已选服务的地址或协议已修改，原模型不再可用，请重新选择模型。'
-        : '已选服务已删除，请重新选择模型。'
-    },
+// Only committed choices can start a turn. A delayed refresh cannot overwrite a newer version.
+export function agentModelSelection(request) {
+  const state = reactive({ routing: null, profiles: [], loading: false, saving: false, error: '', notice: '' })
+  let ticket = 0, pending
+  const load = () => {
+    const current = ++ticket
+    state.loading = true
+    state.error = ''
+    pending = request('/settings', { timeout: 12000 }).then(data => {
+      if (ticket !== current) return
+      if (!Array.isArray(data.profiles) || !data.routing?.effective) throw new Error('模型配置返回格式异常')
+      state.profiles = data.profiles
+      state.routing = data.routing
+    }).catch(error => {
+      if (ticket !== current) return
+      state.routing = null
+      state.profiles = []
+      state.error = '模型列表加载失败：' + error.message
+    }).finally(() => { if (ticket === current) state.loading = false })
+    return pending
   }
-  controllers.set(state, controller)
-  return controller
+  const choose = async (feature, value) => {
+    if (state.saving || state.loading || !state.routing) return
+    state.saving = true
+    state.notice = ''
+    try {
+      const body = { version: state.routing.version, bindings: { [feature]: value } }
+      const prior = ticket
+      await changeModels(request, body, () => { throw new Error('此切换涉及后台任务，请前往 AI 服务确认。') })
+      await (prior === ticket ? load() : pending)
+    } catch (error) {
+      state.notice = '模型选择未保存：' + error.message
+    } finally { state.saving = false }
+  }
+  const approve = async (account, feature, current) => {
+    if (state.loading) await pending
+    if (!current()) return null
+    if (state.saving) throw new Error('模型选择正在保存，请稍后发送。')
+    if (state.error || state.notice) throw new Error(state.error || state.notice)
+    const routing = state.routing
+    const choice = routing.effective[feature]
+    const visual = feature + '.vision'
+    if (!choice || routing.errors[visual]) throw new Error(routing.errors[feature] || routing.errors[visual] || '请先在 AI 服务中选择模型。')
+    const choices = [choice, routing.effective[visual]].filter(Boolean)
+    const valid = () => current() && routing === state.routing && !state.loading && !state.saving
+    if (!await approveModels(request, account, feature, choices, valid)) return null
+    return { selected_model: { ...choice }, routing_version: routing.version }
+  }
+  return { state, load, choose, approve }
 }

@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import threading
+from contextlib import AsyncExitStack
 from typing import Any
 from importlib.metadata import PackageNotFoundError, version
 
@@ -17,6 +18,9 @@ def _maintain_store(store, name):
     """在后台回收过期事件并压缩数据库，避免大型遗留库拖慢启动。"""
     try:
         deduplicated, removed, freed = store.maintain()
+        if name == 'summary':
+            from .contact_memory import maintain
+            maintain(store)
         event('storage.maintenance.finished', component=name, events_deduplicated=deduplicated,
               events_removed=removed, bytes_freed=freed)
     except Exception as error:
@@ -51,7 +55,7 @@ def _start_store_maintenance(stores: tuple[tuple[str, Any], ...]) -> None:
 
 
 def _stop_store_maintenance() -> None:
-    """通知维护线程停止，并等待短暂时间让正在执行的维护收尾。"""
+    """Wait for each active maintenance write before releasing the profile."""
     global _maintenance_stop, _maintenance_threads
     with _maintenance_lock:
         stop = _maintenance_stop
@@ -62,7 +66,7 @@ def _stop_store_maintenance() -> None:
         return
     stop.set()
     for thread in threads:
-        thread.join(timeout=2)
+        thread.join()
 
 
 @observed('lifecycle.start')
@@ -79,11 +83,6 @@ async def start_services():
     from ..local_search.service import get_local_search
     get_ai_service().store.recover_interrupted_usage()
     get_auto_reply_service().recover()
-    try:
-        from ..routers.chat_send import get_wechat_bridge
-        await asyncio.to_thread(get_wechat_bridge().cleanup_residual_silent_style)
-    except Exception as error:
-        event('wechat.silent_style_cleanup_failed', level=logging.WARNING, error=error)
     get_ai_service().start()
     get_insight_service().start()
     await get_agent_service().start()
@@ -93,17 +92,28 @@ async def start_services():
 
 @observed('lifecycle.stop')
 async def stop_services():
-    import asyncio
     from ..local_ocr import close_ocr
+    from . import referrals
     from .service import get_ai_service
     from .agent_service import get_agent_service
     from .insights import get_insight_service
     from .auto_reply import get_auto_reply_service
     from ..local_search.service import get_local_search
-    _stop_store_maintenance()
-    await asyncio.to_thread(close_ocr)
-    for name, factory in (('auto_reply',get_auto_reply_service),('search',get_local_search),('insights',get_insight_service),('summary',get_ai_service),('agent',get_agent_service)):
+
+    async def stop_component(name, factory):
         try:
             await factory().stop()
         except Exception as error:
             event('lifecycle.service.stop_failed', level=logging.ERROR, component=name, error=error)
+            raise
+
+    async with AsyncExitStack() as shutdown:
+        shutdown.push_async_callback(stop_component, 'agent', get_agent_service)
+        shutdown.push_async_callback(stop_component, 'summary', get_ai_service)
+        shutdown.push_async_callback(stop_component, 'insights', get_insight_service)
+        shutdown.push_async_callback(stop_component, 'search', get_local_search)
+        shutdown.push_async_callback(stop_component, 'auto_reply', get_auto_reply_service)
+        if referrals._service is not None:
+            shutdown.push_async_callback(stop_component, 'referrals', referrals.get_referral_service)
+        shutdown.push_async_callback(asyncio.to_thread, close_ocr)
+        await asyncio.to_thread(_stop_store_maintenance)

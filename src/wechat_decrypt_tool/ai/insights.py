@@ -14,12 +14,13 @@ from pydantic import ValidationError
 
 from .agent_budget import ContextOverflow, active_budget, check_request, input_limit, output_limit, size
 from .diagnostics import event
-from .insight_schemas import InsightTaskInput, LabelsOutput, Portrait
-from .insight_label_stream import iter_labels
+from .insight_schemas import InsightTaskInput, LabelsOutput, portrait_schema
+from .insight_label_stream import iter_labels, label_delivery
 from .messages import iter_message_pages
 from .model_execution import model_policy
 from .model_reasoning import explicit_reasoning
-from .model_selection import SelectedModel, selected_model
+from .model_selection import reference, selected_profile
+from .model_access import bind, check
 from .providers import ProviderFailure, analysis_messages, audit_task_id, public_profile
 from .service import get_ai_service
 from ..app_paths import get_output_dir
@@ -27,7 +28,7 @@ from ..account_workers import account_to_thread
 from ..snapshot_registry import account_work, create_account_task
 
 TRAIT_KEYS = ('energy', 'humor', 'calm', 'initiative', 'care', 'closeness')
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 # Explicitly chosen by the user on 2026-10-02; not a claim about provider capability.
 USER_CONTEXT_WINDOW = 258000
 COMPACTION_RATIO = .9
@@ -60,7 +61,8 @@ allow_affinity=false 时 affinity 必须null；为true时仅评估聊天对象�
 allow_mbti=false 时 mbti 必须null；为true时四轴 EI/SN/TF/JP 高分指向左侧E/S/T/J。
 MBTI仅从目标自述的持续偏好作谨慎推测，无此证据的轴必须 score=null；不得从短期心情定人格。
 群整体描述话题、氛围与互动，不能把某个成员的观点概括为全员观点。
-旧结论可以修正，不能把旧推测当作证据；sources 只能来自当前资料和旧结论出处。
+旧结论可以修正，不能把旧推测当作证据。sources 只能逐字复制当前资料或旧结论出处的 source，不得缩写或拼接。
+每条有出处的结论都要从 target_sources 中原样引用至少一个目标本人的编号。
 保持画像精简：话题和交流特点各不超过4项，每项选择最有代表性的1至2条出处，
 不要累计罗列所有消息ID。uncertain列出证据局限与冲突。输出全部字段，不要Markdown。"""
 
@@ -75,8 +77,6 @@ class InsightNoText(ValueError):
 
 class InsightCancelled(Exception):
     pass
-
-
 
 
 def insight_profile(profile):
@@ -109,14 +109,29 @@ def model_message(item):
     return {key: item[key] for key in ('source', 'time', 'sender_id', 'sender', 'text', 'target', 'quote_context')}
 
 
+async def trial_labels(models, profile, account, text):
+    source = uuid.uuid4().hex
+    message = dict(source=source, time=int(time.time()), sender_id='sample', sender='示例',
+                   text=text, target=True, quote_context=[])
+    data = dict(messages=[message], context=[], portraits={})
+    profile = insight_profile(profile)
+    stream = iter_labels(models, profile, label_prompt(data), {source}, allowed_sources={source}, account=account)
+    with model_policy(strict_output=True, output_tokens=min(4096, output_limit(profile)),
+                      constrain_thinking=not explicit_reasoning(profile)):
+        async with aclosing(stream):
+            labels = [label async for label in stream]
+    return labels[0]
+
+
+def label_prompt(data):
+    return LABEL_INSTRUCTION + '\nDATA\n' + json.dumps(data, ensure_ascii=False)
+
+
 class InsightService:
     def __init__(self, ai_service=None, reader=None):
         self.ai = ai_service or get_ai_service()
         self.store, self.models = self.ai.store, self.ai.models
         self.reader = reader or iter_message_pages
-        from .insight_local_models import LocalInsightModels
-        self.local_models = LocalInsightModels(self.store.root / 'models', self.store)
-        self.local_lock = asyncio.Lock()
         self.jobs: dict[str, asyncio.Task] = {}
         self.stopping = False
         from .insight_live import InsightLiveService
@@ -128,15 +143,16 @@ class InsightService:
             raise KeyError(id)
         return record
 
-    def list_tasks(self, account, username, member_username='', limit=50, offset=0, engine=None,
+    def list_tasks(self, account, username, member_username='', limit=50, offset=0,
                    include_hidden=False, selected_model=None):
         where = """kind='insight_task' AND account=?
             AND json_extract(body,'$.username')=? AND json_extract(body,'$.member_username')=?
-            AND (? IS NULL OR coalesce(json_extract(body,'$.engine'),'api')=?)
             AND (? OR coalesce(json_extract(body,'$.history_hidden'),0)=0)"""
-        params = [account, username, member_username, engine, engine, include_hidden]
+        params = [account, username, member_username, include_hidden]
         if selected_model is not None:
-            for key in ('profile_id', 'model_id', 'reasoning_effort', 'thinking_mode', 'thinking_budget'):
+            where += " AND json_extract(body,'$.schema_version')=?"
+            params.append(SCHEMA_VERSION)
+            for key in ('profile_id', 'model_id', 'revision', 'reasoning_effort', 'thinking_mode', 'thinking_budget'):
                 where += f" AND json_extract(body,'$.selected_model.{key}') IS ?"
                 params.append(selected_model.get(key))
         with self.store.connection() as db:
@@ -156,38 +172,29 @@ class InsightService:
                     AND coalesce(json_extract(body,'$.history_hidden'),0)=0""", (id, account)).rowcount
         return dict(removed=removed)
 
-    def clear_task_history(self, account, username, member_username, engine):
+    def clear_task_history(self, account, username, member_username, history_id):
+        # Clearing one historical source must not also hide results from the other.
+        anchor = self.get_task(history_id, account)
+        if (anchor['username'], anchor['member_username']) != (username, member_username):
+            raise ValueError('画像历史范围不匹配')
         with self.store.connection() as db:
             removed = db.execute("""UPDATE records SET body=json_set(body,'$.history_hidden',json('true'))
                 WHERE kind='insight_task' AND account=? AND json_extract(body,'$.username')=?
                 AND json_extract(body,'$.member_username')=? AND coalesce(json_extract(body,'$.engine'),'api')=?
                 AND json_extract(body,'$.status') NOT IN ('queued','running')
                 AND coalesce(json_extract(body,'$.history_hidden'),0)=0""",
-                (account, username, member_username, engine)).rowcount
+                (account, username, member_username, anchor.get('engine', 'api'))).rowcount
         return dict(removed=removed)
 
     def create_task(self, options):
         data = InsightTaskInput.model_validate(options).model_dump()
         scope = 'member' if data['member_username'] else ('conversation' if data['username'].endswith('@chatroom') else 'peer')
-        if data['engine'] == 'laya':
-            from .insight_local import RULE_VERSION
-            from .insight_local_fine import FINE_VERSION
-            self.local_models.require_ready()
-            local = self.local_models.status()
-            choice, profile = None, None
-            model = dict(provider='local', model=local['id'], revision=local['revision'], device='cpu',
-                         context_window=local['context_window'], rules_version=RULE_VERSION,
-                         fine_version=FINE_VERSION)
-        else:
-            choice = data['selected_model'] or selected_model(self.store)
-            if not choice or choice.get('unavailable'):
-                raise ProviderFailure('请先选择可用的 AI 模型')
-            choice = SelectedModel.model_validate(choice).model_dump()
-            profile = self.models.resolve_turn(choice['profile_id'], choice['model_id'],
-                    reasoning_effort=choice['reasoning_effort'], thinking_mode=choice['thinking_mode'],
-                    thinking_budget=choice['thinking_budget'])
-            profile = insight_profile(profile)
-            model = public_profile(profile)
+        profile = selected_profile(self.models, 'portrait')
+        choice = reference(profile).model_dump()
+        if data['selected_model'] and data['selected_model'] != choice:
+            raise ProviderFailure('画像模型已变化，请刷新后重新分析。')
+        profile = insight_profile(bind(self.models, profile, data['account'], 'portrait'))
+        model = public_profile(profile)
         with account_work(get_output_dir() / 'databases' / data['account']):
             source = 'snapshot'
             with self.ai.account_lifecycle_lock, self.store.lock:
@@ -200,7 +207,7 @@ class InsightService:
                     'schema_version': SCHEMA_VERSION, 'status': 'queued', 'stage': '等待读取',
                     'analysis_scope': scope,
                     'read_scope': scope,
-                    'context_budget': context_budget(profile) if profile is not None else None,
+                    'context_budget': context_budget(profile),
                     'created': time.time(), 'data_source': source, 'cancel_requested': False,
                     'progress': dict(read=0, analyzed=0, reused=0, batches=0),
                     'coverage': dict(total=0, text=0, skipped=0, target_text=0, participants=0),
@@ -221,6 +228,8 @@ class InsightService:
             task = self.store.get('insight_task', id)
             if task is None or task['account'] in self.store.revoked_accounts:
                 return None
+            if fields.get('status') not in {'cancelled', 'failed'}:
+                self._check(id)
             task.update(fields, updated_at=time.time())
             if task['status'] in {'completed', 'failed', 'cancelled'}:
                 task['finished_at'] = time.time()
@@ -232,6 +241,7 @@ class InsightService:
         task = self.store.get('insight_task', id)
         if self.stopping or task is None or task['cancel_requested'] or task['status'] == 'cancelled' or task['account'] in self.store.revoked_accounts:
             raise InsightCancelled()
+        check(self.store, task['model'], task['account'])
         return task
 
     def _read_material(self, task):
@@ -300,7 +310,7 @@ class InsightService:
                 ORDER BY json_extract(body,'$.ordinal') DESC LIMIT 3""", (task['account'], task['id'], ordinal)).fetchall()
         return [json.loads(row[0]) for row in reversed(rows)]
 
-    def _reuse_labels(self, task, items, coverage):
+    def _reuse_labels(self, task, items):
         """Copy validated historical results into this task; never mutate their source task."""
         from .insight_live import model_source
         if not task.get('reuse_existing', True):
@@ -314,7 +324,7 @@ class InsightService:
         pending = {item['source']: item for item in items if item['label'] is None}
         if not pending:
             return 0
-        scopes = ('username', 'member_username', 'analysis_scope', 'read_scope', 'data_source', 'engine', 'schema_version')
+        scopes = ('username', 'member_username', 'analysis_scope', 'read_scope', 'data_source', 'schema_version')
         where = ' AND '.join(f"json_extract(t.body,'$.{key}') IS ?" for key in scopes)
         placeholders = ','.join('?' for _ in pending)
         reused = 0
@@ -335,9 +345,6 @@ class InsightService:
                 item = pending.get(old['source'])
                 if item is None or model_source(origin['model']) != model_source(task['model']):
                     continue
-                if task['engine'] == 'laya' and any(origin['model'].get(key) != task['model'][key]
-                        for key in ('rules_version', 'fine_version')):
-                    continue
                 if not same_message(old, item):
                     continue
                 label = LabelsOutput.model_validate({'labels': [old['label']]}, strict=True).model_dump()['labels'][0]
@@ -356,43 +363,6 @@ class InsightService:
                         evidence_matches = False
                 if not evidence_matches:
                     continue
-                if task['engine'] == 'laya':
-                    from .insight_local import RULE_VERSION, questions_for
-                    from .insight_local_fine import (FINE_VERSION, EMOTIONS, EMOTION_INSTRUCTIONS,
-                                                     intent_question, _validate_answers)
-                    from .laya_runtime import LayaOutputError
-                    group = task['username'].endswith('@chatroom')
-                    personal = not group or bool(task['member_username'])
-                    old_questions = questions_for(old, allow_affinity=not group,
-                        allow_mbti=personal and origin['coverage']['target_text'] >= 100)
-                    questions = questions_for(item, allow_affinity=not group,
-                        allow_mbti=personal and coverage['target_text'] >= 100)
-                    try:
-                        raw = old['local_analysis']
-                        if raw['version'] != RULE_VERSION or raw['fine']['version'] != FINE_VERSION:
-                            raise InsightOutputError('已保存本地分类记录与任务版本不一致，复用已停止')
-                        _validate_answers(raw['answers'], old_questions)
-                        if set(raw['fine']['questions']) != {'emotion', 'intent'}:
-                            raise InsightOutputError('已保存本地分类的问题缺失，复用已停止')
-                        _validate_answers(raw['fine']['answers'], raw['fine']['questions'])
-                    except (KeyError, TypeError, LayaOutputError) as exc:
-                        raise InsightOutputError('已保存本地分类记录损坏，复用已停止') from exc
-                    for key in ('emotion', 'intent'):
-                        answer = raw['fine']['answers'][key]
-                        choice = answer['choice']
-                        expected = choice if choice != '不明确' and answer['probabilities'][choice] >= .5 else None
-                        if label[key] != expected:
-                            raise InsightOutputError('已保存本地标签与分类答案不一致，复用已停止')
-                    previous = self._preceding_context(origin, old['ordinal'])
-                    context = self._preceding_context(task, item['ordinal'])
-                    if old_questions != questions or len(previous) != len(context) or any(
-                            not same_message(a, b) for a, b in zip(previous, context)):
-                        continue
-                    fine_questions = dict(emotion=dict(type='choice', instructions=EMOTION_INSTRUCTIONS, criteria=list(EMOTIONS)),
-                        intent=intent_question(item['text'], '\n'.join(other['text'] for other in context)))
-                    if raw['fine']['questions'] != fine_questions:
-                        raise InsightOutputError('已保存本地分类的问题与版本不一致，复用已停止')
-                    item['local_analysis'] = raw
                 item.update(label=label, reused_from_task_id=origin['id'])
                 self._check(task['id'])
                 db.execute("UPDATE records SET body=?,updated=? WHERE kind='insight_message' AND id=? AND account=?",
@@ -418,7 +388,14 @@ class InsightService:
     def _check_prompt(self, profile, instruction, data, schema):
         token = active_budget.set(context_budget(profile)['compression_at'])
         try:
-            return check_request(profile, analysis_messages(self._prompt(instruction, data), schema), schema.model_json_schema())
+            # The system message already contains the schema. Count a second copy only if sent separately.
+            if schema is LabelsOutput:
+                _, extra = label_delivery(profile)
+            else:
+                native = (profile['protocol'] in {'openai', 'anthropic'}
+                          and profile.get('model_metadata', {}).get('structured_output') is True)
+                extra = schema.model_json_schema() if native else None
+            return check_request(profile, analysis_messages(self._prompt(instruction, data), schema), extra)
         finally:
             active_budget.reset(token)
 
@@ -480,12 +457,6 @@ class InsightService:
             reading = asyncio.create_task(account_to_thread(get_output_dir() / 'databases' / task['account'], self._read_material, task))
             coverage = await asyncio.shield(reading)
             self._check(id)
-            if task['engine'] == 'laya':
-                phase = 'local'
-                await self._execute_local(task, coverage)
-                self._check(id)
-                self._update(id, status='completed', stage='本地统计画像完成')
-                return
             # Small model outputs constrain label batch size as well as input capacity.
             max_messages = max(1, min(20, output_limit(profile) // 180))
             material_bytes = min(12000, input_limit(profile) // 3)
@@ -502,13 +473,16 @@ class InsightService:
                 nearby = {m['source']: m for item in items for m in neighbors[item['source']] if m['source'] not in sources}
                 return sorted(nearby.values(), key=lambda m: m['ordinal'])
 
-            def portrait_data(items):
-                return dict(messages=[model_message(m) for m in items], context=[model_message(m) for m in context_for(items, portrait_context)],
+            def portrait_request(items):
+                data = dict(messages=[model_message(m) for m in items], context=[model_message(m) for m in context_for(items, portrait_context)],
                     previous=previous, previous_evidence=[{k: m[k] for k in ('source', 'sender_id', 'target')} for m in old_evidence],
                     allow_affinity=allow_affinity,
                     allow_mbti=(not group or bool(task['member_username'])) and target_analyzed + sum(m['target'] for m in items) >= 100,
                     target_text_count=target_analyzed + sum(m['target'] for m in items),
                     group=group, member_username=task['member_username'])
+                available = data['messages'] + data['context'] + data['previous_evidence']
+                data['target_sources'] = list(dict.fromkeys(m['source'] for m in available if m['target']))
+                return data, portrait_schema(allow_affinity=allow_affinity, allow_mbti=data['allow_mbti'])
 
             async def flush_portrait(compacting):
                 nonlocal previous, target_analyzed, old_evidence, portrait_context, portrait_window, phase
@@ -517,11 +491,11 @@ class InsightService:
                 if previous is not None or any(m['target'] for m in portrait_window):
                     phase = 'portrait'
                     self._update(id, stage='上下文接近预算阈值，正在压缩画像' if compacting else '整理最终画像')
-                    data = portrait_data(portrait_window)
-                    value = await self._invoke(task, profile, PORTRAIT_INSTRUCTION, data, Portrait)
-                    available = portrait_window + context_for(portrait_window, portrait_context) + old_evidence
+                    data, schema = portrait_request(portrait_window)
+                    value = await self._invoke(task, profile, PORTRAIT_INSTRUCTION, data, schema)
+                    available = data['messages'] + data['context'] + data['previous_evidence']
                     self._validate_portrait(value, {m['source'] for m in available}, allow_affinity,
-                        data['allow_mbti'], {m['source'] for m in available if m['target']})
+                        data['allow_mbti'], set(data['target_sources']))
                     previous = value
                     old_evidence = self._references(task, referenced_sources(previous))
                     if compacting:
@@ -541,7 +515,7 @@ class InsightService:
                 candidates = self._material(task, offset, max_messages)
                 if not candidates:
                     break
-                copied = self._reuse_labels(task, candidates, coverage)
+                copied = self._reuse_labels(task, candidates)
                 reused += copied
                 analyzed += copied
                 self._update(id, progress=dict(read=coverage['total'], analyzed=analyzed, reused=reused, batches=batches))
@@ -595,11 +569,11 @@ class InsightService:
                 phase = 'portrait'
                 for item in batch:
                     try:
-                        self._check_prompt(profile, PORTRAIT_INSTRUCTION, portrait_data(portrait_window + [item]), Portrait)
+                        self._check_prompt(profile, PORTRAIT_INSTRUCTION, *portrait_request(portrait_window + [item]))
                     except ContextOverflow:
                         # Reaching the configured threshold commits a grounded summary, not a retry.
                         await flush_portrait(compacting=True)
-                        self._check_prompt(profile, PORTRAIT_INSTRUCTION, portrait_data([item]), Portrait)
+                        self._check_prompt(profile, PORTRAIT_INSTRUCTION, *portrait_request([item]))
                     portrait_window.append(item)
                 offset += len(batch)
                 context = batch[-3:]
@@ -630,73 +604,6 @@ class InsightService:
                     event('insight.reader.failed', level=logging.ERROR, error=exc, task_id=id)
             audit_task_id.reset(token)
             self.jobs.pop(id, None)
-
-    async def _execute_local(self, task, coverage):
-        from .laya_runtime import LayaRuntime
-        from .insight_local import LocalPortrait, RULE_VERSION, message_state, questions_for
-        from .insight_local_fine import predict_message
-        id = task['id']
-        group = task['username'].endswith('@chatroom')
-        allow_mbti = (not group or bool(task['member_username'])) and coverage['target_text'] >= 100
-        aggregate = LocalPortrait(group=group, member=bool(task['member_username']))
-        self._update(id, stage='等待本地 Laya 推理')
-        async with self.local_lock:
-            self._check(id)
-            runtime = None
-            offset, reused, batches, context = 0, 0, 0, []
-            try:
-                while True:
-                    batch = self._material(task, offset, 20)
-                    if not batch:
-                        break
-                    portraits = self.live.portraits(task, batch)
-                    for item in batch:
-                        self._check(id)
-                        if task['member_username']:
-                            context = self._preceding_context(task, item['ordinal'])
-                        self._update(id, stage='本地 Laya 分类与统计画像')
-                        if self._reuse_labels(task, [item], coverage):
-                            answers, label = item['local_analysis']['answers'], item['label']
-                            reused += 1
-                        else:
-                            if runtime is None:
-                                runtime = LayaRuntime(self.local_models.require_ready())
-                            questions = questions_for(item, allow_affinity=not group, allow_mbti=allow_mbti)
-                            def predict():
-                                answers = runtime.predict(message_state(item, context, private_chat=not group), questions)
-                                self._check(id)
-                                fine = predict_message(runtime, item, context, portraits.get(item['sender_id']), private_chat=not group)
-                                return answers, fine
-                            operation = asyncio.create_task(account_to_thread(get_output_dir() / 'databases' / task['account'], predict))
-                            try:
-                                answers, fine = await asyncio.shield(operation)
-                            finally:
-                                # A cancelled task must not close the ONNX session while its worker still runs.
-                                if not operation.done():
-                                    await operation
-                            self._check(id)
-                            label = fine['label']
-                            labels = LabelsOutput.model_validate({'labels': [label]}, strict=True).model_dump()
-                            item['local_analysis'] = dict(version=RULE_VERSION, answers=answers, fine=fine['raw'])
-                            self._save_labels(task, [item], labels, context)
-                            batches += 1
-                        aggregate.add(item, answers, label)
-                        value = aggregate.portrait()
-                        fields = {}
-                        if value is not None:
-                            value = Portrait.model_validate(value, strict=True).model_dump()
-                            references = self._references(task, referenced_sources(value))
-                            self._validate_portrait(value, {m['source'] for m in references}, not group,
-                                allow_mbti and aggregate.count >= 100, {m['source'] for m in references if m['target']})
-                            fields = dict(portrait=value, references=references)
-                        offset += 1
-                        context = (context + [item])[-3:]
-                        self._update(id, progress=dict(read=coverage['total'], analyzed=offset, reused=reused, batches=batches), **fields)
-                        await asyncio.sleep(0)
-                        self._check(id)
-            finally:
-                if runtime is not None:
-                    runtime.close()
 
     def messages(self, id, account, limit=100, offset=0):
         self.get_task(id, account)
@@ -752,7 +659,6 @@ class InsightService:
 
     def start(self):
         self.stopping = False
-        self.local_models.stopping = False
         self.live.start()
         for task in self.store.list('insight_task'):
             if task['status'] in {'queued', 'running'} and task['id'] not in self.jobs:
@@ -762,7 +668,6 @@ class InsightService:
     async def stop(self):
         self.stopping = True
         await self.live.stop()
-        await self.local_models.stop()
         for id, job in list(self.jobs.items()):
             self._update(id, cancel_requested=True, status='cancelled', stage='应用正在关闭')
             job.cancel()

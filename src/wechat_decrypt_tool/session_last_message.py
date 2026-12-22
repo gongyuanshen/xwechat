@@ -1,5 +1,5 @@
 from __future__ import annotations
-from .snapshot_registry import resolve_account_database_dir, require_legacy_database_write
+from .snapshot_registry import legacy_database_connection, legacy_database_write, resolve_account_database_dir
 
 import hashlib
 import re
@@ -19,7 +19,7 @@ from .chat_helpers import (
     _should_keep_session,
 )
 from .logging_config import get_logger
-from .sqlite_diagnostics import collect_sqlite_diagnostics, format_sqlite_diagnostics
+from .sqlite_diagnostics import collect_sqlite_diagnostics, format_sqlite_diagnostics, open_sqlite_readonly
 
 logger = get_logger(__name__)
 
@@ -78,7 +78,7 @@ def get_session_last_message_status(account_dir: Path) -> dict[str, Any]:
             "message": "session.db not found.",
         }
 
-    conn = sqlite3.connect(str(session_db_path))
+    conn = open_sqlite_readonly(session_db_path)
     try:
         row = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND lower(name)=lower(?) LIMIT 1",
@@ -130,9 +130,16 @@ def build_session_last_message_table(
     This shifts that work to decrypt-time (or one-time manual rebuild).
     """
 
-    account_dir = Path(account_dir)
-    require_legacy_database_write(account_dir)
-    session_db_path = _session_db_path(account_dir)
+    root = Path(account_dir).absolute()
+    with legacy_database_write(root):
+        return _build_session_last_message_table(root, rebuild=rebuild, include_hidden=include_hidden,
+                                                 include_official=include_official)
+
+
+def _build_session_last_message_table(
+    account_dir: Path, *, rebuild: bool, include_hidden: bool, include_official: bool,
+) -> dict[str, Any]:
+    session_db_path = account_dir / "session.db"
     if not session_db_path.exists():
         return {
             "status": "error",
@@ -151,7 +158,7 @@ def build_session_last_message_table(
     started = time.time()
     logger.info(f"[session_last_message] build start account={account_dir.name} dbs={len(db_paths)}")
 
-    sconn = sqlite3.connect(str(session_db_path))
+    sconn = open_sqlite_readonly(session_db_path)
     sconn.row_factory = sqlite3.Row
     try:
         try:
@@ -211,7 +218,7 @@ def build_session_last_message_table(
     for db_path in db_paths:
         conn: Optional[sqlite3.Connection] = None
         try:
-            conn = sqlite3.connect(str(db_path))
+            conn = open_sqlite_readonly(db_path)
             conn.row_factory = sqlite3.Row
             conn.text_factory = bytes
             trows = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -433,14 +440,10 @@ def build_session_last_message_table(
         )
 
     built_at = int(time.time())
-    conn_out = sqlite3.connect(str(session_db_path))
-    try:
+    with legacy_database_connection(session_db_path) as conn_out:
         _ensure_table(conn_out)
         if rebuild:
-            try:
-                conn_out.execute(f"DELETE FROM {_TABLE_NAME}")
-            except Exception:
-                pass
+            conn_out.execute(f"DELETE FROM {_TABLE_NAME}")
 
         rows_to_insert: list[tuple[Any, ...]] = []
         for _, rec in best.values():
@@ -466,8 +469,6 @@ def build_session_last_message_table(
             rows_to_insert,
         )
         conn_out.commit()
-    finally:
-        conn_out.close()
 
     duration = max(0.0, time.time() - started)
     logger.info(

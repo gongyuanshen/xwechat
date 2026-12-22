@@ -11,6 +11,27 @@ const handler = (name) => {
 }
 const field = (value = '') => ({ value })
 
+test('settings launches the local lock window without secret arguments', async () => {
+  assert.match(source, /v-if="isDesktopEnv" type="button" data-testid="open-app-lock-settings"/)
+  let argumentsSeen
+  const context = {
+    isDesktopEnv: field(false), appLockSettingsOpening: field(false), appLockSettingsError: field(),
+    window: { wechatDesktop: { async openAppLockSettings(...args) {
+      argumentsSeen = args
+      throw Error('local window failed')
+    } } },
+  }
+  vm.createContext(context)
+  const run = () => vm.runInContext(`(async () => {\n${handler('openAppLockSettings')}\nawait openAppLockSettings()\n})()`, context)
+  await run()
+  assert.equal(argumentsSeen, undefined)
+  context.isDesktopEnv.value = true
+  await run()
+  assert.deepEqual(argumentsSeen, [])
+  assert.equal(context.appLockSettingsError.value, 'local window failed')
+  assert.equal(context.appLockSettingsOpening.value, false)
+})
+
 for (const [name, arg, setter, refresh, errorKey] of [
   ['setDesktopAutoLaunch', true, 'setAutoLaunch', 'refreshDesktopAutoLaunch', 'desktopAutoLaunchError'],
   ['setDesktopCloseBehavior', 'exit', 'setCloseBehavior', 'refreshDesktopCloseBehavior', 'desktopCloseBehaviorError'],
@@ -36,7 +57,8 @@ for (const [name, arg, setter, refresh, errorKey] of [
     context.api[setter] = fail
     context[refresh] = async () => { reads += 1; context[errorKey].value = '' }
     vm.createContext(context)
-    await vm.runInContext(`${handler(name)}\n${name}(arg)`, context)
+    const parseCloseBehavior = name === 'setDesktopCloseBehavior' ? handler('normalizeCloseBehaviorValue') : ''
+    await vm.runInContext(`${parseCloseBehavior}\n${handler(name)}\n${name}(arg)`, context)
     assert.equal(reads, 1)
     assert.equal(context[errorKey].value, '保存失败：权限不足')
   })

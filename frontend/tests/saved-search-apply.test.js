@@ -10,10 +10,49 @@ const open = (selectContact = vi.fn()) => {
   let state
   const senders=vi.fn().mockResolvedValue({status:'success',senders:[]})
   const account=ref('a'), search=vi.fn().mockResolvedValue({status:'success',messages:[],total:0})
-  wrapper=mount(defineComponent({setup(){state=useChatSearch({api:{searchChatMessages:search,listChatSearchSenders:senders},selectedAccount:account,selectedContact:ref({username:'room'}),contacts:ref([{username:'room'}]),searchContext:ref({active:false}),highlightMessageId:ref(''),messagesMeta:ref({}),allMessages:ref({}),selectContact});return ()=>null}}))
+  wrapper=mount(defineComponent({setup(){state=useChatSearch({api:{searchChatMessages:search,listChatSearchSenders:senders},selectedAccount:account,selectedContact:ref({username:'room'}),contacts:ref([{username:'room'}]),privacyMode:ref(true),searchContext:ref({active:false}),highlightMessageId:ref(''),messagesMeta:ref({}),allMessages:ref({}),selectContact});return ()=>null}}))
   return {state,account,search,senders}
 }
 afterEach(()=>{wrapper?.unmount();vi.unstubAllGlobals();vi.restoreAllMocks()})
+it('keeps contact identities and message identifiers out of search traces',async()=>{
+  const {state,account,search}=open()
+  const hit={username:'private-peer',conversationName:'private-name',id:'private-message-id',
+    senderUsername:'private-sender',renderType:'text',isSent:false}
+  account.value='private-account'
+  await flushPromises()
+  state.messageSearchQuery.value='private-term'
+  state.messageSearchSender.value=hit.senderUsername
+  await flushPromises()
+  search.mockResolvedValueOnce({status:'success',hits:[hit],total:1,username:hit.username})
+  await state.runMessageSearch({reset:true})
+  expect(state.messageSearchError.value).toBe('')
+  expect(state.messageSearchResults.value).toEqual([hit])
+  state.onSearchHitPointerDown(hit,0,{button:0})
+  state.onSearchHitClickCapture(hit,0,{button:0})
+  await flushPromises()
+  const events=JSON.stringify(console.info.mock.calls)
+  expect(events).toContain('search-result:pointerdown')
+  expect(events).toContain('"hitsCount":1')
+  expect(events).not.toContain('private-')
+  expect(events).not.toContain('"room"')
+})
+
+it('keeps search failures visible without copying the private query into debug events',async()=>{
+  const {state,search,senders}=open()
+  const term='private-search-marker'
+  state.messageSearchQuery.value=term
+  senders.mockRejectedValueOnce(new Error('sender query failed: '+term))
+  await state.fetchMessageSearchSenders()
+  expect(state.messageSearchSenderError.value).toContain(term)
+  search.mockRejectedValueOnce(new Error('search failed: '+term))
+  await state.runMessageSearch({reset:true})
+  expect(state.messageSearchError.value).toContain(term)
+  const events=JSON.stringify(console.info.mock.calls)
+  expect(events).toContain('runMessageSearch:error')
+  expect(events).toContain('search-senders:error')
+  expect(events).not.toContain(term)
+})
+
 it('applies a type-only rolling search and recalculates its date on a new first page',async()=>{
   const {state,search}=open()
   const clock=vi.spyOn(Date,'now').mockReturnValue(3000000000)

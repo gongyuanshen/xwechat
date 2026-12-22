@@ -1,5 +1,7 @@
 from __future__ import annotations
-from ._shared import _list_message_tables, _list_session_usernames, _mask_name, _year_range_epoch_seconds
+from ..exclusions import open_report_index
+from ..scope import active_query_scope, compute_single_chat_relationship_stats
+from ._shared import _active_date_range, _list_message_tables, _list_session_usernames, _mask_name, _year_range_epoch_seconds
 from ...snapshot_registry import resolve_account_database_dir
 
 import hashlib
@@ -9,7 +11,7 @@ import sqlite3
 import time
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
@@ -98,6 +100,7 @@ def _accumulate_db_daily_counts(
     db_path: Path,
     start_ts: int,
     end_ts: int,
+    start_day: date,
     counts: list[int],
     sender_username: str | None = None,
 ) -> int:
@@ -157,14 +160,14 @@ def _accumulate_db_daily_counts(
                 params = (start_ts, end_ts)
 
             sql = (
-                "SELECT CAST(strftime('%j', datetime(ts, 'unixepoch', 'localtime')) AS INTEGER) - 1 AS doy, "
+                "SELECT date(datetime(ts, 'unixepoch', 'localtime')) AS day_str, "
                 "COUNT(1) AS cnt "
                 "FROM ("
                 f"  SELECT {ts_expr} AS ts"
                 f"  FROM {qt}"
                 f"  WHERE {ts_expr} >= ? AND {ts_expr} < ?{sender_where}"
                 ") sub "
-                "GROUP BY doy"
+                "GROUP BY day_str"
             )
 
             try:
@@ -172,9 +175,9 @@ def _accumulate_db_daily_counts(
             except Exception:
                 continue
 
-            for doy, cnt in rows:
+            for day_str, cnt in rows:
                 try:
-                    d = int(doy if doy is not None else -1)
+                    d = (date.fromisoformat(str(day_str or "").strip()) - start_day).days
                     c = int(cnt or 0)
                 except Exception:
                     continue
@@ -200,7 +203,7 @@ def compute_annual_daily_counts(*, account_dir: Path, year: int, sender_username
     """
 
     start_ts, end_ts = _year_range_epoch_seconds(year)
-    days = _days_in_year(year)
+    start_day, _, days = _active_date_range(year)
     counts: list[int] = [0 for _ in range(days)]
 
     sender = str(sender_username or "").strip()
@@ -213,7 +216,7 @@ def compute_annual_daily_counts(*, account_dir: Path, year: int, sender_username
     except Exception:
         index_up_to_date = False
     if index_up_to_date and index_path.exists():
-        conn = sqlite3.connect(str(index_path))
+        conn = open_report_index(index_path)
         try:
             has_fts = (
                 conn.execute(
@@ -235,7 +238,7 @@ def compute_annual_daily_counts(*, account_dir: Path, year: int, sender_username
                     if sender:
                         sql = (
                             "SELECT "
-                            "CAST(strftime('%j', datetime(ts, 'unixepoch', 'localtime')) AS INTEGER) - 1 AS doy, "
+                            "date(datetime(ts, 'unixepoch', 'localtime')) AS day_str, "
                             "COUNT(1) AS cnt "
                             "FROM ("
                             f"  SELECT {ts_expr} AS ts"
@@ -243,7 +246,7 @@ def compute_annual_daily_counts(*, account_dir: Path, year: int, sender_username
                             f"  WHERE {ts_expr} >= ? AND {ts_expr} < ?"
                             "    AND db_stem NOT LIKE 'biz_message%'"
                             "    AND sender_username = ?"
-                            ") sub GROUP BY doy"
+                            ") sub GROUP BY day_str"
                         )
                         rows = conn.execute(sql, (start_ts, end_ts, sender)).fetchall()
                         rows_with_username = False
@@ -258,14 +261,14 @@ def compute_annual_daily_counts(*, account_dir: Path, year: int, sender_username
                         username_group = "username, " if rows_with_username else ""
                         sql = (
                             f"SELECT {username_group}"
-                            "CAST(strftime('%j', datetime(ts, 'unixepoch', 'localtime')) AS INTEGER) - 1 AS doy, "
+                            "date(datetime(ts, 'unixepoch', 'localtime')) AS day_str, "
                             "COUNT(1) AS cnt "
                             "FROM ("
                             f"  SELECT {ts_expr} AS ts{username_select}"
                             "  FROM message_fts"
                             f"  WHERE {ts_expr} >= ? AND {ts_expr} < ?"
                             "    AND db_stem NOT LIKE 'biz_message%'"
-                            f") sub GROUP BY {username_group}doy"
+                            f") sub GROUP BY {username_group}day_str"
                         )
                         rows = conn.execute(sql, (start_ts, end_ts)).fetchall()
                 except Exception:
@@ -281,10 +284,10 @@ def compute_annual_daily_counts(*, account_dir: Path, year: int, sender_username
                             username = str(r[0] or "").strip()
                             if not _should_keep_session(username, include_official=False):
                                 continue
-                            doy = int(r[1] if r[1] is not None else -1)
+                            doy = (date.fromisoformat(str(r[1] or "").strip()) - start_day).days
                             cnt = int(r[2] or 0)
                         else:
-                            doy = int(r[0] if r[0] is not None else -1)
+                            doy = (date.fromisoformat(str(r[0] or "").strip()) - start_day).days
                             cnt = int(r[1] or 0)
                     except Exception:
                         continue
@@ -321,6 +324,7 @@ def compute_annual_daily_counts(*, account_dir: Path, year: int, sender_username
             db_path=db_path,
             start_ts=start_ts,
             end_ts=end_ts,
+            start_day=start_day,
             counts=counts,
             sender_username=sender or None,
         )
@@ -446,7 +450,8 @@ def _compute_peak_day_details(
     }
 
     try:
-        day_dt = datetime(int(year), 1, 1) + timedelta(days=int(doy))
+        start_day, _, _ = _active_date_range(int(year))
+        day_dt = datetime(start_day.year, start_day.month, start_day.day) + timedelta(days=int(doy))
         next_dt = day_dt + timedelta(days=1)
         day_start = int(datetime(day_dt.year, day_dt.month, day_dt.day).timestamp())
         day_end = int(datetime(next_dt.year, next_dt.month, next_dt.day).timestamp())
@@ -459,7 +464,7 @@ def _compute_peak_day_details(
 
     sender = str(sender_username or "").strip()
 
-    conn = sqlite3.connect(str(index_path))
+    conn = open_report_index(index_path)
     try:
         has_fts = (
             conn.execute(
@@ -606,7 +611,7 @@ def compute_global_overview_stats(
     # Prefer using the unified search index if available; it already merges all shards/tables.
     index_path = get_chat_search_index_db_path(account_dir)
     if index_path.exists():
-        conn = sqlite3.connect(str(index_path))
+        conn = open_report_index(index_path)
         try:
             has_fts = (
                 conn.execute(
@@ -1171,14 +1176,33 @@ def build_card_00_global_overview(
         else 0.0
     )
 
-    # 年度峰值日：全年逐日计数的 argmax（并列时取更早的一天；全 0 时无峰值日）。
+    start_day, end_day, total_days = _active_date_range(int(year))
+    active_scope = active_query_scope()
+    relationship = (
+        compute_single_chat_relationship_stats(account_dir=account_dir, scope=active_scope)
+        if active_scope is not None and active_scope.username
+        else None
+    )
+    time_range = (
+        active_scope.time_range_payload()
+        if active_scope is not None
+        else {
+            "startDate": start_day.isoformat(),
+            "endDate": end_day.isoformat(),
+            "days": int(total_days),
+            "isCustom": False,
+        }
+    )
+    chat_scope = active_scope.chat_scope_payload() if active_scope is not None else None
+
+    # 峰值日：区间逐日计数的 argmax（并列时取更早的一天；全 0 时无峰值日）。
     peak_day: Optional[dict[str, Any]] = None
     peak_highlights: list[dict[str, Any]] = []
     if daily_counts:
         peak_doy = max(range(len(daily_counts)), key=lambda i: (daily_counts[i], -i))
         peak_count = int(daily_counts[peak_doy])
         if peak_count > 0:
-            peak_dt = datetime(int(year), 1, 1) + timedelta(days=int(peak_doy))
+            peak_dt = datetime(start_day.year, start_day.month, start_day.day) + timedelta(days=int(peak_doy))
             peak_multiple: Optional[float] = None
             if activity_messages_per_day > 0:
                 peak_multiple = round(
@@ -1202,15 +1226,15 @@ def build_card_00_global_overview(
                 {
                     "key": "sent_messages_max",
                     "doy": int(peak_doy),
-                    "label": "全年聊天最活跃",
+                    "label": "区间聊天最活跃" if time_range["isCustom"] else "全年聊天最活跃",
                     "valueLabel": f"{peak_count:,} 条",
                 }
             ]
 
     annual_heatmap = {
         "year": int(year),
-        "startDate": f"{int(year)}-01-01",
-        "endDate": f"{int(year)}-12-31",
+        "startDate": start_day.isoformat(),
+        "endDate": end_day.isoformat(),
         "days": int(len(daily_counts)),
         "direction": "both",
         "totalMessages": int(activity_total_messages),
@@ -1281,5 +1305,8 @@ def build_card_00_global_overview(
             "topEmoji": {"emoji": stats.top_emoji[0], "count": int(stats.top_emoji[1])} if stats.top_emoji else None,
             "highlight": highlight,
             "lines": lines,
+            "timeRange": time_range,
+            "chatScope": chat_scope,
+            "relationship": relationship,
         },
     }

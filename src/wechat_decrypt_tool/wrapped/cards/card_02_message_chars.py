@@ -1,4 +1,5 @@
 from __future__ import annotations
+from ..exclusions import open_report_index
 from ._shared import _list_message_tables, _list_session_usernames, _mask_name, _year_range_epoch_seconds
 from ...snapshot_registry import resolve_account_database_dir
 
@@ -284,7 +285,7 @@ def compute_keyboard_stats(
     # 优先使用搜索索引（更快）
     index_path = get_chat_search_index_db_path(account_dir)
     if index_path.exists():
-        conn = sqlite3.connect(str(index_path))
+        conn = open_report_index(index_path)
         try:
             has_fts = (
                 conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_fts' LIMIT 1").fetchone()
@@ -691,7 +692,7 @@ def sample_typed_phrases(
         return []
 
     pool: list[str] = []
-    conn = sqlite3.connect(str(index_path))
+    conn = open_report_index(index_path)
     try:
         has_fts = (
             conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_fts' LIMIT 1").fetchone()
@@ -740,7 +741,7 @@ def compute_text_message_char_counts(*, account_dir: Path, year: int) -> tuple[i
     # Prefer search index when available.
     index_path = get_chat_search_index_db_path(account_dir)
     if index_path.exists():
-        conn = sqlite3.connect(str(index_path))
+        conn = open_report_index(index_path)
         try:
             has_fts = (
                 conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_fts' LIMIT 1").fetchone()

@@ -46,3 +46,24 @@ Runtime, cuBLAS, cuDNN and cuFFT. These libraries retain their NVIDIA license
 terms and bundled notices; they are not relicensed under this repository's
 license. ONNX Runtime GPU remains MIT. See `docs/local-semantic-search.md` and
 `local_search_gpu.json` for the exact component list and validation status.
+
+## Bundled FFmpeg runtime
+
+Desktop builds package a static Windows x64 `ffmpeg.exe` binary via
+[`ffmpeg-static`](https://github.com/eugeneware/ffmpeg-static) (`^5.3.0`).
+The bundled `ffmpeg.exe` build is distributed under the **GNU General Public License v3.0 (GPL-3.0)**.
+Its verbatim license and build README files (`ffmpeg.exe.LICENSE`, `ffmpeg.exe.README`, `LICENSE`) are packaged alongside the binary in `resources/ffmpeg/`.
+FFmpeg is invoked as a separate external executable process and retains its upstream GPL-3.0 license terms.
+
+## Local OCR, speech, Agent, and native-hook runtime dependencies
+
+| Package | Upstream project | License |
+| --- | --- | --- |
+| `RapidOCR` (`3.10.0`) | https://github.com/RapidAI/RapidOCR | Apache-2.0 |
+| `sherpa-onnx` (`1.13.8`) | https://github.com/k2-fsa/sherpa-onnx | Apache-2.0 |
+| `deepagents` (`0.7.13`) | https://github.com/langchain-ai/deepagents | MIT |
+| `frida` (`17.31.1`) | https://github.com/frida/frida | wxWindows Library Licence v3.1 |
+| `pymem` (`>=1.14.0`) | https://github.com/srounet/Pymem | MIT |
+| `yara-python` (`>=4.5.2`) | https://github.com/VirusTotal/yara-python | Apache-2.0 |
+
+All third-party libraries, models, and bundled runtime binaries retain their respective upstream copyrights and license terms.

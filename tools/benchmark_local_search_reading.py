@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
 def main():
     import psutil
-    from wechat_decrypt_tool import chat_export_service as export, chat_helpers, account_source_policy
+    from wechat_decrypt_tool import chat_export_service as export, chat_helpers, account_source_policy  # noqa: F401 - warm imports
     from wechat_decrypt_tool.ai.messages import iter_message_pages, read_messages
     from wechat_decrypt_tool.local_search.index import SemanticIndex
 

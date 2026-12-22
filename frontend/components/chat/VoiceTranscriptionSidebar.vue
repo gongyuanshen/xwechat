@@ -2,10 +2,10 @@
   <transition name="sidebar-slide">
     <aside
       v-if="voiceSidebarOpen"
-      class="resource-sidebar voice-transcription-sidebar flex h-full flex-shrink-0 flex-col border-l"
+      class="resource-sidebar voice-transcription-sidebar island island-drawer flex h-full flex-shrink-0 flex-col"
       aria-label="语音转文字"
     >
-      <div class="resource-sidebar-header flex items-center gap-1.5 border-b px-3 py-2.5">
+      <div class="resource-sidebar-header flex items-center gap-1.5 border-b px-3.5 py-3">
         <div class="min-w-0 flex-1">
           <div class="resource-sidebar-title flex items-center gap-2 text-sm font-medium">
             <svg class="resource-sidebar-icon h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -18,7 +18,7 @@
         </div>
         <button
           type="button"
-          class="resource-sidebar-close rounded-md p-1 transition-colors"
+          class="resource-sidebar-close key-glass key-glass-btn rounded-full p-1.5 transition-colors"
           :disabled="voicePanelBusy"
           title="刷新状态"
           aria-label="刷新语音转文字状态"
@@ -30,7 +30,7 @@
         </button>
         <button
           type="button"
-          class="resource-sidebar-close rounded-md p-1 transition-colors"
+          class="resource-sidebar-close key-glass key-glass-btn rounded-full p-1.5 transition-colors"
           title="关闭"
           aria-label="关闭语音转文字面板"
           @click="closeVoiceSidebar"
@@ -44,7 +44,7 @@
       <div class="min-h-0 flex-1 space-y-0 overflow-y-auto px-4 py-1 scrollbar-custom">
         <div v-if="voicePanelError" class="voice-panel-alert" role="alert">{{ voicePanelError }}</div>
 
-        <section class="voice-panel-section" aria-labelledby="voice-model-title">
+        <section class="voice-panel-section bento-card" aria-labelledby="voice-model-title">
           <div class="flex items-start justify-between gap-2">
             <div>
               <h3 id="voice-model-title" class="voice-panel-heading">识别模型</h3>
@@ -58,7 +58,7 @@
           <label class="mt-2 block text-[11px] font-medium" for="voice-model-select">当前模型</label>
           <select
             id="voice-model-select"
-            class="voice-model-select mt-1 w-full rounded-md border px-2.5 py-1.5 text-xs outline-none"
+            class="voice-model-select frosted-track mt-1 w-full rounded-[10px] px-2.5 py-1.5 text-xs outline-none"
             :value="voiceCurrentModel"
             :disabled="voicePanelBusy || voiceBatchActive || voiceModelLocked || !voiceSelectableModels.length"
             @change="onModelChange"
@@ -92,7 +92,7 @@
           </p>
         </section>
 
-        <section class="voice-panel-section" aria-labelledby="voice-device-title">
+        <section class="voice-panel-section bento-card" aria-labelledby="voice-device-title">
           <div class="flex items-center justify-between gap-2">
             <div>
               <h3 id="voice-device-title" class="voice-panel-heading">推理设备</h3>
@@ -100,25 +100,25 @@
             </div>
             <span class="voice-panel-device-label">{{ voiceActiveDeviceLabel }}</span>
           </div>
-          <div class="voice-device-switch mt-2 grid grid-cols-2 gap-0.5 rounded-md p-0.5" role="radiogroup" aria-label="推理设备">
+          <div class="voice-device-switch frosted-track mt-2 grid grid-cols-2 gap-1 rounded-full p-1" role="radiogroup" aria-label="推理设备">
             <button
               type="button"
-              class="voice-device-cpu rounded-[5px] px-2 py-1.5 text-[11px] font-medium"
-              :class="{ 'is-active': voiceRequestedDevice === 'cpu' }"
+              class="voice-device-cpu rounded-full px-2 py-1.5 text-[11px] font-medium"
+              :class="{ 'is-active key-glass key-glass-accent': voiceRequestedDevice === 'cpu' }"
               :aria-checked="voiceRequestedDevice === 'cpu'"
               :disabled="voicePanelBusy || voiceBatchActive || voiceDeviceLocked || !voiceSupportedDevices.includes('cpu')"
               role="radio"
               @click="setVoicePanelDevice('cpu')"
-            >CPU</button>
+            ><span>CPU</span></button>
             <button
               type="button"
-              class="voice-device-cuda rounded-[5px] px-2 py-1.5 text-[11px] font-medium"
-              :class="{ 'is-active': voiceRequestedDevice === 'cuda' }"
+              class="voice-device-cuda rounded-full px-2 py-1.5 text-[11px] font-medium"
+              :class="{ 'is-active key-glass key-glass-accent': voiceRequestedDevice === 'cuda' }"
               :aria-checked="voiceRequestedDevice === 'cuda'"
               :disabled="voicePanelBusy || voiceBatchActive || voiceDeviceLocked || !voiceCudaAvailable || !voiceSupportedDevices.includes('cuda')"
               role="radio"
               @click="setVoicePanelDevice('cuda')"
-            >NVIDIA GPU</button>
+            ><span>NVIDIA GPU</span></button>
           </div>
           <p class="voice-panel-muted mt-1.5 truncate" :title="voiceCudaDeviceName || voiceStatus.cuda?.reason || ''">
             {{ voiceCudaAvailable ? (voiceCudaDeviceName || '已检测到可用 NVIDIA GPU') : (voiceStatus.cuda?.reason || '未检测到可用 NVIDIA GPU') }}
@@ -126,7 +126,7 @@
           <p v-if="voiceDeviceLocked" class="voice-panel-warning mt-1.5 text-[11px]">推理设备由启动环境变量固定，无法在这里切换。</p>
         </section>
 
-        <section class="voice-panel-section" aria-labelledby="voice-batch-title">
+        <section class="voice-panel-section bento-card" aria-labelledby="voice-batch-title">
           <div class="flex items-start justify-between gap-2">
             <div>
               <h3 id="voice-batch-title" class="voice-panel-heading">全部语音</h3>
@@ -144,7 +144,7 @@
               <div class="flex items-center justify-end gap-1.5">
                 <input
                   id="voice-batch-concurrency"
-                  class="voice-concurrency-select h-7 w-14 rounded-md border px-1.5 text-center text-[11px] tabular-nums outline-none"
+                  class="voice-concurrency-select frosted-track h-7 w-14 rounded-[10px] px-1.5 text-center text-[11px] tabular-nums outline-none"
                   type="number"
                   min="0"
                   step="1"
@@ -182,9 +182,9 @@
               <div class="voice-progress-bar h-full rounded-full" :style="{ width: `${voiceBatchPercent}%` }" />
             </div>
             <div class="mt-2 grid grid-cols-3 gap-1.5 text-center">
-              <div class="voice-stat"><strong>{{ voiceBatchProject }}</strong><span>本项目转写</span></div>
-              <div class="voice-stat"><strong>{{ voiceBatchNative }}</strong><span>微信原生转写</span></div>
-              <div class="voice-stat"><strong>{{ voiceBatchFailed }}</strong><span>失败</span></div>
+              <div class="voice-stat bento-card"><strong>{{ voiceBatchProject }}</strong><span>本项目转写</span></div>
+              <div class="voice-stat bento-card"><strong>{{ voiceBatchNative }}</strong><span>微信原生转写</span></div>
+              <div class="voice-stat bento-card"><strong>{{ voiceBatchFailed }}</strong><span>失败</span></div>
             </div>
           </template>
           <p v-else class="voice-panel-muted mt-2">仅处理当前账号中尚无文字的语音。</p>
@@ -195,17 +195,17 @@
           <button
             v-if="voiceBatchActive"
             type="button"
-            class="voice-batch-cancel mt-3 w-full rounded-md border px-3 py-1.5 text-xs font-medium transition-colors"
+            class="voice-batch-cancel key-glass key-glass-btn mt-3 w-full rounded-full px-3 py-1.5 text-xs font-medium transition-colors"
             :disabled="voicePanelBusy"
             @click="cancelVoiceBatch"
-          >取消批量转写</button>
+          ><span>取消批量转写</span></button>
           <button
             v-else
             type="button"
-            class="voice-batch-start mt-3 w-full rounded-md px-3 py-1.5 text-xs font-medium text-white transition-colors"
+            class="voice-batch-start key-send mt-3 w-full rounded-full px-3 py-1.5 text-xs font-medium text-white transition-colors"
             :disabled="voicePanelBusy || !voiceStatus.available"
             @click="onStartVoiceBatch()"
-          >{{ voiceBatchStatus === 'done' ? '再次扫描全部语音' : '本地批量转文字' }}</button>
+          ><span>{{ voiceBatchStatus === 'done' ? '再次扫描全部语音' : '本地批量转文字' }}</span></button>
         </section>
       </div>
     </aside>
@@ -382,53 +382,79 @@ export default defineComponent({
 </script>
 
 <style scoped>
+.resource-sidebar.voice-transcription-sidebar.island-drawer {
+  width: 344px;
+  max-width: min(380px, 42vw);
+  background: var(--drawer-bg, var(--app-surface-bg, #f5faf8));
+  border: 1px solid var(--island-border, var(--app-border, #dce7e2));
+  border-radius: 20px;
+  color: var(--txt-1, var(--app-text-primary, #132921));
+}
+
+.voice-transcription-sidebar .resource-sidebar-header {
+  background: transparent;
+  border-bottom-color: var(--hairline, var(--island-border, #dce7e2));
+}
+
+.voice-transcription-sidebar .resource-sidebar-title {
+  color: var(--txt-1, var(--app-text-primary, #132921));
+}
+
+.voice-transcription-sidebar .resource-sidebar-icon {
+  color: var(--accent, var(--app-accent));
+}
+
+.voice-transcription-sidebar .resource-sidebar-muted {
+  color: var(--txt-2, var(--app-text-secondary, #466359));
+}
+
 .voice-panel-section {
   border: 0;
-  border-bottom: 1px solid var(--search-panel-border, #e5e7eb);
+  border-bottom: 1px solid var(--hairline, var(--island-border, #dce7e2));
   border-radius: 0;
   background: transparent;
   padding: 12px 0;
 }
 
-.voice-panel-section:last-child {
-  border-bottom: 0;
-}
-
-.voice-transcription-sidebar {
-  width: 344px;
-  max-width: 42vw;
+.voice-panel-section.bento-card {
+  border: 1px solid var(--bento-border, var(--island-border, #dce7e2));
+  border-radius: 16px;
+  background: var(--bento-bg, rgba(255, 255, 255, 0.68));
+  box-shadow: var(--bento-shadow, 0 6px 18px rgba(20, 108, 84, 0.07)), inset 0 1.5px 0 var(--rim-top, rgba(255, 255, 255, 0.9));
+  padding: 12px 13px;
+  margin: 10px 0;
 }
 
 .voice-model-settings {
-  color: var(--app-accent);
+  color: var(--accent, var(--app-accent));
 }
 
 .voice-model-settings:hover {
-  color: var(--app-accent-hover);
+  opacity: 0.85;
 }
 
 .voice-panel-heading {
-  color: var(--search-panel-text, #1f2937);
+  color: var(--txt-1, var(--app-text-primary, #132921));
   font-size: 13px;
   font-weight: 600;
 }
 
 .voice-panel-muted {
-  color: var(--search-panel-muted, #6b7280);
+  color: var(--txt-2, var(--app-text-secondary, #466359));
   font-size: 11px;
   line-height: 1.45;
 }
 
 .voice-panel-warning {
-  color: color-mix(in srgb, var(--warning-color) 70%, var(--search-panel-text));
+  color: var(--ai-accent, #b5611a);
   line-height: 1.5;
 }
 
 .voice-panel-alert {
   border: 1px solid rgb(239 68 68 / 25%);
-  border-radius: 10px;
+  border-radius: 12px;
   background: rgb(239 68 68 / 8%);
-  color: var(--danger-color);
+  color: var(--danger-color, #dc2626);
   padding: 8px 10px;
   font-size: 11px;
 }
@@ -436,53 +462,38 @@ export default defineComponent({
 .voice-status-badge {
   flex: none;
   border-radius: 999px;
-  background: var(--search-input-bg, #fff);
-  color: var(--search-panel-muted, #6b7280);
-  padding: 2px 7px;
+  background: var(--track-bg, rgba(202, 228, 220, 0.46));
+  color: var(--txt-2, #466359);
+  padding: 2px 8px;
   font-size: 10px;
   line-height: 1.4;
 }
 
-.voice-status-badge.is-ready {
-  background: color-mix(in srgb, var(--app-accent) 10%, transparent);
-  color: var(--app-accent);
+.voice-status-badge.is-ready,
+.voice-status-badge.is-running {
+  background: var(--accent-soft, rgba(18, 158, 104, 0.14));
+  color: var(--accent, #0e8254);
 }
 
 .voice-status-badge.is-missing {
-  background: rgb(245 158 11 / 12%);
-  color: #b45309;
-}
-
-.voice-status-badge.is-running {
-  background: color-mix(in srgb, var(--app-accent) 10%, transparent);
-  color: var(--app-accent);
+  background: color-mix(in srgb, var(--ai-accent, #b5611a) 15%, transparent);
+  color: var(--ai-accent, #b5611a);
 }
 
 .voice-status-badge.is-concurrency {
-  background: var(--search-input-bg, #fff);
-  color: var(--app-accent);
+  background: var(--accent-soft, rgba(18, 158, 104, 0.14));
+  color: var(--accent, #0e8254);
 }
 
-.voice-model-select {
-  border-color: var(--search-input-border, #d1d5db);
-  background: var(--search-input-bg, #fff);
-  color: var(--search-panel-text, #1f2937);
-}
-
-.voice-model-select:focus {
-  border-color: var(--app-accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--app-accent) 12%, transparent);
-}
-
+.voice-model-select,
 .voice-concurrency-select {
-  border-color: var(--search-input-border, #d1d5db);
-  background: var(--search-input-bg, #fff);
-  color: var(--search-panel-text, #1f2937);
+  color: var(--txt-1, var(--app-text-primary, #132921));
 }
 
+.voice-model-select:focus,
 .voice-concurrency-select:focus {
-  border-color: var(--app-accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--app-accent) 12%, transparent);
+  border-color: var(--accent, #0e8254);
+  box-shadow: 0 0 0 2px var(--accent-soft, rgba(18, 158, 104, 0.14));
 }
 
 .voice-concurrency-select:disabled {
@@ -491,33 +502,30 @@ export default defineComponent({
 }
 
 .voice-concurrency-select[aria-invalid='true'] {
-  border-color: var(--danger-color);
+  border-color: var(--danger-color, #dc2626);
 }
 
 .voice-concurrency-error {
-  color: var(--danger-color);
+  color: var(--danger-color, #dc2626);
 }
 
 .voice-panel-device-label {
-  color: var(--search-panel-muted, #6b7280);
+  color: var(--txt-3, #69837a);
   font-size: 10px;
 }
 
-.voice-device-switch {
-  background: var(--search-input-bg, #fff);
-}
-
 .voice-device-switch button {
-  color: var(--search-panel-muted, #6b7280);
+  color: var(--txt-2, #466359);
+  transition: color 0.18s ease, background 0.18s ease;
 }
 
 .voice-device-switch button:hover:not(:disabled) {
-  color: var(--search-panel-text, #1f2937);
+  color: var(--txt-1, #132921);
 }
 
 .voice-device-switch button.is-active {
-  background: color-mix(in srgb, var(--app-accent) 10%, transparent);
-  color: var(--app-accent);
+  color: var(--accent, #0e8254);
+  font-weight: 600;
 }
 
 .voice-device-switch button:disabled {
@@ -526,11 +534,11 @@ export default defineComponent({
 }
 
 .voice-progress {
-  background: var(--search-input-border, #e5e7eb);
+  background: var(--track-bg, rgba(202, 228, 220, 0.46));
 }
 
 .voice-progress-bar {
-  background: var(--app-accent);
+  background: var(--accent, #0e8254);
   transition: width 180ms ease;
 }
 
@@ -538,31 +546,20 @@ export default defineComponent({
   display: flex;
   flex-direction: column;
   gap: 2px;
-  border-radius: 6px;
-  background: var(--search-input-bg, #fff);
-  padding: 5px 3px;
+  border-radius: 12px;
+  padding: 6px 4px;
 }
 
 .voice-stat strong {
-  color: var(--search-panel-text, #1f2937);
+  color: var(--txt-1, #132921);
   font-size: 12px;
 }
 
 .voice-stat span {
-  color: var(--search-panel-muted, #6b7280);
+  color: var(--txt-3, #69837a);
   font-size: 9px;
   line-height: 1.3;
 }
-
-.voice-batch-start {
-  background: var(--app-accent);
-}
-
-.voice-batch-start:hover:not(:disabled) {
-  background: var(--app-accent-hover);
-}
-
-
 
 .voice-batch-start:disabled,
 .voice-batch-cancel:disabled {
@@ -572,30 +569,26 @@ export default defineComponent({
 
 .voice-batch-cancel {
   border-color: rgb(239 68 68 / 35%);
-  color: var(--danger-color);
+  color: var(--danger-color, #dc2626);
 }
 
 .voice-batch-cancel:hover:not(:disabled) {
-  background: rgb(239 68 68 / 8%);
+  background: rgb(239 68 68 / 10%);
 }
 
-:global(html[data-theme='dark']) .voice-panel-warning {
-  color: #fbbf24;
-}
-
-:global(html[data-theme='dark']) .voice-panel-alert,
-:global(html[data-theme='dark']) .voice-batch-cancel {
+html[data-theme='dark'] .voice-panel-alert,
+html[data-theme='dark'] .voice-batch-cancel {
   color: #fca5a5;
 }
 
 @media (max-width: 1100px) {
-  .voice-transcription-sidebar {
+  .resource-sidebar.voice-transcription-sidebar.island-drawer {
     position: absolute;
     inset: 0 0 0 auto;
     z-index: 40;
     width: min(344px, 100%);
     max-width: 100%;
-    box-shadow: -16px 0 36px rgb(15 23 42 / 18%);
+    box-shadow: var(--island-shadow, 0 12px 32px rgba(20, 118, 88, 0.08)), -16px 0 36px rgb(15 23 42 / 18%);
     overscroll-behavior: contain;
   }
 }

@@ -1,3 +1,4 @@
+import { agentSettings, approvals } from './fixtures/agent-routing'
 import { mount, flushPromises } from '@vue/test-utils'
 import { ref } from 'vue'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -18,7 +19,8 @@ beforeEach(() => {
     getDossier: vi.fn(async (_, folder) => ({ folder_name: folder === 'folder' ? '投稿专题' : '未保存专题', versions: folder === 'folder' ? [{ id: 'v2', number: 2, name: '核对稿', created_at: 100, item_count: 2 }, { id: 'v1', number: 1, name: '初稿', created_at: 50, item_count: 1 }] : [] })),
   }
   request = vi.fn(async (path, options = {}) => {
-    if (path === '/settings') return { profiles: [{ id: 'local', name: '本地', model: 'model' }], selected_model: { profile_id: 'local', model_id: 'model' } }
+    if (path === '/settings') return agentSettings([{ id: 'local', name: '本地', model: 'model' }], { profile_id: 'local', model_id: 'model' })
+    if (path === '/permissions') return approvals(options.query, 'local', 'model', 'other')
     if (path.includes('/model-capabilities')) return { metadata: {} }
     if (path === '/conversations') return [{ username: 'friend', name: '朋友' }, { username: 'team', name: '项目群' }]
     if (path === '/agent/threads') {

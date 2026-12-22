@@ -17,9 +17,8 @@ export function useAgentPanelResize(panel, expanded, options = {}) {
   const measure = () => {
     const parent = panel.value?.parentElement
     available.value = Math.min(window.innerWidth, parent?.getBoundingClientRect().width || window.innerWidth)
-    // 桌面并排时为聊天正文及其他侧栏留出空间；小窗口使用覆盖式侧栏。
-    const others = parent?.querySelector('.chat-page-main') ? [...parent.children].filter(element => element !== panel.value && !element.classList.contains('chat-page-main') && getComputedStyle(element).position !== 'absolute' && getComputedStyle(element).position !== 'fixed').reduce((sum, element) => sum + element.getBoundingClientRect().width, 0) : 0
-    reserved.value = window.innerWidth > 1000 ? Math.min(320 + others, Math.max(0, available.value - 320)) : 24
+    const overlay = available.value < 720 || getComputedStyle(panel.value).position === 'absolute'
+    reserved.value = overlay ? 24 : 400
   }
   const finish = event => {
     if (!drag || (event?.pointerId != null && event.pointerId !== drag.id)) return
@@ -49,7 +48,6 @@ export function useAgentPanelResize(panel, expanded, options = {}) {
     try { const stored = Number(localStorage.getItem(storageKey)); if (Number.isFinite(stored) && stored >= minWidth) preferred.value = stored } catch { /* 无本地存储时使用默认宽度。 */ }
     measure(); observer = new ResizeObserver(measure)
     if (panel.value?.parentElement) observer.observe(panel.value.parentElement)
-    panel.value?.parentElement?.querySelectorAll('.session-list-panel, .resource-sidebar, .voice-transcription-sidebar').forEach(element => observer.observe(element))
     window.addEventListener('resize', measure); window.addEventListener('blur', finish)
     window.addEventListener('pointermove', move); window.addEventListener('pointerup', finish); window.addEventListener('pointercancel', finish)
   })

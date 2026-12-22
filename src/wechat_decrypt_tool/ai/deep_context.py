@@ -7,7 +7,7 @@ from langchain.agents.middleware.internal_call_transformer import internal_call_
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, message_to_dict
 
-from .agent_budget import request_size, pieces, size
+from .agent_budget import request_size, pieces, size, summary_text_problem
 from .providers import ProviderFailure
 
 
@@ -138,13 +138,7 @@ class DurableSummarization(SummarizationMiddleware):
         metadata = response.response_metadata
         if metadata.get('finish_reason') in ('length', 'max_tokens') or metadata.get('stop_reason') == 'max_tokens':
             return '模型输出达到上限，被截断'
-        if not summary:
-            return '模型返回空摘要'
-        if 'Previous conversation was too long to summarize.' in summary:
-            return '模型返回摘要失败占位文本'
-        if size(summary) > target:
-            return f'摘要仍过长（{size(summary)} 字节，上限 {target} 字节）'
-        return ''
+        return summary_text_problem(summary, target)
 
     async def _acreate_summary(self, messages_to_summarize):
         if not messages_to_summarize:

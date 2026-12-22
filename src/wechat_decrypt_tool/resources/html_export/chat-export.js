@@ -1970,11 +1970,12 @@
       const avatarPath = String((rawItem && rawItem.avatarPath) || '').trim().replace(/\\/g, '/').replace(/^\/+/, '')
       const lastTimeText = String((rawItem && rawItem.lastTimeText) || '').trim()
       const previewText = String((rawItem && rawItem.previewText) || '').trim()
-      const messageSuffix = `/${convDir}/messages.html`
+      const messagePath = rawItem.messagePath ?? `${convDir}/messages.html`
+      const messageSuffix = `/${messagePath}`
       const active = currentPath.endsWith(messageSuffix)
 
       const link = document.createElement('a')
-      link.href = new URL(`${convDir}/messages.html`, exportRoot).href
+      link.href = new URL(messagePath.split('/').map(encodeURIComponent).join('/'), exportRoot).href
       link.className = 'px-3 cursor-pointer transition-colors duration-150 border-b border-gray-100 h-[calc(80px/var(--dpr))] flex items-center '
         + (active ? 'bg-[#DEDEDE]' : 'hover:bg-[#F5F5F5]')
       link.setAttribute('data-wce-session-item', '1')

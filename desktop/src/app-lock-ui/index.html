@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; frame-src 'none'">
+  <title>解锁 xwechat</title>
+  <link rel="stylesheet" href="./unlock.css">
+  <script src="./unlock.js" defer></script>
+</head>
+<body>
+  <main>
+    <p class="brand">xwechat</p>
+    <h1 id="heading">应用已锁定</h1>
+    <p class="description" id="description">输入应用锁密码后继续。</p>
+
+    <form id="unlock-form">
+      <div class="field">
+        <label for="password">应用锁密码</label>
+        <input id="password" type="password" autocomplete="current-password" required maxlength="128" aria-describedby="message" autofocus disabled>
+      </div>
+      <button type="submit" id="unlock-submit" disabled>解锁</button>
+      <button type="button" class="secondary" id="open-recovery" hidden disabled>忘记密码？通过密保问题修改密码</button>
+    </form>
+
+    <form id="recovery-form" hidden>
+      <div class="question-box" id="recovery-question-box">
+        <div class="question-label">密保问题</div>
+        <p class="question-text" id="recovery-question-text"></p>
+      </div>
+      <div class="field">
+        <label for="recovery-answer">密保答案</label>
+        <input id="recovery-answer" type="password" autocomplete="off" required maxlength="128" aria-describedby="message">
+      </div>
+      <div class="field">
+        <label for="recovery-new-password">新密码</label>
+        <input id="recovery-new-password" type="password" autocomplete="new-password" required minlength="6" maxlength="128" aria-describedby="message">
+      </div>
+      <div class="field">
+        <label for="recovery-confirm-password">确认新密码</label>
+        <input id="recovery-confirm-password" type="password" autocomplete="new-password" required minlength="6" maxlength="128" aria-describedby="message">
+      </div>
+      <button type="submit" id="recovery-submit">验证并设置新密码</button>
+      <button type="button" class="secondary" id="back-unlock">返回密码解锁</button>
+    </form>
+
+    <p id="message" aria-live="polite" role="status"></p>
+  </main>
+</body>
+</html>

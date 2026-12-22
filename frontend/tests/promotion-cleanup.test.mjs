@@ -41,6 +41,6 @@ test('桌面入口没有原项目更新请求或安装通道', () => {
 
 test('清理演示样式后保留公共导航图标及选中态', () => {
   const sidebar = readFileSync(new URL('components/SidebarRail.vue', root), 'utf8')
-  assert.match(sidebar, /\.sidebar-rail-icon\s*\{[^}]*var\(--sidebar-rail-icon-color\)/)
-  assert.match(sidebar, /\.sidebar-rail-icon-active\s*\{[^}]*var\(--sidebar-rail-icon-active-color\)/)
+  assert.match(sidebar, /\.sidebar-rail\s*\{[^}]*var\(--sidebar-rail-icon-color\)/)
+  assert.match(sidebar, /\.sidebar-rail-action:is\(\[aria-current=page\][^{}]*\{[^}]*var\(--sidebar-rail-icon-active-color\)/)
 })

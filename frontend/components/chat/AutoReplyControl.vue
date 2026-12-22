@@ -1,7 +1,10 @@
 <script setup>
+import { approveReplies } from '~/lib/ai-routing'
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { usePrivacyStore } from '~/stores/privacy'
+import { useDesktopSuspended } from '~/composables/useDesktopSuspended'
+import { useVisibilityPolling } from '~/composables/useVisibilityPolling'
 
 const props = defineProps({
   account: { type: String, required: true },
@@ -14,20 +17,30 @@ const api = props.api || useAiApi()
 const { privacyMode } = storeToRefs(usePrivacyStore())
 const { openDialog } = useSettingsDialog()
 const config = ref(null), status = ref(null), busy = ref(''), error = ref(''), loadError = ref('')
-let generation = 0, mounted = false, timer
-const stateLabels = { off: '待确认应用', starting: '启动中', running: '运行中', paused: '已暂停', needs_review: '待核对' }
+let generation = 0, mounted = false
+const suspended = useDesktopSuspended()
+const stateLabels = { off: '待确认绑定', starting: '启动中', running: '运行中', paused: '已暂停', needs_review: '待核实' }
 const selected = computed(() => config.value?.sessions.find(item => item.session_id === props.sessionId))
 const enabled = computed(() => selected.value?.enabled === true)
 const sessionStatus = computed(() => status.value?.sessions.find(item => item.session_id === props.sessionId))
 const statusText = computed(() => {
+  if (suspended.value) return '后端维护中'
   if (!props.account || !props.sessionId) return '请选择会话'
   if (busy.value === 'save') return '保存中'
   if (!config.value || !status.value) return loadError.value ? '读取失败' : '读取中'
-  if (sessionStatus.value?.status === 'needs_review') return '待核对'
+  if (sessionStatus.value?.status === 'needs_review') return '待核实'
   if (!enabled.value) return '未参与'
   if (status.value.state === 'running' && !sessionStatus.value) return '已加入·等待状态'
-  const state = status.value.state === 'running' ? sessionStatus.value.status : status.value.state
+  const state = sessionStatus.value?.status === 'paused'
+    ? 'paused'
+    : (status.value.state === 'running' ? sessionStatus.value.status : status.value.state)
   return `已加入·${stateLabels[state]}`
+})
+const statusTitle = computed(() => {
+  if (sessionStatus.value?.status === 'needs_review') {
+    return '存在结果待核实（needs_review）记录，系统不会自动重发，请在自动回复设置中人工核对'
+  }
+  return '原生后台自动回复按会话 ID 定向发送，回执状态区分服务端已受理（server_accepted）、本地已观测发出（local_outgoing_observed）与待核实（needs_review）'
 })
 const visibleError = computed(() => {
   if (error.value) return error.value
@@ -49,7 +62,7 @@ function checkResponse(value, account, kind) {
 }
 
 async function refresh() {
-  if (!mounted || !props.account || !props.sessionId || busy.value) return
+  if (!mounted || suspended.value || !props.account || !props.sessionId || busy.value) return
   const current = generation, account = props.account
   busy.value = 'load'
   try {
@@ -76,22 +89,33 @@ async function refresh() {
 
 async function toggle() {
   if (busy.value || !config.value || !status.value) return
-  if (!selected.value && !props.targetName.trim()) {
-    error.value = '缺少完整定位名称，请在自动回复设置中填写后再加入'
-    return
-  }
   const current = generation, account = props.account
   const body = Object.fromEntries(
-    ['account', 'version', 'profile_id', 'model_id', 'system_prompt', 'reasoning_effort', 'thinking_mode', 'thinking_budget']
+    ['account', 'version', 'profile_id', 'profile_revision', 'model_id', 'system_prompt', 'reasoning_effort', 'thinking_mode', 'thinking_budget']
       .filter(key => key in config.value).map(key => [key, config.value[key]]),
   )
-  body.sessions = config.value.sessions.map(({ session_id, target_name, enabled, group_trigger }) => ({ session_id, target_name, enabled, group_trigger }))
+  body.sessions = config.value.sessions.map(({ session_id, target_name, enabled, group_trigger, group_members, reuse_summary, assist }) => ({
+    session_id,
+    target_name: String(target_name || '').replace(/[\r\n\0]+/g, ' ').trim() || String(session_id || '').trim(),
+    enabled,
+    group_trigger,
+    ...(group_trigger === 'members' && { group_members }),
+    ...(reuse_summary && { reuse_summary }),
+    ...(assist && { assist }),
+  }))
   const existing = body.sessions.find(item => item.session_id === props.sessionId)
   if (existing) existing.enabled = !existing.enabled
-  else body.sessions.push({ session_id: props.sessionId, target_name: props.targetName.trim(), enabled: true, group_trigger: 'mentions' })
+  else {
+    const resolvedName = String(props.targetName || '').replace(/[\r\n\0]+/g, ' ').trim() || String(props.sessionId || '').trim()
+    body.sessions.push({ session_id: props.sessionId, target_name: resolvedName, enabled: true, group_trigger: 'mentions' })
+  }
   busy.value = 'save'
   let stopped = false, saved = false
   try {
+    if (!enabled.value) {
+      const settings = await api.request('/settings')
+      if (current !== generation || !await approveReplies(api.request, settings, body, () => current === generation)) return
+    }
     if (!body.sessions.some(item => item.enabled) && status.value.state !== 'off') {
       const nextStatus = await api.request('/auto-reply/stop', { method: 'POST', body: { account }, retry: 0 })
       if (current !== generation) return
@@ -111,7 +135,11 @@ async function toggle() {
     status.value = nextStatus
     error.value = ''
     loadError.value = ''
-    if (enabled.value && (['off', 'paused'].includes(nextStatus.state) || sessionStatus.value?.status === 'paused')) openDialog('auto-reply')
+    if (
+      enabled.value
+      && (['off', 'paused', 'needs_review'].includes(nextStatus.state)
+        || ['paused', 'needs_review'].includes(sessionStatus.value?.status))
+    ) openDialog('auto-reply')
   } catch (cause) {
     if (current !== generation) return
     if (saved) {
@@ -123,7 +151,23 @@ async function toggle() {
   }
 }
 
-watch(() => [props.account, props.sessionId], () => {
+watch(() => [props.account, props.sessionId], ([nextAccount, nextSessionId], [prevAccount]) => {
+  const sameAccount = Boolean(nextAccount) && nextAccount === prevAccount
+  const hasMatchingAccountState = (
+    config.value?.account === nextAccount
+    && status.value?.account === nextAccount
+  )
+  if (
+    sameAccount
+    && Boolean(nextSessionId)
+    && (hasMatchingAccountState || busy.value === 'load')
+    && busy.value !== 'save'
+    && !loadError.value
+  ) {
+    error.value = ''
+    if (hasMatchingAccountState && !busy.value) void refresh()
+    return
+  }
   generation += 1
   config.value = null
   status.value = null
@@ -132,20 +176,31 @@ watch(() => [props.account, props.sessionId], () => {
   busy.value = ''
   refresh()
 }, { flush: 'sync' })
+const polling = useVisibilityPolling(() => {
+  void refresh()
+}, 5000)
 const activate = () => {
   if (mounted) return
   mounted = true
   refresh()
-  timer = setInterval(refresh, 5000)
+  polling.start()
 }
 const deactivate = () => {
   mounted = false
   generation += 1
-  clearInterval(timer)
+  polling.stop()
   busy.value = ''
   config.value = null
   status.value = null
 }
+watch(suspended, blocked => {
+  if (!blocked) return void refresh()
+  generation += 1
+  if (busy.value === 'save') error.value = '保存结果未确认，请核对设置。'
+  busy.value = ''
+  config.value = null
+  status.value = null
+}, { flush: 'sync' })
 onMounted(activate)
 onActivated(activate)
 onDeactivated(deactivate)
@@ -156,11 +211,11 @@ onBeforeUnmount(deactivate)
   <div class="auto-reply-control">
     <button type="button" role="switch" aria-label="当前会话参与自动回复" :aria-checked="enabled"
       :disabled="!!busy || !config || !status" :class="{ enabled }"
-      :title="group ? '将本群加入自动回复范围，首次添加默认仅 @ 我触发；未运行时需在设置中确认应用' : '将当前聊天加入自动回复范围；未运行时需在设置中确认应用'"
+      :title="group ? '将本群加入原生后台自动回复范围，首次添加默认仅 @ 我触发；未运行时需在设置中确认原生账号绑定' : '将当前聊天加入原生后台自动回复范围；未运行时需在设置中确认原生账号绑定'"
       @click="toggle">
       <span class="auto-reply-switch-track" aria-hidden="true" />参与回复
     </button>
-    <span role="status">{{ statusText }}</span>
+    <span role="status" :title="statusTitle">{{ statusText }}</span>
     <button type="button" class="auto-reply-settings" aria-label="自动回复设置" @click="openDialog('auto-reply')">设置</button>
     <span v-if="visibleError" role="alert" class="auto-reply-error" :class="{ 'privacy-blur': privacyMode }" :title="privacyMode ? undefined : visibleError">{{ visibleError }}</span>
   </div>

@@ -4,6 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import AiSettings from '../components/AiSettings.vue'
 import source from '../../src/wechat_decrypt_tool/ai/providers.py?raw'
 
+vi.mock('~/stores/applicationAccounts', () => ({
+  useApplicationAccountsStore: () => ({ accounts: [], selectedAccount: '', ensureLoaded: async () => true })
+}))
+
 // 复用后端预设，确保前端实际覆盖全部服务，而不是另一份过期名单。
 const presets = source.split('\n').filter(line => line.trim().startsWith('{"provider":')).map(line => JSON.parse(line.trim().replace(/,$/, '')))
 const request = vi.fn()
@@ -12,7 +16,9 @@ beforeEach(() => {
   vi.stubGlobal('useAiApi', () => ({ request }))
   vi.stubGlobal('useSettingsDialog', () => ({ focusTarget: ref(''), openDialog: vi.fn() }))
   request.mockReset().mockImplementation(async path => {
-    if (path === '/settings') return { profiles: [], presets, defaults: {} }
+    if (path === '/chatgpt') return { accounts: [] }
+    if (path === '/settings/preview') return { proof: 'fixture', impacts: [] }
+    if (path === '/settings') return { profiles: [], presets, routing: { version: 0 } }
     if (path === '/models') return { models: ['upstream-model'], model_details: [{ id: 'upstream-model', vision: null }] }
     return []
   })
@@ -20,7 +26,7 @@ beforeEach(() => {
 afterEach(() => { wrapper?.unmount(); vi.unstubAllGlobals() })
 
 const open = async () => {
-  wrapper = mount(AiSettings, { attachTo: document.body, global: { stubs: { teleport: true } } })
+  wrapper = mount(AiSettings, { attachTo: document.body, global: { stubs: { teleport: true, AiRouting: true } } })
   await flushPromises()
   await wrapper.find('.ais-add').trigger('click')
 }
@@ -28,17 +34,26 @@ const choose = async provider => {
   await wrapper.findAll('.ais-provider-choice').find(button => button.find(`[data-provider="${provider}"]`).exists()).trigger('click')
   await flushPromises()
 }
+const selectSaved = async () => {
+  const menu = wrapper.find('[aria-label="选择模型"]')
+  expect(menu.text()).not.toContain('upstream-model')
+  await menu.trigger('click')
+  await wrapper.find('[role=option]').trigger('click')
+  await flushPromises()
+}
 const manualInput = () => wrapper.findAll('label').find(label => label.text().includes('手动输入（备用）')).find('input')
 
 describe('AI 服务预设', () => {
   it('通过设置保存已确认的原生等级，清空后恢复自动识别', async () => {
     await open(); await choose('ollama')
+    await selectSaved()
     const levels = wrapper.find('[aria-label="供应商确认的原生推理等级"]')
     await levels.setValue('low， high, max, low')
     await levels.trigger('change')
     await wrapper.find('form').trigger('submit'); await flushPromises()
     expect(request.mock.calls.find(([path]) => path === '/profiles')[1].body.model_overrides.reasoning_efforts).toEqual(['low', 'high', 'max'])
     await wrapper.find('.ais-add').trigger('click'); await choose('ollama')
+    await selectSaved()
     const cleared = wrapper.find('[aria-label="供应商确认的原生推理等级"]')
     await cleared.setValue('low, high'); await cleared.trigger('change')
     await cleared.setValue(''); await cleared.trigger('change')
@@ -77,6 +92,7 @@ describe('AI 服务预设', () => {
     const fetch = request.mock.calls.find(([path]) => path === '/models')[1].body
     expect(fetch.base_url).toBe(preset.base_url)
     expect(fetch.protocol).toBe(preset.protocol)
+    await selectSaved()
     expect(wrapper.find('[aria-label="选择模型"]').text()).toContain('upstream-model')
     await wrapper.find('form').trigger('submit'); await flushPromises()
     const saved = request.mock.calls.find(([path]) => path === '/profiles')[1].body
@@ -121,8 +137,8 @@ describe('AI 服务预设', () => {
 
   it('已有云端配置切换到本地时明确清空保存的密钥', async () => {
     const original = request.getMockImplementation()
-    const profile = { ...presets[0], id: 'saved', has_key: true, model: 'cloud-model', vision: false }
-    request.mockImplementation(async (path, options) => path === '/settings' ? { profiles: [profile], presets, defaults: {} } : original(path, options))
+    const profile = { ...presets[0], id: 'saved', revision: 1, has_key: true, model: 'cloud-model', vision: false }
+    request.mockImplementation(async (path, options) => path === '/settings' ? { profiles: [profile], presets, routing: { version: 1 } } : original(path, options))
     await open()
     await wrapper.find('[aria-label="关闭服务弹窗"]').trigger('click')
     await wrapper.find('.ais-service-card').trigger('click'); await flushPromises()
@@ -130,13 +146,14 @@ describe('AI 服务预设', () => {
     await wrapper.find('.ais-change-provider').trigger('click'); await choose('ollama')
     expect(request.mock.calls.filter(([path]) => path === '/models').at(-1)[1].body).toMatchObject({ profile_id: 'saved', api_key: '' })
     expect(wrapper.find('input[type=password]').attributes('placeholder')).not.toContain('保留已有密钥')
+    await selectSaved()
     await wrapper.find('form').trigger('submit'); await flushPromises()
-    expect(request.mock.calls.find(([path]) => path === '/profiles/saved')[1].body.api_key).toBe('')
+    expect(request.mock.calls.find(([path, options]) => path === '/settings' && options?.method === 'PUT')[1].body.profile.api_key).toBe('')
   })
 
   it('搜索列表支持 Tab 焦点循环和 Escape 关闭后焦点恢复', async () => {
     // Real Teleport: the dialog lives in body, outside the inert settings container, as in the app.
-    wrapper = mount(AiSettings, { attachTo: document.body })
+    wrapper = mount(AiSettings, { attachTo: document.body, global: { stubs: { AiRouting: true } } })
     await flushPromises()
     const page = new DOMWrapper(document.body)
     await wrapper.find('.ais-add').trigger('click')
@@ -186,7 +203,7 @@ describe('AI 服务预设', () => {
 })
 
 it('模块导航统一显示用途，并支持键盘切换', async()=>{
-  wrapper=mount(AiSettings,{attachTo:document.body,global:{stubs:{LocalSearchSettings:true}}})
+  wrapper=mount(AiSettings,{attachTo:document.body,global:{stubs:{LocalSearchSettings:true,AiRouting:true}}})
   await flushPromises()
   expect(wrapper.findAll('[role=tab]').map(tab=>tab.text())).toEqual(['模型服务连接与模型配置','本地检索按意思查找聊天','自动回复指定聊天自动发送','用量记录调用明细与消耗'])
   await wrapper.find('#ais-config-tab').trigger('keydown',{key:'ArrowRight'});await flushPromises()
@@ -221,6 +238,7 @@ it('按目录显示参数并自动设置上下文、视觉能力和 Logo', async
   await open(); await choose('openai')
   await wrapper.find('input[type=password]').setValue('test-key')
   await wrapper.find('input[type=password]').trigger('blur'); await flushPromises()
+  await selectSaved()
   expect(wrapper.find('[aria-label="模型参数"]').text()).toContain('128,000 tokens')
   expect(wrapper.find('[aria-label="模型参数"]').text()).toContain('16,384 tokens')
   expect(wrapper.find('[aria-label="模型参数"]').text()).toContain('$0')
@@ -250,6 +268,7 @@ it('自动识别后可手动覆盖，刷新列表和保存都不会覆盖手动�
   await open(); await choose('custom')
   await wrapper.find('input[type=password]').setValue('test-key')
   await wrapper.find('input[type=password]').trigger('blur'); await flushPromises()
+  await selectSaved()
   expect(wrapper.find('input[type=number]').element.value).toBe('128000')
   expect(wrapper.find('.ais-model-section').text()).toContain('自动识别')
   expect(wrapper.find('.ais-vision-copy').text()).toContain('自动识别')
@@ -272,6 +291,7 @@ it('恢复自动识别可清除手动覆盖，切换模型不会沿用上个模�
   await open(); await choose('custom')
   await wrapper.find('input[type=password]').setValue('test-key')
   await wrapper.find('input[type=password]').trigger('blur'); await flushPromises()
+  await selectSaved()
   await wrapper.find('input[type=number]').setValue(64000)
   await wrapper.find('[role=switch]').setValue(false)
   await wrapper.findAll('button').find(button=>button.text()==='恢复自动识别').trigger('click'); await flushPromises()
@@ -282,4 +302,18 @@ it('恢复自动识别可清除手动覆盖，切换模型不会沿用上个模�
   expect(wrapper.find('input[type=number]').element.value).toBe('')
   expect(wrapper.find('[role=switch]').element.checked).toBe(false)
   expect(wrapper.findAll('button').some(button => button.text() === '恢复自动识别')).toBe(false)
+})
+
+it('手填主模型不丢失本次勾选的其他模型及其能力来源', async () => {
+  const original = request.getMockImplementation()
+  request.mockImplementation(async (path, options) => path === '/models'
+    ? { catalog_id: 'catalog-proof', models: ['photo'], model_details: [{ id: 'photo', vision: true }] }
+    : original(path, options))
+  await open(); await choose('ollama')
+  await manualInput().setValue(true)
+  await wrapper.get('[placeholder="上游不支持获取列表时手动填写"]').setValue('unlisted')
+  await wrapper.get('.ais-model-section details input[value="photo"]').setValue(true)
+  await wrapper.get('form').trigger('submit'); await flushPromises()
+  const submitted = request.mock.calls.find(([path]) => path === '/profiles')
+  expect(submitted[1].body).toMatchObject({ catalog_id: 'catalog-proof', manual_model: true, model: 'unlisted', saved_models: ['photo'] })
 })

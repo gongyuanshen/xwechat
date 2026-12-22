@@ -1,46 +1,43 @@
-"""用现有配置验收 Agent；独立保存测试记录，不复制密钥、不改用户规则。"""
+"""用指定的隔离配置验收 Agent；独立保存测试记录，不复制密钥、不改用户规则。"""
 import argparse
 import asyncio
 import json
-import os
+from ai_validation import agent_model, agent_options, synthetic_data
 import re
 from pathlib import Path
-import sqlite3
 import time
 
 
 async def verify(args):
-    os.environ['WECHAT_TOOL_DATA_DIR']=str(Path(args.data_dir).resolve())
+    synthetic_data(args.data_dir, args.account)
     from wechat_decrypt_tool.ai.storage import AIStore
-    from wechat_decrypt_tool.ai.providers import ModelService
     from wechat_decrypt_tool.ai.service import AIService
     from wechat_decrypt_tool.ai.agent_service import AgentService
-    origin=Path(args.data_dir)/'output'/'ai'/'ai.sqlite3'
-    with sqlite3.connect(origin.as_uri()+'?mode=ro',uri=True) as db:
-        profiles={p['id']:p for (body,) in db.execute("SELECT body FROM records WHERE kind='profile'") for p in [json.loads(body)]}
-        defaults=json.loads(db.execute("SELECT body FROM records WHERE kind='defaults' AND id='global'").fetchone()[0])
-    store=AIStore(Path(args.state_dir))
-    store.put('defaults',defaults,id='global')
-    class ConfiguredModels(ModelService):
-        def resolve(self,id='',vision=False):
-            return profiles[id or defaults['vision' if vision else 'text']]
-    service=AgentService(AIService(store,ConfiguredModels(store)))
-    if args.refresh_answer:
-        if not args.resume_run:raise ValueError('刷新回答必须指定验收任务')
-        saved=service.run(args.resume_run,args.account)
-        if not saved.get('analysis',{}).get('complete'):raise ValueError('仅可刷新已完成范围分析的回答')
-        service.update(args.resume_run,status='interrupted',pending_actions=[{'action':'answer'}])
+
+    if args.refresh_answer and not args.resume_run:
+        raise ValueError('刷新回答必须指定验收任务')
+    store = AIStore(Path(args.state_dir))
+    models, _, selection = agent_model(args, store, args.account, existing=bool(args.resume_run))
+    service = AgentService(AIService(store, models))
     thread=service.thread(service.run(args.resume_run,args.account)['thread_id'],args.account) if args.resume_run else await service.create_thread(args.account,args.username,'上下文与检索验收')
     report_path=Path(args.state_dir,'verification.json')
     report=json.loads(report_path.read_text(encoding='utf-8')) if args.resume_run and report_path.exists() else {'created_at':time.time(),'thread_id':thread['id'],'runs':[]}
     try:
         for index,question in enumerate([args.question,*args.followup]):
-            run=await service.resume(args.resume_run,args.account) if index==0 and args.resume_run else await service.submit(thread['id'],args.account,{'text':question,'request_id':f'verify-{time.time_ns()}-{index}','effort':'deep'})
+            request = dict(request_id=f'verify-{time.time_ns()}-{index}', **selection)
+            if index == 0 and args.resume_run:
+                if args.refresh_answer:
+                    run = await service.restart(args.resume_run, args.account, request)
+                else:
+                    run = await service.resume(args.resume_run, args.account)
+            else:
+                run = await service.submit(thread['id'], args.account, dict(text=question, effort='deep', **request))
             worker=service.workers[run['id']]
             while not worker.done():
                 await asyncio.wait({worker},timeout=20)
                 current=service.public_run(run['id'],args.account)
                 print(json.dumps({'run':index,'status':current['status'],'stage':current.get('stage'),'read':current.get('read_count'),'analyzed':current.get('analysis',{}).get('analyzed'),'calls':current.get('usage',{}).get('calls')},ensure_ascii=True),flush=True)
+            await worker
             result=service.public_run(run['id'],args.account)
             with store.connection() as db:
                 raw_bytes=db.execute("SELECT coalesce(sum(length(cast(json_extract(body,'$.text') AS BLOB))),0) FROM agent_material WHERE run_id=?",(run['id'],)).fetchone()[0]
@@ -57,7 +54,8 @@ async def verify(args):
             if existing is None:report['runs'].append(entry)
             else:report['runs'][existing]=entry
             report_path.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
-            if result['status']!='completed':break
+            if result['status'] != 'completed':
+                raise AssertionError('Agent run did not complete; inspect verification.json')
     finally:
         await service.stop()
     print(json.dumps({'report':str(Path(args.state_dir,'verification.json').resolve()),'statuses':[r['status'] for r in report['runs']]},ensure_ascii=True))
@@ -65,6 +63,7 @@ async def verify(args):
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser()
+    agent_options(parser)
     parser.add_argument('--data-dir',required=True)
     parser.add_argument('--state-dir',required=True)
     parser.add_argument('--account',required=True)

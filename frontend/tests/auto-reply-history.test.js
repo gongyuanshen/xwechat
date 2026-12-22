@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import AutoReplySettings from '../components/AutoReplySettings.vue'
+import { appDialog } from '~/composables/useAppDialog'
 
 const confirmation = '删除这条回复记录？仅从本程序的回复历史中移除，不会删除或撤回微信消息。'
 const bulkConfirmation = '一键删除当前账号所有会话、所有分页中可删除的回复记录？此操作不受当前筛选影响，正在处理和待核对的记录会保留。仅从本程序的回复历史中移除，不会删除或撤回微信消息。'
@@ -20,7 +21,7 @@ const removeFirst = async () => { await button('删除记录').trigger('click');
 beforeEach(() => {
   vi.useFakeTimers()
   records = { a: [record('first')], b: [record('other-account', 'b')] }
-  confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+  confirm = vi.spyOn(appDialog, 'confirm').mockResolvedValue(true)
   request = vi.fn(async (path, options = {}) => {
     const url = new URL(path, 'http://fixture'), account = url.searchParams.get('account')
     if (url.pathname === '/settings') return { profiles: [] }
@@ -46,6 +47,36 @@ beforeEach(() => {
   })
 })
 afterEach(() => { wrapper?.unmount(); wrapper = null; vi.restoreAllMocks(); vi.useRealTimers() })
+
+it('连续提醒只定位当前账号的审批或核实队列，暂停与账号变化返回状态，且不执行操作', async () => {
+  await mountSettings()
+  expect(wrapper.find('[data-reply-notice]').exists()).toBe(false)
+  for (const [reply_stage, status] of [['approval', 'awaiting_approval'], ['needs_review', 'needs_review'],
+    ['paused', ''], ['account_changed', '']]) {
+    const before = historyCalls().length
+    await wrapper.setProps({ notification: { account: 'a', reply_stage, reply_id: 'a'.repeat(32) } })
+    await flushPromises()
+    expect(historyCalls()).toHaveLength(before + 1)
+    if (reply_stage === 'approval') {
+      expect(historyCalls().at(-1)[0]).toContain('approval_id=' + 'a'.repeat(32))
+      expect(wrapper.text()).toContain('审批提醒已过期')
+      expect(button('批准并发送')).toBeUndefined()
+    }
+    expect(wrapper.findAll('[data-reply-notice]')).toHaveLength(1)
+    expect(wrapper.get('[data-reply-notice] h4').text()).toBe(status ? '回复记录' : '自动回复')
+    expect(wrapper.get('[aria-label="记录状态筛选"]').element.value).toBe(status)
+    expect(new URL(historyCalls().at(-1)[0], 'http://test').searchParams.get('status')).toBe(status || null)
+  }
+  const count = historyCalls().length
+  await wrapper.setProps({ notification: { account: 'b', reply_stage: 'approval', reply_id: 'b'.repeat(32) } })
+  await flushPromises()
+  expect(wrapper.get('[data-reply-notice] h4').text()).toBe('自动回复')
+  expect(wrapper.text()).toContain('提醒来自其他账号')
+  expect(historyCalls()).toHaveLength(count)
+  await wrapper.setProps({ notification: null })
+  expect(wrapper.find('[data-reply-notice]').exists()).toBe(false)
+  expect(writes()).toEqual([])
+})
 
 it('历史固定每页五条，下一页展示后端对应五条范围', async () => {
   records.a = Array.from({ length: 7 }, (_, index) => record(`entry-${index}`))
@@ -78,7 +109,7 @@ it('活动与待核对记录不允许删除', async () => {
 })
 
 it('取消确认不发出删除或其他写入请求', async () => {
-  confirm.mockReturnValue(false)
+  confirm.mockResolvedValue(false)
   await mountSettings()
   await removeFirst()
   expect(confirm).toHaveBeenCalledWith(confirmation)
@@ -199,7 +230,7 @@ it('一键删除跨越所有分页和会话，不受筛选影响，保留活动�
 })
 
 it('取消一键删除不发请求、不改变记录', async () => {
-  confirm.mockReturnValue(false)
+  confirm.mockResolvedValue(false)
   await mountSettings()
   await button('一键删除').trigger('click'); await flushPromises()
   expect(confirm).toHaveBeenCalledWith(bulkConfirmation)

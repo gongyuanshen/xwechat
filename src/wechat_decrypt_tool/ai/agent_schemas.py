@@ -3,6 +3,9 @@ from typing import Literal
 from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 
 
+from .model_selection import SelectedModel
+
+
 class AgentControl(RuntimeError):
     """停止与补充指令造成的流程切换，不属于供应商错误。"""
     pass
@@ -22,9 +25,12 @@ class ThreadInput(BaseModel):
     origin: Literal['chat', 'agent'] = 'chat'
     chat_scope: list[str] | None = Field(None, min_length=1, max_length=2000)
     library_scope: LibraryScope | None = None
+    specialist_id: str | None = Field(None, pattern='^[0-9a-f]{32}$')
 
     @model_validator(mode='after')
     def standalone_scope(self):
+        if self.specialist_id is not None and self.origin != 'agent':
+            raise ValueError('沟通专员只能绑定独立 Agent 对话')
         if self.library_scope is not None and (self.origin != 'agent' or self.chat_scope is not None):
             raise ValueError('专题版本仅用于独立 Agent 对话，不能同时选择聊天范围')
         if self.origin == 'agent' and self.username:
@@ -46,20 +52,15 @@ class ThreadUpdate(BaseModel):
 
 
 class RestartInput(BaseModel):
-    request_id: str = Field(min_length=1, max_length=100)
-
-
-class TurnInput(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    text: str = Field(min_length=1, max_length=1048576)
+    selected_model: SelectedModel
+    routing_version: int = Field(ge=0)
     request_id: str = Field(min_length=1, max_length=100)
+
+
+class TurnInput(RestartInput):
+    text: str = Field(min_length=1, max_length=1048576)
     effort: Literal['moderate', 'deep'] = 'moderate'
-    profile_id: str = ''
-    vision_profile_id: str = ''
-    model_id: str = Field('', max_length=200)
-    reasoning_effort: str | None = Field(None, max_length=40)
-    thinking_mode: Literal['enabled', 'disabled'] | None = None
-    thinking_budget: int | None = Field(None, ge=0, le=10000000, strict=True)
 
     @field_validator('text')
     @classmethod

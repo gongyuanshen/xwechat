@@ -11,6 +11,7 @@ import threading
 import time
 from typing import Awaitable, Callable
 
+from .ffmpeg_runtime import FfmpegUnavailableError, require_ffmpeg_executable
 from .independent_video import validate_mp4_boxes, validate_video
 
 PREVIEW_TIMEOUT_SECONDS = 120
@@ -56,8 +57,11 @@ def _create(source: Path, cache_dir: Path, ffmpeg: str, checkpoint: Callable[[],
     # Account-local storage and source identity prevent reuse across media bindings.
     key = hashlib.sha256(str(source.resolve()).encode('utf-8') + source_digest.encode() + _PROFILE).hexdigest()
     entry = cache_dir / key
-    if not ffmpeg and not entry.exists():
-        raise VideoPreviewError('Video preview requires FFmpeg; configure WECHAT_TOOL_FFMPEG')
+    if not entry.exists():
+        try:
+            ffmpeg = require_ffmpeg_executable(ffmpeg, purpose="视频预览转码")
+        except FfmpegUnavailableError as exc:
+            raise VideoPreviewError(str(exc)) from exc
     try:
         validate_mp4_boxes(source.read_bytes(), source=source)
     except ValueError as exc:

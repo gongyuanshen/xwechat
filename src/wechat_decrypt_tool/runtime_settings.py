@@ -13,6 +13,16 @@ RUNTIME_SETTINGS_FILENAME = "runtime_settings.json"
 BACKEND_PORT_KEY = "backend_port"
 BACKEND_HOST_KEY = "backend_host"
 MCP_TOKEN_KEY = "mcp_token"
+MCP_CLIENTS_KEY = "mcp_clients"
+MCP_LEGACY_SHARED_TOKEN_STATUS_KEY = "mcp_legacy_shared_token_status"
+MCP_LEGACY_STATUS_ACTIVE = "active_legacy"
+MCP_LEGACY_STATUS_MIGRATED = "migrated"
+MCP_LEGACY_STATUS_DISABLED = "disabled"
+VALID_MCP_LEGACY_STATUSES = frozenset({
+    MCP_LEGACY_STATUS_ACTIVE,
+    MCP_LEGACY_STATUS_MIGRATED,
+    MCP_LEGACY_STATUS_DISABLED,
+})
 VOICE_TRANSCRIPTION_DEVICE_KEY = "voice_transcription_device"
 VOICE_TRANSCRIPTION_MODEL_KEY = "voice_transcription_model"
 ENV_PORT_KEY = "WECHAT_TOOL_PORT"
@@ -357,20 +367,28 @@ def read_effective_backend_host(default: str = LOOPBACK_BACKEND_HOST) -> tuple[s
 
 
 def read_mcp_token_setting() -> str | None:
+    from .credential_vault import unseal_mcp_token_value
+
     data = _read_runtime_settings()
     raw = data.get(MCP_TOKEN_KEY)
     if raw is None:
         return None
-    return _validate_mcp_token(raw, source=f"'{MCP_TOKEN_KEY}' in '{get_runtime_settings_path()}'")
+    unsealed = unseal_mcp_token_value(raw, output_dir=get_runtime_settings_path().parent)
+    return _validate_mcp_token(unsealed, source=f"'{MCP_TOKEN_KEY}' in '{get_runtime_settings_path()}'")
 
 
 def write_mcp_token_setting(token: str | None) -> None:
+    from .credential_vault import seal_mcp_token_value
+
     safe_token = None if token is None else _validate_mcp_token(token, source=f"'{MCP_TOKEN_KEY}'")
     data = _read_runtime_settings()
     if safe_token is None:
         data.pop(MCP_TOKEN_KEY, None)
     else:
-        data[MCP_TOKEN_KEY] = safe_token
+        data[MCP_TOKEN_KEY] = seal_mcp_token_value(
+            safe_token,
+            output_dir=get_runtime_settings_path().parent,
+        )
     _write_runtime_settings(data)
 
 
@@ -492,6 +510,71 @@ def reset_mcp_token() -> str:
     token = generate_mcp_token()
     write_mcp_token_setting(token)
     return token
+
+
+def _validate_mcp_legacy_status(value: object, *, source: str) -> str:
+    if not isinstance(value, str):
+        raise RuntimeSettingsError(
+            f"Invalid {source} value: {value!r}. Expected one of: {', '.join(sorted(VALID_MCP_LEGACY_STATUSES))}."
+        )
+    normalized = value.strip()
+    if normalized not in VALID_MCP_LEGACY_STATUSES:
+        raise RuntimeSettingsError(
+            f"Invalid {source} value: {value!r}. Expected one of: {', '.join(sorted(VALID_MCP_LEGACY_STATUSES))}."
+        )
+    return normalized
+
+
+def read_mcp_clients_raw() -> tuple[list[dict] | None, str | None]:
+    """Read raw MCP client records and legacy shared token status strictly."""
+
+    data = _read_runtime_settings()
+    settings_path = get_runtime_settings_path()
+
+    raw_clients = data.get(MCP_CLIENTS_KEY)
+    clients: list[dict] | None
+    if raw_clients is None:
+        clients = None
+    elif isinstance(raw_clients, list) and all(isinstance(item, dict) for item in raw_clients):
+        clients = raw_clients
+    else:
+        raise RuntimeSettingsError(
+            f"Invalid '{MCP_CLIENTS_KEY}' in '{settings_path}': expected a list of client objects."
+        )
+
+    raw_legacy = data.get(MCP_LEGACY_SHARED_TOKEN_STATUS_KEY)
+    legacy_status = (
+        None
+        if raw_legacy is None
+        else _validate_mcp_legacy_status(
+            raw_legacy,
+            source=f"'{MCP_LEGACY_SHARED_TOKEN_STATUS_KEY}' in '{settings_path}'",
+        )
+    )
+    return clients, legacy_status
+
+
+def write_mcp_clients_raw(
+    clients: list[dict],
+    legacy_status: str,
+    *,
+    clear_legacy_token: bool = False,
+) -> None:
+    """Atomically persist validated MCP client records and legacy token status."""
+
+    if not isinstance(clients, list) or not all(isinstance(item, dict) for item in clients):
+        raise RuntimeSettingsError(f"Invalid '{MCP_CLIENTS_KEY}': expected a list of client objects.")
+    safe_legacy_status = _validate_mcp_legacy_status(
+        legacy_status,
+        source=f"'{MCP_LEGACY_SHARED_TOKEN_STATUS_KEY}'",
+    )
+
+    data = _read_runtime_settings()
+    data[MCP_CLIENTS_KEY] = clients
+    data[MCP_LEGACY_SHARED_TOKEN_STATUS_KEY] = safe_legacy_status
+    if clear_legacy_token:
+        data.pop(MCP_TOKEN_KEY, None)
+    _write_runtime_settings(data)
 
 
 def get_env_file_path() -> Path | None:

@@ -11,9 +11,11 @@ async def verify(args):
     from wechat_decrypt_tool.ai.service import AIService
     from wechat_decrypt_tool.ai.agent_service import AgentService
     ai = AIService()
-    profile = ai.models.resolve(args.profile_id)
-    if not profile.get('api_key'):
-        raise ValueError('请先在应用设置页保存可用服务，不接收命令行密钥')
+    from wechat_decrypt_tool.ai.model_access import target
+    from wechat_decrypt_tool.ai.model_selection import reference, routing
+    profile = target(ai.models, args.account, 'agent')
+    if (profile['id'], profile['model']) != (args.profile_id, args.model_id):
+        raise ValueError('Select and authorize the exact Agent model in settings first')
     active = [r for r in ai.store.list('agent_run', args.account) if r['status'] in ('running', 'queued')]
     if active:
         raise RuntimeError('真实账号仍有 AI 任务运行，请先等待完成')
@@ -21,7 +23,8 @@ async def verify(args):
     question = args.question.read_text(encoding='utf-8-sig').strip()
     thread = await agent.create_thread(args.account, '', '真实数据验收 · ' + question[:32])
     run = await agent.submit(thread['id'], args.account, {
-        'text': question, 'request_id': uuid.uuid4().hex, 'profile_id': profile['id'], 'model_id': profile['model'],
+        'text': question, 'request_id': uuid.uuid4().hex, 'selected_model': reference(profile).model_dump(),
+        'routing_version': routing(ai.store).version,
     })
     identity = {'run_id': run['id'], 'thread_id': thread['id'], 'account': args.account,
                 'data': 'existing_real_account', 'native_ui': False, 'model': profile['model']}
@@ -55,7 +58,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data-dir', type=Path, required=True)
     parser.add_argument('--account', required=True)
-    parser.add_argument('--profile-id', default='')
+    parser.add_argument('--profile-id', required=True)
+    parser.add_argument('--model-id', required=True)
     parser.add_argument('--question', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--expected-source', default='')

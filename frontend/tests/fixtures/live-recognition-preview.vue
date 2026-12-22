@@ -4,7 +4,7 @@ import ConversationPane from '../../components/chat/ConversationPane.vue'
 import { useMessageRecognition } from '../../composables/chat/useMessageRecognition'
 
 const account = ref('synthetic-live'), contact = ref({ username: 'friend', name: '合成伙伴 · 小林', isGroup: false })
-const engine = ref('api'), modelChoice = ref({ profile_id: 'synthetic', model_id: 'model-a', reasoning_effort: null })
+const modelChoice = ref({ profile_id: 'synthetic', model_id: 'model-a', reasoning_effort: null })
 const dark = ref(false), requests = ref([]), events = ref([])
 let serial = 0, revision = 0, subscriber = 0
 const scopes = new Map(), batches = new Map(), listeners = new Map()
@@ -17,12 +17,12 @@ const conversations = new Map([
 ])
 const messages = ref(conversations.get('friend'))
 const scopeFor = body => {
-  const key = JSON.stringify([body.account, body.username, body.engine, body.selected_model])
+  const key = JSON.stringify([body.account, body.username, body.selected_model])
   if (!scopes.has(key)) scopes.set(key, { id: `scope-${scopes.size + 1}`, enabled: false, username: body.username, cache: new Map(), batch: null })
   return scopes.get(key)
 }
-const options = () => ({ account: account.value, username: contact.value.username, engine: engine.value,
-  selected_model: engine.value === 'api' ? { ...modelChoice.value } : null })
+const options = () => ({ account: account.value, username: contact.value.username,
+  selected_model: { ...modelChoice.value } })
 const moodFor = scope => {
   const group = scope.username.endsWith('@chatroom')
   const items = [...scope.cache.values()].filter(item => group || item.sender_id === scope.username)
@@ -49,6 +49,7 @@ const publish = (batch, extra = {}) => {
 const api = {
   events: (_, callback) => { const id = ++subscriber; listeners.set(id, callback); return () => listeners.delete(id) },
   request: async (path, request = {}) => {
+    if (path === '/permissions') return { ...request.query, targets: [{ profile_id: 'synthetic', recipient: 'synthetic', granted: true }] }
     requests.value.push({ path, method: request.method || 'GET', body: copy(request.body || null) })
     if (path.endsWith('/state')) {
       const scope = scopeFor(request.body)
@@ -74,7 +75,7 @@ const api = {
       const refs = body.messages.filter(r => !cached(scope, r))
       const batch = { id: `batch-${++serial}`, scope_id: scope.id, scope_key: [...scopes].find(([, value]) => value === scope)[0],
         status: refs.length ? 'running' : 'completed', messages: refs, context: body.context, error: null,
-        progress: { total: refs.length, analyzed: 0 }, delivery_mode: engine.value === 'api' ? 'stream' : 'local' }
+        progress: { total: refs.length, analyzed: 0 }, delivery_mode: 'stream' }
       scope.batch = batch; batches.set(batch.id, batch)
       return copy(batchView(batch))
     }
@@ -84,7 +85,7 @@ const api = {
     return copy(batchView(batch))
   },
 }
-const recognition = useMessageRecognition({ account, contact, messages, engine, modelChoice, api })
+const recognition = useMessageRecognition({ account, contact, messages, modelChoice, api })
 const activeBatch = () => scopeFor(options()).batch
 const oneLabel = () => {
   const batch = activeBatch()
@@ -119,14 +120,19 @@ const toggleGroup = () => {
 const switchModel = () => { modelChoice.value = { ...modelChoice.value, model_id: modelChoice.value.model_id === 'model-a' ? 'model-b' : 'model-a' } }
 const noop = () => {}
 const state = {
+  messageContainerRef: ref(null), messageWindow: ref(null),
+  scrollToBottom() {
+    const container = state.messageContainerRef.value
+    container.scrollTop = container.scrollHeight
+  },
   selectedAccount: account, selectedContact: contact, messages, renderMessages: computed(() => messages.value.map(message => ({ message, showTimeDivider: false, timeDivider: '' }))),
-  recognitionState: recognition, recognitionEngine: engine, recognitionHeader: recognition.header, insightLabels: recognition.labels,
+  recognitionState: recognition, recognitionHeader: recognition.header, insightLabels: recognition.labels,
   searchContext: ref({ active: false }), messageTypeFilter: ref('all'), messageTypeFilterOptions: [{ value: 'all', label: '全部消息' }],
   privacyMode: false, isLoadingMessages: false, hasMoreMessages: false, messagesError: '', isJumpingToFirst: false, isExportCreating: false,
   groupAnnouncement: '', groupAnnouncementOpen: false, groupMembersSidebarOpen: false, insightsPanelOpen: false, aiSidebarOpen: false,
   voiceSidebarOpen: false, resourceSidebarOpen: false, messageSearchOpen: false, timeSidebarOpen: false, showJumpToBottom: false,
   contactProfileCardOpen: false, contactProfileCardMessageId: '', highlightServerIdStr: '', highlightMessageId: '',
-  toggleAiSidebar: noop, toggleInsightsPanel: noop, jumpToConversationFirst: noop, refreshSelectedMessages: noop,
+  toggleAiSidebar: noop, configureRecognition: switchModel, jumpToConversationFirst: noop, refreshSelectedMessages: noop,
   openExportModal: noop, toggleVoiceSidebar: noop, toggleResourceSidebar: noop, toggleMessageSearch: noop, toggleTimeSidebar: noop,
   toggleGroupMembersSidebar: noop, openGroupAnnouncement: noop, closeGroupAnnouncement: noop, onMessageScroll: noop,
   onMessageAvatarMouseEnter: noop, onMessageAvatarMouseLeave: noop, openMediaContextMenu: noop, isMentionContactProfileCardForMessage: () => false,

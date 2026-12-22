@@ -31,7 +31,7 @@ beforeEach(() => {
     stopSnapshotRefresh: vi.fn(async () => state()),
   }
   for (const [name, value] of Object.entries({ ref, reactive, computed, watch, nextTick, onMounted, onUnmounted,
-    useHead: vi.fn(), useApi: () => api, useApiBase: () => '/api', $fetch: vi.fn(async () => ({ wxid: 'a', nickname: '测试' })) })) {
+    useState: () => ref(null), useHead: vi.fn(), useApi: () => api, useApiBase: () => '/api', $fetch: vi.fn(async () => ({ wxid: 'a', nickname: '测试' })) })) {
     vi.stubGlobal(name, value)
   }
 })

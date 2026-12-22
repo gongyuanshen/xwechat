@@ -20,13 +20,24 @@ from .ai.storage import SCHEMA_SQL
 from .archive_checksums import (
     ArchiveChecksumError, _unique_json_object, validate_zip_checksums, write_zip_checksums,
 )
-from .library_service import LibraryService, _attachment_downloads
+from .credential_vault import CredentialVaultLockedError
+from .library_service import LIBRARY_ITEM_KINDS, LibraryService, _validate_structured_source, _attachment_downloads
 from .matter_service import MatterService
 from .snapshot_registry import SnapshotRegistryError, _check_ancestors
 
 
-KINDS = ('matter', 'library_folder', 'library_item', 'library_version', 'library_search')
-_COUNT_KEYS = dict(zip(KINDS, ('matters', 'folders', 'items', 'versions', 'searches')))
+V1_KINDS = ('matter', 'library_folder', 'library_item', 'library_version', 'library_search')
+PHASE_D_KINDS = ('knowledge_registry', 'agent_specialist', 'reply_style', 'referral_policy')
+KINDS = (*V1_KINDS, *PHASE_D_KINDS)
+MANIFEST_VERSION = 2
+_SUPPORTED_VERSIONS = (1, 2)
+_COUNT_KEYS = dict(zip(
+    KINDS,
+    (
+        'matters', 'folders', 'items', 'versions', 'searches',
+        'knowledge_registries', 'specialists', 'reply_styles', 'referral_policies',
+    ),
+))
 _FORMAT = 'xwechat-application-backup'
 _CHUNK = 1024 * 1024
 
@@ -83,32 +94,89 @@ def _plain_path(path):
         raise ApplicationBackupError(str(error)) from error
 
 
+def _decode_phase_d_record(row, account, body):
+    kind = row['kind']
+    if not isinstance(body, dict):
+        raise ValueError('配置主体必须是 JSON 对象')
+    if kind == 'knowledge_registry':
+        from .ai import knowledge_packs
+        record = knowledge_packs._Registry.model_validate(body)
+        if (row['id'], row['account'], record.account) != (account, account, account):
+            raise ValueError('知识包记录与账号不一致')
+        if not record.events or record.catalog != knowledge_packs.CATALOG or record.content_digest() != record.checksum:
+            raise ValueError('知识包历史校验失败或内置版本不匹配')
+        states = [knowledge_packs._State()]
+        for event in record.events:
+            states.append(knowledge_packs._apply(states, event))
+        return body
+    if kind == 'agent_specialist':
+        from .ai import agent_studio
+        agent_studio._read(row, account)
+        return body
+    if kind == 'reply_style':
+        from .ai import reply_style
+        from .ai.insight_live import digest
+        saved = reply_style._Record.model_validate(body)
+        reply_style._valid_private_username(saved.username)
+        if saved.account != account or saved.username == saved.owner or row['id'] != digest([account, saved.username]):
+            raise ValueError('表达风格记录与账号或联系人不一致')
+        return body
+    if kind == 'referral_policy':
+        from .ai import referrals
+        saved = referrals.SavedPolicy.model_validate(body)
+        if not (row['id'] == row['account'] == saved.id == saved.account == account):
+            raise ValueError('转介绍规则与账号不一致')
+        if account in saved.policy.introducers:
+            raise ValueError('转介绍介绍人不能包含当前账号')
+        return body
+    raise ValueError(f'不支持的配置记录类型: {kind}')
+
+
+def _decode_record(row, account):
+    kind = row['kind']
+    body = _json(row['body'])
+    if kind == 'matter':
+        try:
+            MatterService.decode(row)
+        except (ValueError, TypeError, KeyError) as error:
+            raise ApplicationBackupError(f'备份记录结构损坏：{kind}/{row["id"]}: {error}') from error
+        _require(_number(body['created_at']) and _number(body['updated_at']), '备份记录时间无效')
+        return body
+    if kind in V1_KINDS:
+        try:
+            LibraryService.decode(row, kind, account)
+        except (ValueError, TypeError, KeyError) as error:
+            raise ApplicationBackupError(f'备份记录结构损坏：{kind}/{row["id"]}: {error}') from error
+        _require(_number(body['created_at']) and _number(body['updated_at']), '备份记录时间无效')
+        return body
+    if kind in PHASE_D_KINDS:
+        try:
+            return _decode_phase_d_record(row, account, body)
+        except (ValueError, TypeError, KeyError) as error:
+            # Never expose stored style preferences, knowledge cards or specialist prompts in errors.
+            raise ApplicationBackupError(f'备份配置记录结构损坏：{kind}/{row["id"]}') from error
+    raise ApplicationBackupError('备份包含不支持的记录类型')
+
+
 def _validate_manifest(manifest):
     """Validate untrusted records and references once, before restoring any data."""
     _require(isinstance(manifest, dict) and set(manifest) ==
              {'format', 'version', 'account', 'records', 'reminders'}, '应用资料备份清单结构无效')
-    _require(manifest['format'] == _FORMAT and type(manifest['version']) is int and manifest['version'] == 1,
+    manifest_version = manifest['version']
+    _require(manifest['format'] == _FORMAT and type(manifest_version) is int and manifest_version in _SUPPORTED_VERSIONS,
              '不支持此应用资料备份格式或版本')
     account = manifest['account']
     _require(_text(account) and account == account.strip() and not any(ord(c) < 32 for c in account), '备份账号标识无效')
     _require(isinstance(manifest['records'], list) and isinstance(manifest['reminders'], list), '备份记录列表无效')
+    allowed_kinds = V1_KINDS if manifest_version == 1 else KINDS
     decoded = {kind: {} for kind in KINDS}
     for row in manifest['records']:
         _require(isinstance(row, dict) and set(row) == {'kind', 'id', 'account', 'body', 'updated'}, '备份数据行结构无效')
         kind = row['kind']
-        _require(isinstance(kind, str) and kind in decoded, '备份包含不支持的记录类型')
+        _require(isinstance(kind, str) and kind in allowed_kinds, '备份包含不支持的记录类型')
         _require(_text(row['id']) and row['id'] not in decoded[kind] and row['account'] == account
                  and isinstance(row['body'], str) and _number(row['updated']), '备份记录编号、账号或更新时间无效')
-        body = _json(row['body'])
-        try:
-            if kind == 'matter':
-                MatterService.decode(row)
-            else:
-                LibraryService.decode(row, kind, account)
-        except (ValueError, TypeError, KeyError) as error:
-            raise ApplicationBackupError(f'备份记录结构损坏：{kind}/{row["id"]}: {error}') from error
-        _require(_number(body['created_at']) and _number(body['updated_at']), '备份记录时间无效')
-        decoded[kind][row['id']] = body
+        decoded[kind][row['id']] = _decode_record(row, account)
 
     folders = decoded['library_folder']
     for folder in folders.values():
@@ -129,12 +197,21 @@ def _validate_manifest(manifest):
                  and isinstance(source['text'], str) and isinstance(source['sender'], str)
                  and type(source['create_time']) is int and source['create_time'] >= 0,
                  '保存的原消息来源字段类型无效')
+        source_kind = source.get('source_kind')
+        anchor_lc = source['anchor'].lower()
+        if source_kind in {'favorite', 'biz'} or anchor_lc.startswith(('favorite:', 'biz:')):
+            expected_kind = source_kind if source_kind in {'favorite', 'biz'} else (
+                'favorite' if anchor_lc.startswith('favorite:') else 'biz')
+            try:
+                _validate_structured_source(expected_kind, source, source['anchor'])
+            except ValueError as error:
+                raise ApplicationBackupError(str(error)) from error
 
     attachments = {}
     def validate_item(item, folder_id=None):
         _require(isinstance(item['folder_id'], str) and item['folder_id'] in folders
                  and (folder_id is None or item['folder_id'] == folder_id), '资料引用了不存在或不一致的资料夹')
-        _require(isinstance(item['kind'], str) and item['kind'] in {'message', 'report', 'attachment', 'extracted_text'}
+        _require(isinstance(item['kind'], str) and item['kind'] in LIBRARY_ITEM_KINDS
                  and isinstance(item['title'], str) and isinstance(item['content'], str)
                  and isinstance(item['notes'], str) and isinstance(item['tags'], list)
                  and all(isinstance(tag, str) for tag in item['tags']) and type(item['verified']) is bool
@@ -180,6 +257,11 @@ def _validate_manifest(manifest):
         else:
             validate_source(item['source'])
             _require(item['report'] is None, '原文资料包含不一致的报告来源')
+            if item['kind'] in {'favorite', 'biz'}:
+                try:
+                    _validate_structured_source(item['kind'], item['source'], item['id'])
+                except ValueError as error:
+                    raise ApplicationBackupError(str(error)) from error
         if item['kind'] == 'extracted_text':
             extraction = item['extraction']
             _require(isinstance(extraction['status'], str) and type(extraction['complete']) is bool
@@ -233,10 +315,7 @@ def _validate_manifest(manifest):
         _require(_text(matter['title']) and (matter['due_at'] is None or type(matter['due_at']) is int and matter['due_at'] >= 0)
                  and type(matter['reminder_enabled']) is bool
                  and (not matter['reminder_enabled'] or matter['due_at'] is not None), '事项期限或提醒设置无效')
-        _require(type(matter['revision']) is int and matter['revision'] >= 1
-                 and type(matter['reminder_revision']) is int and matter['reminder_revision'] >= 1
-                 and (matter['notified_revision'] is None or type(matter['notified_revision']) is int
-                      and 1 <= matter['notified_revision'] <= matter['reminder_revision']), '事项修订状态无效')
+        _require(type(matter['revision']) is int and matter['revision'] >= 1, '事项修订状态无效')
         _require(len(matter['history']) == matter['revision'], '事项历史与修订次数不一致')
         for index, entry in enumerate(matter['history']):
             _require(isinstance(entry, dict) and isinstance(entry.get('kind'), str)
@@ -265,28 +344,37 @@ def _validate_manifest(manifest):
         _require(target.get('account') == account and isinstance(target.get('matter_id'), str)
                  and target['matter_id'] in matters, '事项提醒引用了其他账号或不存在的事项')
         matter = matters[target['matter_id']]
-        _require(matter['status'] != 'done' and matter['reminder_enabled']
-                 and matter['notified_revision'] == matter['reminder_revision']
-                 and event['unique_key'] == f"matter:{matter['id']}:{matter['reminder_revision']}", '事项提醒与事项修订状态不一致')
+        revision = matter['reminder_revision']
+        key = f"matter:{matter['id']}:{revision}"
+        _require(matter['status'] != 'done' and matter['reminder_enabled'], '事项提醒与事项状态不一致')
+        if 'stage' in body:
+            _require(body['stage'] == 'advance' and type(body.get('expires_at')) is int
+                     and body['expires_at'] == matter['due_at'] and matter.get('advance_notified_revision') == revision
+                     and event['unique_key'] == key + ':advance', '提前提醒与事项修订状态不一致')
+        else:
+            _require('expires_at' not in body and matter['notified_revision'] == revision
+                     and event['unique_key'] == key, '到期提醒与事项修订状态不一致')
         event_ids.add(event['id'])
         keys.add(event['unique_key'])
-    counts = dict(zip(('matters', 'folders', 'items', 'versions', 'searches'), (len(decoded[kind]) for kind in KINDS)))
+    counts = {count_key: len(decoded[kind]) for kind, count_key in _COUNT_KEYS.items()}
     counts.update(notes=sum(bool(item['notes'].strip()) for item in decoded['library_item'].values()),
                   reports=sum(item['kind'] == 'report' for item in decoded['library_item'].values()),
                   attachments=len(attachments), pending_reminders=len(manifest['reminders']))
-    return attachments, {'status': 'verified', 'account': account, 'counts': counts,
+    return attachments, {'status': 'verified', 'manifest_version': manifest_version, 'account': account, 'counts': counts,
                         'attachment_bytes': sum(item['size'] for item in attachments.values()),
                         'content_sha256': hashlib.sha256(_encoded(manifest)).hexdigest()}
 
 
-def _capture(db, account):
-    placeholders = ','.join('?' for _ in KINDS)
+def _capture(db, account, *, version=MANIFEST_VERSION):
+    _require(type(version) is int and version in _SUPPORTED_VERSIONS, '不支持此应用资料备份版本')
+    kinds = V1_KINDS if version == 1 else KINDS
+    placeholders = ','.join('?' for _ in kinds)
     records = [dict(row) for row in db.execute(f'SELECT kind,id,account,body,updated FROM records '
-        f'WHERE account=? AND kind IN ({placeholders}) ORDER BY kind,id', (account, *KINDS))]
+        f'WHERE account=? AND kind IN ({placeholders}) ORDER BY kind,id', (account, *kinds))]
     reminders = [dict(row) for row in db.execute("SELECT id,account,kind,body,unique_key,delivered,created FROM events "
         "WHERE account=? AND kind='notification' AND delivered=0 AND json_type(body,'$.target.matter_id') IS NOT NULL ORDER BY id",
         (account,))]
-    return dict(format=_FORMAT, version=1, account=account, records=records, reminders=reminders)
+    return dict(format=_FORMAT, version=version, account=account, records=records, reminders=reminders)
 
 
 def _copy(source, destination, expected):
@@ -384,7 +472,7 @@ def restore_backup(source: BinaryIO | Path, destination: Path) -> dict:
                 db.executemany('INSERT INTO events(id,account,kind,body,unique_key,delivered,created) '
                                'VALUES(:id,:account,:kind,:body,:unique_key,:delivered,:created)', manifest['reminders'])
             _require(db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok', '恢复数据库完整性检查失败')
-            restored = _capture(db, manifest['account'])
+            restored = _capture(db, manifest['account'], version=manifest['version'])
             _require(_encoded(restored) == _encoded(manifest), '恢复后的内容与备份记录不一致')
         finally:
             db.close()
@@ -418,9 +506,8 @@ def _merge_plan(db, incoming, current):
     bodies = {}
     for key, row in local.items():
         try:
-            bodies[key] = (MatterService.decode(row) if row['kind'] == 'matter'
-                           else LibraryService.decode(row, row['kind'], account))
-        except (ValueError, TypeError, KeyError) as error:
+            bodies[key] = _decode_record(row, account)
+        except (ApplicationBackupError, ValueError, TypeError, KeyError) as error:
             raise ApplicationBackupConflict(f'本机资料记录损坏，未覆盖或写入资料：{row["kind"]}/{row["id"]}') from error
     for row in incoming['records']:
         existing = db.execute('SELECT account FROM records WHERE kind=? AND id=?', (row['kind'], row['id'])).fetchone()
@@ -507,21 +594,28 @@ def _verify_existing_file(path, metadata):
     return before
 
 
-def apply_backup(library: LibraryService, verified_directory: Path) -> dict:
+def apply_backup(library: LibraryService, verified_directory: Path, *, commit_guard=None) -> dict:
     """Fill missing live data; the caller validates the account and holds its work lease."""
     directory = Path(verified_directory).absolute()
     _plain_path(directory)
     verification = _json((directory / 'verification.json').read_bytes())
     _require(isinstance(verification, dict) and verification.get('status') == 'verified'
              and _text(verification.get('account')), '恢复目录缺少有效校验结果')
+    manifest_version = verification.get('manifest_version', 1)
+    _require(type(manifest_version) is int and manifest_version in _SUPPORTED_VERSIONS, '恢复目录备份清单版本无效')
     account = verification['account']
     database = directory / 'ai' / 'ai.sqlite3'
     _plain_path(database)
     with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as db:
         db.row_factory = sqlite3.Row
-        incoming = _capture(db, account)
+        incoming = _capture(db, account, version=manifest_version)
+        total_records = db.execute('SELECT COUNT(*) FROM records').fetchone()[0]
+        total_events = db.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+        _require(total_records == len(incoming['records']) and total_events == len(incoming['reminders']),
+                 '隔离资料包含未声明或不支持的记录类型')
     source_attachments, report = _validate_manifest(incoming)
-    _require(all(verification.get(key) == report[key] for key in ('counts', 'attachment_bytes', 'content_sha256')),
+    _require(all(verification.get(key) == report[key] for key in ('counts', 'attachment_bytes', 'content_sha256'))
+             and ('manifest_version' not in verification or verification['manifest_version'] == report['manifest_version']),
              '隔离资料在校验后发生变化，请重新上传备份')
     reservations, files = [], []
     try:
@@ -587,6 +681,8 @@ def apply_backup(library: LibraryService, verified_directory: Path) -> dict:
                         db.executemany('INSERT INTO events(account,kind,body,unique_key,delivered,created) '
                             'VALUES(:account,:kind,:body,:unique_key,:delivered,:created)', final['reminders'])
                         _validate_manifest(_capture(db, account))
+                        if commit_guard is not None and not commit_guard(db.commit):
+                            raise CredentialVaultLockedError('应用锁状态已变化，请解锁后重试恢复')
                 except BaseException:
                     # Database rollback has finished; readers remain excluded until new files are removed.
                     for path in reversed(installed):

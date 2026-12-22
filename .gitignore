@@ -104,7 +104,8 @@ pnpm-lock.yaml
 /app-home.yml
 /chat-home.yml
 /group-before.yml
-/nul`r`ncl.exe
+/nul
+/cl.exe
 
 # Native-core developer artifacts are supplied by the producer workflow.
 # Source mode downloads and verifies these native-core files into the per-user
@@ -152,3 +153,14 @@ pnpm-lock.yaml
 /.pytest_cache/
 /.pytest_tmp/
 /pytest_run_tmp/
+
+# Local release downloads, installers and tool caches
+/*.exe
+/.cache/
+/_wecue_re/
+/安装包/
+/latest/
+/graphify-out/
+# Log folders created when the backend ran with src/ as the working directory
+/src/output/
+/src/wechat_decrypt_tool/output/

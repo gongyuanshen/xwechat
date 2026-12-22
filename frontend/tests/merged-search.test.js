@@ -32,7 +32,7 @@ beforeEach(() => {
   fetch = vi.fn(async (url, { query } = {}) => {
     if (url === '/api/library/accounts') return { accounts: ['account-a', 'account-b', 'restored-only'], chat_accounts: ['account-a', 'account-b'] };
     if (url === '/api/search') return sourcePage(query, extracted && query.source === 'documents' ? [sourceItem('刚刚提取的正文')] : []);
-    if (url === '/api/attachments') return attachmentPage();
+    if (url === '/api/attachments') return { ...attachmentPage(), account: query.account, snapshotGeneration: 'legacy' };
     if (url === '/api/attachments/filters') return { status: 'success', conversations: [{ value: 'room', label: '项目组' }], senders: [{ value: 'alice', label: 'Alice' }] };
     if (url === '/api/attachments/extract') { extracted = true; return { status: 'complete', complete: true, extraction_method: 'document_text', text_characters: 12, text_excerpt: '合同 付款 新提取正文' }; }
     throw new Error(`Unexpected request: ${url}`);
@@ -50,7 +50,7 @@ it('mounts both real panels with the same account, terms and dates without chang
   const dates = wrapper.findAll('input[type=date]'); await dates[0].setValue('2026-10-01'); await dates[1].setValue('2026-10-02');
   await submit();
   const expected = { account: 'account-b', q: '合同 付款', start_time: new Date('2026-10-01T00:00:00').getTime() / 1000, end_time: new Date('2026-10-02T23:59:59').getTime() / 1000 };
-  expect(calls('/api/search')).toHaveLength(4);
+  expect(calls('/api/search')).toHaveLength(7);
   for (const [, options] of calls('/api/search')) expect(options.query).toMatchObject(expected);
   await switchView('附件');
   expect(wrapper.find('.attachment-browser').exists()).toBe(true);
@@ -63,7 +63,7 @@ it('mounts both real panels with the same account, terms and dates without chang
   expect(wrapper.findAll('input[type=date]').map(node => node.element.value)).toEqual(['2026-10-01', '2026-10-02']);
   expect(wrapper.findAll('.search-result')).toHaveLength(0);
   await submit();
-  expect(calls('/api/search')).toHaveLength(8);
+  expect(calls('/api/search')).toHaveLength(14);
   expect(calls('/api/search').at(-1)[1].query).toMatchObject(expected);
   expect(chat.selectedAccount).toBe('account-a');
 });
@@ -75,10 +75,10 @@ it('aborts both real panels on mode changes and ignores responses from the unmou
     return original(url, options);
   });
   await open(); await wrapper.get('input[type=search]').setValue('合同'); await submit();
-  expect(pending).toHaveLength(4);
+  expect(pending).toHaveLength(7);
   await switchView('附件');
-  expect(pending.slice(0, 4).every(request => request.options.signal.aborted)).toBe(true);
-  expect(pending).toHaveLength(6);
+  expect(pending.slice(0, 7).every(request => request.options.signal.aborted)).toBe(true);
+  expect(pending).toHaveLength(9);
   await switchView('全部内容');
   expect(pending.every(request => request.options.signal.aborted)).toBe(true);
   for (const request of pending) request.resolve(request.url === '/api/search' ? sourcePage(request.options.query, [sourceItem('旧模式秘密')]) : request.url === '/api/attachments' ? attachmentPage([{ ...attachment(), name: '旧附件秘密' }]) : { status: 'success', conversations: [], senders: [] });
@@ -96,9 +96,9 @@ it('shows newly extracted text only after a fresh all-content search with the pr
   expect(calls('/api/attachments/extract')[0][1]).toMatchObject({ method: 'POST', query: { account: 'account-a' }, body: { username: 'room', anchor: 'db:messages:1' } });
   await switchView('全部内容');
   expect(wrapper.find('[data-source=documents]').exists()).toBe(false);
-  expect(calls('/api/search')).toHaveLength(4);
+  expect(calls('/api/search')).toHaveLength(7);
   await submit();
-  expect(calls('/api/search')).toHaveLength(8);
+  expect(calls('/api/search')).toHaveLength(14);
   expect(wrapper.get('[data-source=documents]').text()).toContain('刚刚提取的正文');
 });
 
@@ -135,7 +135,7 @@ it.each([false, new Error('切换请求失败')])('preserves the active view and
   if (failure instanceof Error) navigateTo.mockRejectedValueOnce(failure); else navigateTo.mockResolvedValueOnce(failure);
   await switchView('附件');
   expect(wrapper.find('.content-search-results').exists()).toBe(true);
-  expect(wrapper.findAll('[data-source]')).toHaveLength(4);
+  expect(wrapper.findAll('[data-source]')).toHaveLength(7);
   expect(wrapper.get('input[type=search]').element.value).toBe('合同');
   expect(wrapper.get('[role=alert]').text()).toContain(failure instanceof Error ? failure.message : '未能切换搜索范围');
   expect(calls('/api/attachments')).toHaveLength(0);

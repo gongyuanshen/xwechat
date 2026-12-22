@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import time
 from typing import Any, Callable
@@ -10,6 +11,7 @@ from typing import Any, Callable
 CHAT_REQUEST_PERF_PREFIX = "[perf.chat.request-boundary]"
 _CHAT_MESSAGES_PATH = "/api/chat/messages"
 _REQUEST_PERF_STATE_KEY = "wcda_request_perf"
+_PERF_LABELS = {"clientTraceId", "result", "reason", "errorType", "format", "outputMode"}
 
 
 def create_perf_trace(
@@ -34,10 +36,14 @@ def create_perf_trace(
             "deltaMs": round((now - last_at) * 1000.0, 1),
         }
         last_at = now
-        try:
-            payload_text = json.dumps(payload, ensure_ascii=False, default=str)
-        except Exception:
-            payload_text = str(payload)
+        # Retain metrics, not file paths, message identifiers, or free-form errors.
+        metrics = {
+            key: value for key, value in payload.items()
+            if isinstance(value, bool)
+            or (isinstance(value, (int, float)) and not key.lower().endswith(("id", "time", "timestamp")))
+            or (key in _PERF_LABELS and isinstance(value, str))
+        }
+        payload_text = json.dumps(metrics, ensure_ascii=False)
         logger.info("[%s] %s %s %s", trace_id, category, phase, payload_text)
 
     return trace_id, log
@@ -65,7 +71,10 @@ class ChatRequestPerfMiddleware:
             headers = dict(scope.get("headers") or ())
             raw_client_trace_id = headers.get(b"x-wcda-perf-trace", b"")
             if raw_client_trace_id:
-                client_trace_id = raw_client_trace_id.decode("latin-1", errors="replace")[:128]
+                # Only a renderer-generated correlation ID belongs in diagnostics.
+                client_trace_id = (raw_client_trace_id.decode("ascii")
+                                   if re.fullmatch(rb"chat-messages-[0-9]{13}-[a-z0-9]{1,6}", raw_client_trace_id)
+                                   else "<redacted>")
                 raw_client_sent_ms = headers.get(b"x-wcda-perf-sent-ms", b"")
                 try:
                     client_sent_ms = float(raw_client_sent_ms.decode("ascii"))

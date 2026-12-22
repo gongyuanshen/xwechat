@@ -41,6 +41,9 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { Check, ChevronDown, Search } from '@lucide/vue'
+import { isImeComposing } from '~/utils/ime'
+import { useAppDialog } from '~/composables/useAppDialog'
+const { currentDialog: appDialogCurrent } = useAppDialog()
 const props = defineProps({
   modelValue: { type: [String, Array], default: undefined }, options: { type: Array, default: () => [] },
   label: { type: String, required: true }, placeholder: { type: String, default: '请选择' },
@@ -117,7 +120,11 @@ const move = delta => {
   reveal()
 }
 const onKeydown = event => {
-  if (event.key === 'Escape' && open.value) { event.preventDefault(); event.stopPropagation(); close(); return }
+  if (isImeComposing(event)) return
+  if (event.key === 'Escape' && open.value) {
+    if (event.defaultPrevented || hasHigherNativeDialog()) return
+    event.preventDefault(); event.stopPropagation(); close(); return
+  }
   if (event.key === 'Tab') {
     if (open.value && props.multiple && !event.shiftKey) { event.preventDefault(); menu.value?.querySelector('.ui-select-actions button')?.focus() }
     else close()
@@ -147,7 +154,9 @@ const onMenuMouseDown = event => {
   if (!searchInput.value?.contains(event.target) && !event.target.closest('button')) event.preventDefault()
 }
 const onActionKeydown = event => {
+  if (isImeComposing(event)) return
   if (event.key === 'Escape') {
+    if (event.defaultPrevented || hasHigherNativeDialog()) return
     event.preventDefault(); event.stopPropagation(); close(); trigger.value?.focus()
   } else if (event.key === 'Tab') {
     const buttons = menu.value.querySelectorAll('.ui-select-actions button')
@@ -164,8 +173,9 @@ const onActionKeydown = event => {
   }
 }
 const onSearchKeydown = event => {
-  if (event.isComposing || event.keyCode === 229) return
+  if (isImeComposing(event)) return
   if (event.key === 'Escape') {
+    if (event.defaultPrevented || hasHigherNativeDialog()) return
     event.preventDefault(); event.stopPropagation(); close(); trigger.value?.focus()
   } else if (event.key === 'Tab') {
     if (props.multiple && !event.shiftKey) { event.preventDefault(); menu.value?.querySelector('.ui-select-actions button')?.focus(); return }
@@ -177,14 +187,36 @@ const onSearchKeydown = event => {
     event.preventDefault(); choose(active.value)
   }
 }
+const hasHigherNativeDialog = () => {
+  if (appDialogCurrent.value) return true
+  if (typeof document === 'undefined') return false
+  return Array.from(document.querySelectorAll('dialog[open]')).some(dialog => !dialog.contains(trigger.value))
+}
+const onDocumentKeydown = event => {
+  if (!open.value || event?.key !== 'Escape' || event.defaultPrevented || isImeComposing(event)) return
+  if (hasHigherNativeDialog()) return
+  event.preventDefault()
+  event.stopPropagation()
+  event.stopImmediatePropagation?.()
+  const shouldRestoreFocus = !trigger.value?.contains(event.target)
+  close()
+  if (shouldRestoreFocus) trigger.value?.focus()
+}
 const outside = event => { if (!trigger.value?.contains(event.target) && !menu.value?.contains(event.target)) close() }
 const onScroll = event => { if (!menu.value?.contains(event.target)) close() }
 watch(open, value => {
   // 仅在展开期间监听，滚动页面时收起菜单，避免菜单与字段脱离。
-  const method = value ? 'addEventListener' : 'removeEventListener'
-  document[method]('pointerdown', outside, true)
-  document[method]('scroll', onScroll, true)
-  window[method]('resize', close)
+  if (value) {
+    document.addEventListener('keydown', onDocumentKeydown, true)
+    document.addEventListener('pointerdown', outside, true)
+    document.addEventListener('scroll', onScroll, { capture: true, passive: true })
+    window.addEventListener('resize', close, { passive: true })
+  } else {
+    document.removeEventListener('keydown', onDocumentKeydown, true)
+    document.removeEventListener('pointerdown', outside, true)
+    document.removeEventListener('scroll', onScroll, true)
+    window.removeEventListener('resize', close)
+  }
 })
 watch(() => props.disabled, value => { if (value) close() })
 watch(visibleOptions, (options, previous) => {
@@ -197,6 +229,7 @@ watch(visibleOptions, (options, previous) => {
   reveal()
 })
 onBeforeUnmount(() => {
+  document.removeEventListener('keydown', onDocumentKeydown, true)
   document.removeEventListener('pointerdown', outside, true)
   document.removeEventListener('scroll', onScroll, true)
   window.removeEventListener('resize', close)

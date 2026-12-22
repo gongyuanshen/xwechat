@@ -1,3 +1,4 @@
+import { agentSettings, approvals } from './fixtures/agent-routing'
 import { mount, flushPromises } from '@vue/test-utils'
 import { ref } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -8,7 +9,8 @@ let state, threads, runs, request, seq, eventCallbacks, eventReady, eventDisconn
 beforeEach(() => {
   state = ref({selected:{},drafts:{},pinned:{}}); threads = {}; runs = {}; seq = 0; eventCallbacks = {}; eventReady = {}; eventDisconnected = {}
   request = vi.fn(async (path, options = {}) => {
-    if (path === '/settings') return {profiles:[{id:'model',name:'测试服务',model:'fixture'}],selected_model:{profile_id:'model',model_id:'fixture'}}
+    if (path === '/settings') return agentSettings([{id:'model',name:'测试服务',model:'fixture'}], {profile_id:'model',model_id:'fixture'})
+    if (path === '/permissions') return approvals(options.query, 'local', 'model', 'other')
     if (path === '/conversations') return [{username:'first',name:'会话一'},{username:'second',name:'会话二'}]
     if (path === '/agent/threads') {
       if (options.method === 'POST') { const id = `thread${++seq}`; return threads[id] = {id, ...options.body, scope:['first','second'], messages:[], latest_run:''} }
@@ -101,15 +103,16 @@ describe('聊天 Agent', () => {
     const original = request.getMockImplementation()
     let choice = { profile_id: 'model', model_id: 'fixture' }
     request.mockImplementation((path, options) => {
-      if (path === '/settings') return Promise.resolve({ profiles: [{ id:'model', name:'服务一', model:'fixture' }, { id:'other', name:'服务二', model:'second' }], selected_model: choice })
-      if (path === '/selected-model') { choice = options.body; return Promise.resolve(choice) }
+      if (path === '/settings/preview') return Promise.resolve({ impacts: [], proof: 'preview' })
+      if (path === '/settings' && options.method === 'PUT') choice = options.body.bindings.agent
+      if (path === '/settings') return Promise.resolve(agentSettings([{ id:'model', name:'服务一', model:'fixture' }, { id:'other', name:'服务二', model:'second' }], choice))
       return original(path, options)
     })
     let w = mountPanel(); await flushPromises()
     expect(w.text()).not.toContain('使用全局默认模型')
     await w.find('[aria-label="切换模型"]').trigger('click')
     await w.findAll('.agent-selection-popover section')[1].find('button[aria-pressed]').trigger('click'); await flushPromises()
-    expect(choice).toEqual({profile_id:'other',model_id:'second',reasoning_effort:null})
+    expect(choice).toEqual({profile_id:'other',model_id:'second',revision:1,reasoning_effort:null})
     expect(request.mock.calls.some(([path]) => path.endsWith('/messages'))).toBe(false)
     await w.setProps({account:'another',contact:{username:'third',name:'其他聊天'}}); await flushPromises()
     await w.find('[aria-label="新建 AI 对话"]').trigger('click'); await flushPromises()
@@ -119,17 +122,17 @@ describe('聊天 Agent', () => {
     w = mountPanel(); await flushPromises()
     expect(w.find('.agent-model-menu summary').text()).toBe('second · 跟随模型默认')
     await send(w, '你好')
-    expect(request.mock.calls.find(([path]) => path.endsWith('/messages'))[1].body).toMatchObject(choice)
+    expect(request.mock.calls.find(([path]) => path.endsWith('/messages'))[1].body).toMatchObject({ selected_model: choice, routing_version: 1 })
     w.unmount()
   })
 
   it('无服务时保留草稿并提示配置，不发送空模型请求', async () => {
     const original = request.getMockImplementation()
-    request.mockImplementation((path, options) => path === '/settings' ? Promise.resolve({profiles:[],selected_model:{}}) : original(path, options))
+    request.mockImplementation((path, options) => path === '/settings' ? Promise.resolve(agentSettings([])) : original(path, options))
     const w = mountPanel(); await flushPromises()
     await send(w, '保留这个问题')
     expect(w.find('textarea').element.value).toBe('保留这个问题')
-    expect(w.text()).toContain('请先在输入框下方选择模型')
+    expect(w.text()).toContain('请先在 AI 服务中选择模型')
     expect(request.mock.calls.some(([path]) => path.endsWith('/messages'))).toBe(false)
     w.unmount()
   })
@@ -400,7 +403,7 @@ describe('聊天 Agent', () => {
     expect(w.find('.agent-thread-list').exists()).toBe(true)
     w.unmount()
   })
-  it('重启恢复回答后，新建对话可从更多菜单的对话历史返回完整回答', async () => {
+  it('重启恢复回答后，新建对话可从标题栏的历史开关返回完整回答', async () => {
     threads.saved={id:'saved',title:'最近讨论了什么',username:'first',scope:['first'],latest_run:'completed',messages:[
       {id:'q',role:'user',text:'请总结',run_id:'completed'},
       {id:'a',role:'assistant',text:'已保存的完整回答',run_id:'completed'},
@@ -415,17 +418,16 @@ describe('聊天 Agent', () => {
       expect(w.text()).toContain('已保存的完整回答')
       await w.find('[aria-label="新建 AI 对话"]').trigger('click');await flushPromises()
       expect(w.find('.agent-thread-title').text()).toBe('新对话')
-      await w.find('[aria-label="更多 AI 功能"]').trigger('click')
-      expect(w.find('.agent-menu button').text()).toBe('对话历史')
-      await w.find('.agent-menu [aria-label="对话历史"]').trigger('click');await flushPromises()
+      const history = w.get('[aria-label="AI 对话历史"]')
+      await history.trigger('click');await flushPromises()
       expect(w.find('.agent-menu').exists()).toBe(false)
       expect(w.find('.agent-thread-list-heading').text()).toBe('当前聊天的对话')
       expect(w.find('.agent-thread-select').text()).toContain('最近讨论了什么')
       const lists=request.mock.calls.filter(([path,options])=>path==='/agent/threads'&&options.method!=='POST')
       expect(lists.at(-1)[1].query).toEqual({account:'acc',username:'first'})
-      // 菜单入口明确打开列表，已展开时再次点击也不能将列表收起。
-      await w.find('[aria-label="更多 AI 功能"]').trigger('click')
-      await w.find('.agent-menu [aria-label="对话历史"]').trigger('click');await flushPromises()
+      await history.trigger('click')
+      expect(w.find('.agent-thread-select').exists()).toBe(false)
+      await history.trigger('click');await flushPromises()
       expect(w.find('.agent-thread-select').exists()).toBe(true)
       await w.find('.agent-thread-select').trigger('click');await flushPromises()
       expect(w.text()).toContain('已保存的完整回答')
@@ -433,7 +435,7 @@ describe('聊天 Agent', () => {
       expect(threads.saved.messages).toHaveLength(2)
     } finally { w.unmount() }
   })
-  it('更多菜单只提供当前聊天的对话历史，读取不混入其他聊天或未归属记录', async () => {
+  it('菜单不重复历史，标题栏只读取当前聊天的对话，不混入其他聊天或未归属记录', async () => {
     threads.saved={id:'saved',title:'当前聊天的对话',username:'first',scope:['first'],messages:[]}
     threads.other={id:'other',title:'其他聊天的对话',username:'second',scope:['second'],messages:[]}
     threads.detached={id:'detached',title:'未归属的记录',username:'',scope:['first'],messages:[]}
@@ -441,8 +443,9 @@ describe('聊天 Agent', () => {
     try {
       await flushPromises()
       await w.find('[aria-label="更多 AI 功能"]').trigger('click')
-      expect(w.findAll('.agent-menu button').map(button=>button.text())).toEqual(['对话历史','对话','工具与任务','AI 服务设置'])
-      await w.find('.agent-menu [aria-label="对话历史"]').trigger('click');await flushPromises()
+      expect(w.findAll('.agent-menu button').map(button=>button.text())).toEqual(['工具与任务','AI 服务设置'])
+      await w.find('[aria-label="更多 AI 功能"]').trigger('click')
+      await w.get('[aria-label="AI 对话历史"]').trigger('click');await flushPromises()
       expect(w.find('.agent-thread-list-heading').text()).toBe('当前聊天的对话')
       expect(w.findAll('.agent-thread-select')).toHaveLength(1)
       expect(w.find('.agent-thread-select').text()).toContain('当前聊天的对话')
@@ -457,8 +460,7 @@ describe('聊天 Agent', () => {
       await flushPromises()
       request.mockClear()
       await w.setProps({contact:null});await flushPromises()
-      await w.find('[aria-label="更多 AI 功能"]').trigger('click')
-      await w.find('.agent-menu [aria-label="对话历史"]').trigger('click');await flushPromises()
+      await w.get('[aria-label="AI 对话历史"]').trigger('click');await flushPromises()
       expect(w.find('.agent-thread-item').exists()).toBe(false)
       await w.find('textarea').setValue('未选择聊天的草稿')
       expect(w.find('.agent-send').attributes('disabled')).toBeDefined()
@@ -571,14 +573,14 @@ describe('聊天 Agent', () => {
     const w=mountPanel();await flushPromises()
     w.find('.agent-model-menu').element.open=true
     expect(w.find('.agent-selection-popover').attributes('aria-busy')).toBe('true')
-    resolveSettings({profiles:[{id:'one',name:'服务一',model:'model-a'},{id:'two',name:'服务二',model:'model-b'}]});await flushPromises()
-    expect(w.findAll('.agent-selection-popover section').map(s=>s.text())).toEqual(['服务一获取模型model-a','服务二获取模型model-b'])
+    resolveSettings(agentSettings([{id:'one',name:'服务一',model:'model-a'},{id:'two',name:'服务二',model:'model-b'}]));await flushPromises()
+    expect(w.findAll('.agent-selection-popover section').map(s=>s.text())).toEqual(['服务一model-a','服务二model-b'])
     expect(w.find('.agent-model-menu').element.open).toBe(true)
     w.unmount()
   })
   it('首次配置加载失败可在模型菜单重试，草稿不受影响', async () => {
     const original=request.getMockImplementation();let attempts=0
-    request.mockImplementation((path,options)=>path==='/settings'?(++attempts===1?Promise.reject(Error('离线')):Promise.resolve({profiles:[{id:'ready',name:'恢复服务',model:'ready'}]})):original(path,options))
+    request.mockImplementation((path,options)=>path==='/settings'?(++attempts===1?Promise.reject(Error('离线')):Promise.resolve(agentSettings([{id:'ready',name:'恢复服务',model:'ready'}]))):original(path,options))
     const w=mountPanel();await flushPromises();await w.find('textarea').setValue('草稿')
     expect(w.find('.agent-selection-popover').text()).toContain('模型列表加载失败')
     await w.find('.agent-selection-popover [role="alert"] button').trigger('click');await flushPromises()
@@ -592,7 +594,7 @@ describe('聊天 Agent', () => {
     vi.stubGlobal('useSettingsDialog',()=>({open:settingsOpen,openDialog:vi.fn()}))
     const original=request.getMockImplementation()
     let profiles=[]
-    request.mockImplementation((path,options)=>path==='/settings'?Promise.resolve({profiles}):original(path,options))
+    request.mockImplementation((path,options)=>path==='/settings'?Promise.resolve(agentSettings(profiles)):original(path,options))
     const wrapper=mountPanel();await flushPromises()
     settingsOpen.value=true;await flushPromises()
     profiles=[{id:'new',name:'刚添加的模型'}]
@@ -711,4 +713,75 @@ describe('聊天 Agent', () => {
     expect(wrapper.emitted('locate')[0][0].source).toBe(source)
     wrapper.unmount()
   })
+})
+
+
+it.each(['同轮快照晚于流式回答', '上一轮快照晚于重跑回执'])('重跑保留新一轮且不重复问题：%s', async timing => {
+  const question = {id:'q', role:'user', text:'写一句松塔文案', run_id:'ra'}
+  threads.a = {id:'a', title:'松塔', username:'first', scope:['first'], messages:[question], latest_run:'ra'}
+  runs.ra = {id:'ra', thread_id:'a', engine:'deepagents', status:'completed', answer:'松塔，藏着清晨的温柔。', timeline:[]}
+  state.value.selected['acc:first'] = 'a'
+  const original = request.getMockImplementation()
+  let pending
+  request.mockImplementation(async (path, options) => {
+    if (path === '/agent/runs/ra' && pending) await pending
+    if (path.endsWith('/restart')) {
+      runs.rb = {id:'rb', thread_id:'a', engine:'deepagents', status:'running', version:1, updated_at:1, input_digest:question.text, timeline:[]}
+      threads.a = {...threads.a, latest_run:'rb', messages:[question, {...question, id:'q2', run_id:'rb', request_id:options.body.request_id}]}
+      return {...runs.rb}
+    }
+    if (path === '/agent/runs/rb') {
+      eventCallbacks.acc({thread_id:'a', run_id:'rb', version:1, updated_at:2, status:'completed', patch:{answer:'松塔轻吻清晨。'}})
+    }
+    return original(path, options)
+  })
+  const w = mountPanel()
+  try {
+    await flushPromises()
+    let release
+    if (timing === '上一轮快照晚于重跑回执') {
+      pending = new Promise(resolve => { release = resolve })
+      eventReady.acc({reconnected:true})
+      await flushPromises()
+    }
+    await w.findAll('button').find(b => b.text() === '按当前模型重跑').trigger('click')
+    await flushPromises()
+    if (release) {
+      eventCallbacks.acc({thread_id:'a', run_id:'rb', version:1, updated_at:2, status:'completed', patch:{answer:'松塔轻吻清晨。'}})
+      release()
+      await flushPromises()
+    }
+    expect(w.vm.run.id).toBe('rb')
+    expect(w.vm.run.status).toBe('completed')
+    expect(w.findAll('.agent-final-answer').map(a => a.text())).toEqual([runs.ra.answer, '松塔轻吻清晨。'])
+    expect(request.mock.calls.filter(([path]) => path.endsWith('/restart'))).toHaveLength(1)
+  } finally { w.unmount() }
+})
+
+it('当前引擎可重跑；连续点击去重，回包不覆盖已切换的会话', async () => {
+  threads.a = {id:'a',title:'会话 A',username:'first',scope:['first'],messages:[{id:'q',role:'user',text:'一问',run_id:'ra'}],latest_run:'ra'}
+  runs.ra = {id:'ra',thread_id:'a',engine:'deepagents',status:'completed',answer:'一答',timeline:[]}
+  state.value.selected['acc:first'] = 'a'
+  const original = request.getMockImplementation()
+  let release
+  request.mockImplementation(async (path, options) => path.endsWith('/restart')
+    ? new Promise(resolve => { release = resolve }) : original(path, options))
+  const w = mountPanel()
+  try {
+    await flushPromises()
+    const button = w.findAll('button').find(b => b.text() === '按当前模型重跑')
+    expect(button).toBeTruthy()
+    await Promise.all([button.trigger('click'), button.trigger('click')])
+    await flushPromises()
+    const calls = request.mock.calls.filter(([path]) => path.endsWith('/restart'))
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toEqual(['/agent/runs/ra/restart', { method:'POST', query:{account:'acc'},
+      body:{request_id:expect.any(String), selected_model:{profile_id:'model',model_id:'fixture',revision:1}, routing_version:1} }])
+    await w.setProps({contact:{username:'second',name:'会话二'}})
+    await flushPromises()
+    release({id:'late',thread_id:'a',status:'completed',answer:'迟到的旧结果',timeline:[]})
+    await flushPromises()
+    expect(w.text()).not.toContain('迟到的旧结果')
+    expect(w.text()).not.toContain('按当前模型重跑')
+  } finally { w.unmount() }
 })

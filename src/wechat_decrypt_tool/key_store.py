@@ -6,6 +6,11 @@ from typing import Any, Iterable, Optional
 
 from .account_identity import canonical_account_name
 from .app_paths import get_account_keys_path
+from .credential_vault import (
+    CredentialVaultError,
+    seal_account_keys_dict,
+    unseal_account_keys_dict,
+)
 
 _KEY_STORE_PATH = get_account_keys_path()
 _KEY_STORE_LOCK = threading.RLock()
@@ -114,7 +119,9 @@ def load_account_keys_store(*, strict: bool = False) -> dict[str, Any]:
                 if strict:
                     raise ValueError("Account key store must contain a JSON object")
                 return {}
-            return data
+            return unseal_account_keys_dict(data, output_dir=_KEY_STORE_PATH.parent)
+        except CredentialVaultError:
+            raise
         except Exception:
             if strict:
                 raise
@@ -195,7 +202,10 @@ def upsert_account_keys_in_store(
                 primary_item = dict(item)
 
         try:
-            _atomic_write_json(_KEY_STORE_PATH, store)
+            sealed_store = seal_account_keys_dict(store, output_dir=_KEY_STORE_PATH.parent)
+            _atomic_write_json(_KEY_STORE_PATH, sealed_store)
+        except CredentialVaultError:
+            raise
         except Exception:
             if raise_on_write_error:
                 raise
@@ -240,7 +250,8 @@ def remove_account_family_keys_from_store(account: str) -> list[str]:
         for name in remove_names:
             store.pop(name, None)
 
-        _atomic_write_json(_KEY_STORE_PATH, store)
+        sealed_store = seal_account_keys_dict(store, output_dir=_KEY_STORE_PATH.parent)
+        _atomic_write_json(_KEY_STORE_PATH, sealed_store)
         return remove_names
 
 

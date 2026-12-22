@@ -2,15 +2,22 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
+from ..access_control import local_only
 from ..platform_support import runtime_capabilities
+from ..snapshot_refresh import snapshot_diagnostic_samples
 
 router = APIRouter()
 
 
+@router.get("/api/system/desktop-diagnostics", dependencies=[Depends(local_only)])
+def desktop_diagnostics():
+    return {"schemaVersion": 1, "snapshotSamples": snapshot_diagnostic_samples()}
+
+
 @router.get("/api/system/platform", summary="获取当前平台与功能能力")
-async def get_platform_capabilities():
+def get_platform_capabilities():
     return runtime_capabilities()
 
 

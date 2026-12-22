@@ -17,7 +17,7 @@ Important notes (empirical, matches current repo behavior):
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit
 import asyncio
 import atexit
@@ -33,8 +33,10 @@ import subprocess
 import threading
 import time
 
-import httpx
 from fastapi import HTTPException
+
+if TYPE_CHECKING:
+    import httpx
 
 from .logging_config import get_logger
 
@@ -581,6 +583,8 @@ async def _download_sns_remote_to_file(
         "Connection": "keep-alive",
     }
 
+    import httpx
+
     async def download(http_client: httpx.AsyncClient) -> tuple[str, str]:
         dest_path.unlink(missing_ok=True)
         total = 0
@@ -960,6 +964,8 @@ async def _download_sns_remote_bytes(
         "Accept-Language": "zh-CN,zh;q=0.9",
         "Connection": "keep-alive",
     }
+
+    import httpx
 
     async def download(http_client: httpx.AsyncClient) -> tuple[bytes, str, str]:
         resp = await http_client.get(u, headers=base_headers, timeout=15.0)

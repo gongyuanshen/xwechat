@@ -3,8 +3,8 @@
     <div class="agent-account-toolbar"><label>应用资料账号<select aria-label="应用资料账号" :value="selectedAccount" :disabled="accounts.loading" :class="{ 'privacy-blur': privacyMode }" @change="accounts.setSelectedAccount($event.target.value)"><option v-if="!accounts.accounts.length" value="">暂无资料账号</option><option v-for="account in accounts.accounts" :key="account" :value="account">{{ account }}</option></select></label><button type="button" :disabled="accounts.loading" @click="loadAccounts(true)">刷新账号</button></div>
     <ErrorNotice v-if="accounts.error || targetError" :message="accounts.error || targetError" class="m-4" />
     <p v-if="accounts.loading && !selectedAccount" class="p-4 text-sm text-gray-500" role="status">正在加载账号…</p>
-    <ChatAgentPanel v-else-if="selectedAccount" presentation="page" :account="selectedAccount" :can-read-chats="canReadChats" :library-target="libraryTarget" :prepare-source="prepareSource" :locate-source="locateSource" />
-    <p v-else class="p-4 text-sm text-gray-500">请导入微信账号，或在设置的“资料备份”中恢复应用资料。</p>
+    <ChatAgentPanel v-else-if="selectedAccount" presentation="page" :account="selectedAccount" :privacy-mode="privacyMode" :can-read-chats="canReadChats" :library-target="libraryTarget" :prepare-source="prepareSource" :locate-source="locateSource" />
+    <p v-else class="p-4 text-sm text-gray-500">请导入微信账号，或在设置的“备份应用资料”中恢复应用资料。</p>
   </main>
 </template>
 
@@ -77,5 +77,6 @@ onMounted(() => loadAccounts())
 .agent-account-toolbar select { max-width: 300px; min-width: 0; }
 .agent-account-toolbar select, .agent-account-toolbar button { color: inherit; font: inherit; background: var(--app-surface-bg); border: 1px solid var(--app-border); border-radius: 6px; padding: 5px 8px; }
 .agent-account-toolbar button { white-space: nowrap; }
+.agent-account-toolbar .privacy-blur { transition: none; }
 .agent-account-toolbar :focus-visible { outline: 2px solid var(--app-accent); outline-offset: 2px; }
 </style>

@@ -21,6 +21,8 @@ describe('MessageInputWorkspace Adversarial Stress Suite', () => {
     mockApi = {
       sendChatMessage: vi.fn().mockResolvedValue({
         success: true,
+        status: 'server_accepted',
+        confirmation: 'server_accepted',
         session: 'wxid_adversary',
         content_length: 10,
         timestamp: Date.now()
@@ -183,7 +185,7 @@ describe('MessageInputWorkspace Adversarial Stress Suite', () => {
       expect(textarea.attributes('disabled')).toBeDefined()
 
       // Resolve the deferred request
-      deferred.resolve({ success: true })
+      deferred.resolve({ success: true, status: 'server_accepted', confirmation: 'server_accepted' })
       await flushPromises()
 
       expect(wrapper.vm.isSending).toBe(false)
@@ -224,7 +226,7 @@ describe('MessageInputWorkspace Adversarial Stress Suite', () => {
 
       expect(mockApi.sendChatMessage).toHaveBeenCalledTimes(1)
 
-      deferred.resolve({ success: true })
+      deferred.resolve({ success: true, status: 'server_accepted', confirmation: 'server_accepted' })
       await flushPromises()
       expect(mockApi.sendChatMessage).toHaveBeenCalledTimes(1)
     })
@@ -257,7 +259,7 @@ describe('MessageInputWorkspace Adversarial Stress Suite', () => {
       wrapper.vm.clearDraft()
       expect(wrapper.vm.draftText).toBe('发送中不可清空')
 
-      deferred.resolve({ success: true })
+      deferred.resolve({ success: true, status: 'server_accepted', confirmation: 'server_accepted' })
       await flushPromises()
       expect(wrapper.vm.draftText).toBe('')
     })
@@ -338,7 +340,7 @@ describe('MessageInputWorkspace Adversarial Stress Suite', () => {
 
         // 4. User can modify the draft after error and retry
         await textarea.setValue(`${testDraft} (已补充信息)`)
-        mockApi.sendChatMessage.mockResolvedValueOnce({ success: true })
+        mockApi.sendChatMessage.mockResolvedValueOnce({ success: true, status: 'server_accepted', confirmation: 'server_accepted' })
 
         await sendBtn.trigger('click')
         await flushPromises()
@@ -394,7 +396,8 @@ describe('MessageInputWorkspace Adversarial Stress Suite', () => {
         account: 'wx_user_test',
         username: 'wxid_friend',
         display_name: '王总',
-        content: refinedText
+        content: refinedText,
+        intent_id: expect.stringMatching(/^[0-9a-f-]{36}$/i)
       })
       expect(wrapper.vm.draftText).toBe('')
     })

@@ -52,7 +52,7 @@ async function main() {
     if (values['static-ui']) await page.goto(`http://127.0.0.1:${port}/chat`)
     await page.getByRole('heading', { name: '验收 · 海桥项目', exact: true, level: 2 }).waitFor()
     await capture('electron-chat-loaded')
-    await page.getByLabel('AI 助手', { exact: true }).click()
+    await page.getByLabel('从这段聊天提问', { exact: true }).click()
     const input = page.getByLabel('给 AI 助手的消息')
     await input.fill('跨群检索：只查看本周的报价\n这是一条保留中的草稿')
     await page.getByRole('heading', { name: '验收 · 小林', exact: true, level: 3 }).click()
@@ -84,7 +84,7 @@ async function main() {
     await page.getByText('关注提醒', { exact: true }).waitFor()
     await capture('electron-existing-tools')
     // 用正式设置入口检查全账号文案、两种主题与重开后的栏目同步。
-    const openSettings = () => page.getByTitle('设置', { exact: true }).click()
+    const openSettings = () => page.getByRole('button', { name: '设置', exact: true }).click()
     const closeSettings = () => page.getByTitle('关闭设置', { exact: true }).click()
     const settingsPanel = page.locator('.settings-dialog-panel')
     const header = settingsPanel.locator('header h2')

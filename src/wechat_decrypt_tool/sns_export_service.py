@@ -1373,7 +1373,6 @@ class SnsExportManager:
                 original_user_paths[desired_user_paths[username]] = username
 
         old_files = old_state.get("files") if isinstance(old_state.get("files"), dict) else {}
-        old_users = old_state.get("users") if isinstance(old_state.get("users"), dict) else {}
         effective_changed_users = set(changed_users)
         if old_state.get("pendingMedia"):
             effective_changed_users.update(desired_user_paths)
@@ -1620,11 +1619,8 @@ class SnsExportManager:
             return bool(job.cancel_requested)
 
     def _run_job_safe(self, job: ExportJob, account_dir: Path) -> None:
-        outcome: str | None = None
         try:
             self._run_job(job, account_dir)
-            if job.status == "done":
-                outcome = "export_completed"
         except Exception as e:
             cancelled = isinstance(e, _JobCancelled)
             error = "" if cancelled else str(e)
@@ -1644,8 +1640,6 @@ class SnsExportManager:
                 job.status = "cancelled" if cancelled else "error"
                 job.error = error
                 job.finished_at = time.time()
-            if not cancelled:
-                outcome = "export_failed"
         finally:
             erase_export_content_key(job.content_key)
             job.content_key = None

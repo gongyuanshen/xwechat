@@ -63,21 +63,6 @@ def _compute_page_hmac(mac_key: bytes, page: bytes, page_num: int) -> bytes:
     return mac.digest()
 
 
-def _hash_prefix(data: bytes, *, length: int = 16) -> str:
-    """返回 SHA256 前缀，避免日志输出明文数据。"""
-    try:
-        return hashlib.sha256(bytes(data or b"")).hexdigest()[: max(int(length), 8)]
-    except Exception:
-        return ""
-
-
-def _hex_prefix(data: bytes, *, length: int = 32) -> str:
-    try:
-        return bytes(data or b"")[: max(int(length), 0)].hex()
-    except Exception:
-        return ""
-
-
 def _safe_file_snapshot(path: str | Path) -> dict[str, Any]:
     """采集源/输出文件与 WAL 旁路文件信息，用于定位解密时文件是否变化。"""
     p = Path(path)
@@ -159,18 +144,19 @@ def _resolve_page1_key_material(key_material: bytes, page1: bytes) -> tuple[byte
 
     salt = page1[:SALT_SIZE]
     stored_page1_hmac = page1[PAGE_SIZE - HMAC_SIZE: PAGE_SIZE]
-    candidates = [
-        ("raw_enc_key", key_material, _derive_mac_key(key_material, salt)),
-    ]
-
+    raw_mac_key = _derive_mac_key(key_material, salt)
+    if hmac.compare_digest(stored_page1_hmac, _compute_page_hmac(raw_mac_key, page1, 1)):
+        return key_material, raw_mac_key, "raw_enc_key"
     derived_key = _derive_sqlcipher_enc_key(key_material, salt)
-    candidates.append(("sqlcipher_passphrase", derived_key, _derive_mac_key(derived_key, salt)))
-
-    for mode, enc_key, mac_key in candidates:
-        if hmac.compare_digest(stored_page1_hmac, _compute_page_hmac(mac_key, page1, 1)):
-            return enc_key, mac_key, mode
-
+    mac_key = _derive_mac_key(derived_key, salt)
+    if hmac.compare_digest(stored_page1_hmac, _compute_page_hmac(mac_key, page1, 1)):
+        return derived_key, mac_key, "sqlcipher_passphrase"
     return None
+
+
+_COMBINED_DATABASE_NAMES = ("MicroMsg.db", "micromsg.db")
+_SESSION_DATABASE_NAMES = ("session/session.db", "session.db", "Session.db")
+_MESSAGE_DATABASE_PATTERNS = (("message", "message_*.db"), ("", "message_*.db"), ("", "MSG*.db"), ("", "msg*.db"))
 
 
 def validate_realtime_database_key(
@@ -226,24 +212,13 @@ def validate_realtime_database_key(
                 continue
         return None
 
-    combined = first_file([root / "MicroMsg.db", root / "micromsg.db"])
-    session = first_file(
-        [
-            root / "session" / "session.db",
-            root / "session.db",
-            root / "Session.db",
-        ]
-    ) or combined
+    combined = first_file([root / name for name in _COMBINED_DATABASE_NAMES])
+    session = first_file([root / name for name in _SESSION_DATABASE_NAMES]) or combined
 
     message_candidates: list[Path] = []
-    for pattern_root, pattern in (
-        (root / "message", "message_*.db"),
-        (root, "message_*.db"),
-        (root, "MSG*.db"),
-        (root, "msg*.db"),
-    ):
+    for directory, pattern in _MESSAGE_DATABASE_PATTERNS:
         try:
-            message_candidates.extend(sorted(pattern_root.glob(pattern)))
+            message_candidates.extend(sorted((root / directory).glob(pattern)))
         except OSError:
             continue
     message = first_file(message_candidates) or combined
@@ -441,9 +416,9 @@ def scan_account_databases_from_path(db_storage_path: str) -> dict:
 
     logger = get_logger(__name__)
     storage_path = Path(str(db_storage_path or "").strip())
-    logger.info("[decrypt.scan] start db_storage_path=%s", str(storage_path))
+    logger.info("[decrypt.scan] start")
     if not storage_path.exists():
-        logger.warning("[decrypt.scan] path_not_exists db_storage_path=%s", str(storage_path))
+        logger.warning("[decrypt.scan] path_not_exists")
         return {
             "status": "error",
             "message": f"指定的数据库路径不存在: {db_storage_path}",
@@ -453,10 +428,7 @@ def scan_account_databases_from_path(db_storage_path: str) -> dict:
         }
 
     db_roots = _resolve_db_storage_roots(storage_path)
-    logger.info(
-        "[decrypt.scan] resolved_roots %s",
-        json.dumps([str(x) for x in db_roots], ensure_ascii=False),
-    )
+    logger.info("[decrypt.scan] resolved_roots count=%d", len(db_roots))
     if not db_roots:
         return {
             "status": "error",
@@ -508,29 +480,7 @@ def scan_account_databases_from_path(db_storage_path: str) -> dict:
                 }
             )
 
-    logger.info(
-        "[decrypt.scan] databases_found %s",
-        json.dumps(
-            {
-                "account": account_name,
-                "db_storage_path": str(db_root),
-                "wxid_dir": str(db_root.parent),
-                "count": len(databases),
-                "files": [
-                    {
-                        "name": str(item.get("name") or ""),
-                        "relative": str(Path(str(item.get("path") or "")).relative_to(db_root))
-                        if str(item.get("path") or "").startswith(str(db_root))
-                        else str(item.get("path") or ""),
-                    }
-                    for item in databases[:80]
-                ],
-                "truncated": max(0, len(databases) - 80),
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-        ),
-    )
+    logger.info("[decrypt.scan] databases_found count=%d", len(databases))
 
     if not databases:
         return {
@@ -588,6 +538,7 @@ class WeChatDatabaseDecryptor:
         if len(self.key_bytes) != KEY_SIZE:
             raise ValueError("密钥必须是64位十六进制字符串，不允许空白字符")
         self.last_result: dict = {}
+        self.authenticated_header_tag: bytes | None = None
     
     def decrypt_database(self, db_path: str, output_path: str) -> bool:
         """解密微信4.x版本数据库
@@ -634,6 +585,7 @@ class WeChatDatabaseDecryptor:
             "error": "",
         }
         self.last_result = result
+        self.authenticated_header_tag = None
         working_output: Path | None = None
 
         def _write_output(data: bytes) -> None:
@@ -703,38 +655,12 @@ class WeChatDatabaseDecryptor:
                 if any(Path(str(output_path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
                     raise ValueError("输出数据库正在使用或遗留日志文件，请关闭读取连接后重试")
                 os.replace(output_file, output_path)
-            payload = {
-                "key_authenticated": result["key_authenticated"],
-                "wal": result["wal"],
-                "index_repair": result["index_repair"],
-                "db_name": result["db_name"],
-                "db_path": result["db_path"],
-                "output_path": result["output_path"],
-                "success": result["success"],
-                "copied_as_sqlite": result["copied_as_sqlite"],
-                "input_size": result["input_size"],
-                "output_size": result["output_size"],
-                "total_pages": result["total_pages"],
-                "successful_pages": result["successful_pages"],
-                "failed_pages": result["failed_pages"],
-                "failure_reasons": result["failure_reasons"],
-                "failed_page_samples": result["failed_page_samples"],
-                "hmac_warning_pages": result["hmac_warning_pages"],
-                "hmac_warning_samples": result["hmac_warning_samples"],
-                "hmac_debug_samples": result["hmac_debug_samples"],
-                "aes_debug_samples": result["aes_debug_samples"],
-                "source_snapshot_before": result["source_snapshot_before"],
-                "source_snapshot_after": result["source_snapshot_after"],
-                "source_changed_during_read": result["source_changed_during_read"],
-                "read_ms": result["read_ms"],
-                "key_mode": result["key_mode"],
-                "input_layout": result["input_layout"],
-                "expected_output_size": result["expected_output_size"],
-                "output_header_debug": result["output_header_debug"],
-                "diagnostic_status": result["diagnostic_status"],
-                "diagnostics": result["diagnostics"],
-                "error": result["error"],
-            }
+            # Detailed paths, page samples and original errors belong to the local result only.
+            payload = {field: result[field] for field in (
+                "success", "diagnostic_status", "key_authenticated", "copied_as_sqlite",
+                "input_size", "output_size", "expected_output_size", "total_pages", "successful_pages",
+                "failed_pages", "hmac_warning_pages", "source_changed_during_read", "read_ms",
+            )}
             log_fn = logger.info
             if (
                 (not result["success"])
@@ -747,7 +673,7 @@ class WeChatDatabaseDecryptor:
             self.last_result = result
             return bool(result["success"])
 
-        logger.info(f"开始解密数据库: {db_path}")
+        logger.info("开始解密数据库")
         
         try:
             for suffix in ("", "-wal", "-shm", "-journal"):
@@ -763,15 +689,8 @@ class WeChatDatabaseDecryptor:
                 if snapshot.get("stat_error"):
                     raise OSError(f"源数据库快照状态读取失败: {snapshot['stat_error']}")
             logger.info(
-                "[decrypt.pipeline] source_snapshot_before %s",
-                json.dumps(
-                    {
-                        "db_name": result["db_name"],
-                        "snapshot": source_snapshot_before,
-                    },
-                    ensure_ascii=False,
-                    sort_keys=True,
-                ),
+                "[decrypt.pipeline] source_snapshot_before exists=%s size=%s",
+                source_snapshot_before["exists"], source_snapshot_before.get("size"),
             )
 
             read_t0 = time.perf_counter()
@@ -809,17 +728,8 @@ class WeChatDatabaseDecryptor:
             )
             result["source_changed_during_read"] = source_changed
             logger.info(
-                "[decrypt.pipeline] source_snapshot_after %s",
-                json.dumps(
-                    {
-                        "db_name": result["db_name"],
-                        "snapshot": source_snapshot_after,
-                        "read_ms": result["read_ms"],
-                        "source_changed_during_read": source_changed,
-                    },
-                    ensure_ascii=False,
-                    sort_keys=True,
-                ),
+                "[decrypt.pipeline] source_snapshot_after size=%s read_ms=%s source_changed=%s",
+                source_snapshot_after.get("size"), result["read_ms"], source_changed,
             )
             if source_changed:
                 logger.warning(
@@ -864,7 +774,7 @@ class WeChatDatabaseDecryptor:
 
             # 检查是否已经是解密的数据库
             if encrypted_data.startswith(SQLITE_HEADER):
-                logger.info(f"文件已是SQLite格式，直接复制: {db_path}")
+                logger.info("文件已是SQLite格式，直接复制")
                 plain_page_size = int.from_bytes(encrypted_data[16:18], 'big')
                 if plain_page_size == 1:
                     plain_page_size = 65536
@@ -888,27 +798,13 @@ class WeChatDatabaseDecryptor:
                 _append_failed_page(1, "hmac")
                 result["total_pages"] = int(len(encrypted_data) // PAGE_SIZE)
                 result["failed_pages"] = 1
-                logger.warning("Page 1 HMAC verification failed; key does not match database: %s", db_path)
+                logger.warning("Page 1 HMAC verification failed; key does not match database")
                 return _finalize(False, "key_mismatch")
 
             enc_key, mac_key, key_mode = resolved_key_material
             result["key_mode"] = key_mode
             result["key_authenticated"] = True
-            logger.info("Page 1 HMAC verification passed: mode=%s path=%s", key_mode, db_path)
-            logger.info(
-                "[decrypt.pipeline] key_material_resolved %s",
-                json.dumps(
-                    {
-                        "db_name": result["db_name"],
-                        "key_mode": key_mode,
-                        "salt_sha256": _hash_prefix(page1[:SALT_SIZE], length=24),
-                        "page1_stored_hmac_prefix": _hex_prefix(page1[PAGE_SIZE - HMAC_SIZE : PAGE_SIZE], length=16),
-                        "page1_expected_hmac_prefix": _hex_prefix(_compute_page_hmac(mac_key, page1, 1), length=16),
-                    },
-                    ensure_ascii=False,
-                    sort_keys=True,
-                ),
-            )
+            logger.info("[decrypt.pipeline] key_material_resolved verification=passed mode=%s", key_mode)
 
             # Authenticate every source page before applying WAL frames; no damaged
             # source page is silently hidden by a later WAL replacement.
@@ -951,7 +847,12 @@ class WeChatDatabaseDecryptor:
             logger.info(f"解密文件大小: {len(decrypted_data)} bytes")
             if len(decrypted_data) != result["expected_output_size"]:
                 raise ValueError("解密输出大小与完整数据库页数不匹配")
-            return _finalize(True)
+            # Bind the worker's receipt to the authenticated base page, not a WAL replacement or a later read.
+            tag = hmac.digest(self.key_bytes, page1, "sha256")
+            if not _finalize(True):
+                return False
+            self.authenticated_header_tag = tag
+            return True
 
         except Exception as e:
             logger.exception("解密失败: %s, 错误: %s", db_path, e)
@@ -1115,8 +1016,8 @@ def decrypt_wechat_databases(db_storage_path: str = None, key: str = None) -> di
                     ),
                     encoding="utf-8",
                 )
-            except Exception:
-                pass
+            except OSError as exc:
+                logger.warning("Failed to write _source.json for account=%s: %s", account_name, exc)
 
             account_success = 0
             account_processed = []

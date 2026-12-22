@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref, watchEffect } from 'vue'
+import { computed, nextTick, onMounted, ref, watchEffect } from 'vue'
 import ChatInsightsPanel from '../../components/chat/ChatInsightsPanel.vue'
 import MessageItem from '../../components/chat/MessageItem.vue'
 import { useChatInsights } from '../../composables/chat/useChatInsights'
@@ -10,7 +10,6 @@ const groupContact = { username: 'group@chatroom', name: '合成样本 · 周五
 const dark = ref(false), open = ref(true), account = ref('synthetic'), contact = ref(privateContact)
 const located = ref(''), postCount = ref(0), memberReads = ref(0), settingsReads = ref(0), changed = ref(false), longLabels = ref(false)
 const choice = { profile_id: 'synthetic', model_id: 'synthetic', reasoning_effort: null }
-const profiles = [{ id: 'synthetic', name: '隔离测试配置', model: 'synthetic', model_metadata: { name: '合成测试模型' } }]
 const text = '明天我带早餐过来，你想吃什么？', replyText = '好呀，来一份豆浆和包子，谢谢你！'
 const fingerprint = ref(''), replyFingerprint = ref('')
 onMounted(async () => {
@@ -24,10 +23,10 @@ function savedTask(id, target, member = '', older = false) {
   const group = Boolean(target.isGroup), wholeGroup = group && !member
   const subject = wholeGroup ? '群整体' : member ? `成员 ${member}` : '小林'
   return {
-    id, account: 'synthetic', username: target.username, member_username: member, engine: 'laya', start, end,
+    id, account: 'synthetic', username: target.username, member_username: member, start, end,
     analysis_scope: member ? 'member' : 'conversation', read_scope: member ? 'member' : 'conversation',
-    selected_model: null, model: { provider: 'local', model: 'laya-multilingual', device: 'cpu', revision: 'synthetic-revision' },
-    status: 'completed', stage: '本地统计画像完成', created: end - (older ? 3600 : 60), data_source: 'snapshot', context_budget: null,
+    selected_model: choice, model: { provider: 'synthetic', model: 'synthetic' },
+    status: 'completed', stage: '分析完成', created: end - (older ? 3600 : 60), data_source: 'snapshot', context_budget: null,
     progress: { read: member ? 135 : 240, analyzed: member ? 120 : 200, batches: member ? 120 : 200 }, coverage: { total: member ? 135 : 240, text: member ? 120 : 200, skipped: member ? 15 : 40, target_text: wholeGroup ? 200 : 120, participants: member ? 1 : group ? 6 : 2 },
     portrait: {
       summary: evidence(wholeGroup ? '合成群整体摘要：围绕周五活动分工交流，成员会补充具体安排，也会互相确认进展。不同成员的意见仍有差异。' : `合成${subject}摘要：表达直接，习惯用具体行动关心对方，讨论安排时会主动确认细节。结论仅依据所选时段的合成聊天。`),
@@ -44,28 +43,26 @@ function savedTask(id, target, member = '', older = false) {
 }
 const history = ref([savedTask('saved-private', privateContact), savedTask('saved-private-older', privateContact, '', true), savedTask('saved-group', groupContact), savedTask('saved-member-a', groupContact, 'a'), savedTask('saved-member-b', groupContact, 'b')])
 let event
-let modelStatus = { id: 'laya', name: 'Laya', revision: 'synthetic-revision', license: 'Apache-2.0', total_bytes: 681000000, downloaded_bytes: 681000000, state: 'ready', path: 'synthetic-local-model', device: 'cpu', context_window: 1024, error: null }
+let ready = true
 const api = { events: (_, callback) => { event = callback; return () => { event = null } }, request: async (path, options) => {
-  if (path === '/settings') { settingsReads.value++; return { profiles, selected_model: choice } }
-  if (path === '/selected-model') return options.body
-  if (path === '/insights/local-model/download') { modelStatus = { ...modelStatus, state: 'downloading', error: null }; return modelStatus }
-  if (path === '/insights/local-model/pause') { modelStatus = { ...modelStatus, state: 'paused' }; return modelStatus }
-  if (path === '/insights/local-model/import') { modelStatus = { ...modelStatus, state: 'ready', downloaded_bytes: 681000000, path: options.body.path, error: null }; return modelStatus }
-  if (path === '/insights/local-model') return modelStatus
+  if (path === '/settings') {
+    settingsReads.value++
+    return { routing: { effective: ready ? { portrait: choice, recognition: choice } : {},
+      errors: ready ? {} : { portrait: '请在 AI 服务选择画像模型' } } }
+  }
+  if (path === '/permissions') return { ...options.query, targets: [{ profile_id: 'synthetic', recipient: 'synthetic', granted: true }] }
   if (path === '/insights/members') { memberReads.value++; return [{ username: 'a', displayName: '同名成员' }, { username: 'b', displayName: '同名成员' }] }
   if (path === '/insights/tasks' && options?.method === 'POST') {
     postCount.value++
     const task = { ...savedTask(`new-${postCount.value}`, contact.value, options.body.member_username), ...options.body, created: Date.now() / 1000, status: 'running', portrait: null, stage: '分析合成批次', progress: { read: 240, analyzed: 0, batches: 0 } }
-    if (options.body.engine === 'api') {
-      task.model = { provider: 'synthetic', model: options.body.selected_model.model_id }
-      task.context_budget = { window: 258000, compression_at: 232200, compressions: 0, source: 'user_assumed', measurement: 'utf8_upper_bound' }
-    }
+    task.model = { provider: 'synthetic', model: options.body.selected_model.model_id }
+    task.context_budget = { window: 258000, compression_at: 232200, compressions: 0, source: 'user_assumed', measurement: 'utf8_upper_bound' }
     history.value.unshift(task)
     return task
   }
   if (path === '/insights/tasks' || path === '/insights/tasks/history') {
     const query = options.query, model = query.selected_model ? JSON.parse(query.selected_model) : null
-    const rows = history.value.filter(t => t.account === query.account && t.username === query.username && t.member_username === query.member_username && t.engine === query.engine
+    const rows = history.value.filter(t => t.account === query.account && t.username === query.username && t.member_username === query.member_username
       && (!model || ['profile_id', 'model_id', 'reasoning_effort', 'thinking_mode', 'thinking_budget'].every(key => (t.selected_model?.[key] ?? null) === (model[key] ?? null))))
     if (options.method === 'DELETE') {
       const removed = rows.filter(t => !t.history_hidden && !['queued', 'running'].includes(t.status))
@@ -89,8 +86,7 @@ const api = { events: (_, callback) => { event = callback; return () => { event 
   if (path.endsWith('/cancel')) { task.status = 'cancelled'; task.stage = '已取消'; event?.({ kind: 'insight', body: { task_id: id } }) }
   return task
 } }
-const state = useChatInsights({ account, contact, open, api, shared: reactive({}) })
-state.engine.value = 'laya'
+const state = useChatInsights({ account, contact, open, api })
 const labels = computed(() => longLabels.value ? Object.fromEntries(Object.entries(state.labels.value).map(([key, value]) => [key, { ...value, emotion: '积极友善并表达对后续安排的期待', intent: '回应具体问题并主动确认下一步的详细安排' }])) : state.labels.value)
 const messageState = { insightLabels: labels, privacyMode: false, onMessageAvatarMouseEnter: () => {}, onMessageAvatarMouseLeave: () => {}, openMediaContextMenu: () => {}, contactProfileCardOpen: false, contactProfileCardMessageId: '', highlightServerIdStr: '', highlightMessageId: '', isMentionContactProfileCardForMessage: () => false }
 const message = computed(() => ({ id: 'synthetic:message:1', sender: '林', isSent: false, serverIdStr: '123', createTime: start + 10, fullTime: '合成消息', renderType: 'text', content: changed.value ? '原消息已编辑，旧标签应隐藏。' : text }))
@@ -105,13 +101,12 @@ const toggleUnknown = () => {
 const toggleFailure = () => {
   const task = state.activeTask.value
   task.status = task.status === 'failed' ? 'completed' : 'failed'
-  task.stage = task.status === 'failed' ? '合成失败：保留已完成结果' : '本地统计画像完成'
+  task.stage = task.status === 'failed' ? '合成失败：保留已完成结果' : '分析完成'
   task.error = task.status === 'failed' ? { code: 'SYNTHETIC_FAILURE', message: '合成校验失败，未重试也未替换已保存结果。', diagnostic_id: 'synthetic-diag-001' } : null
 }
 const toggleModelReady = async () => {
-  const missing = modelStatus.state === 'ready'
-  modelStatus = { ...modelStatus, state: missing ? 'missing' : 'ready', downloaded_bytes: missing ? 0 : 681000000 }
-  await state.loadLocalModel()
+  ready = !ready
+  await state.loadProfiles()
 }
 const locateSource = async source => {
   open.value = false

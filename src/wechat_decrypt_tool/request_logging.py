@@ -21,7 +21,7 @@ _CONTENT_LOG_KEYS = {
     "fileb64",
     "protectedcontentbase64",
 }
-_SECRET_LOG_KEYS = {
+_SENSITIVE_LOG_KEYS = {
     "apikey",
     "aeskey",
     "auth",
@@ -45,6 +45,12 @@ _SECRET_LOG_KEYS = {
     "setcookie",
     "token",
     "xorkey",
+    # Sender facets repeat the main search term under message_q.
+    "q", "messageq", "senderq", "query", "keyword", "keywords", "searchticket",
+    "account", "wxid", "username", "sender", "senderusername", "nickname", "ticket", "anchorid", "messageid",
+    "pinserverid", "pingeneration", "cursor", "snapshotversion", "postid",
+    "dbstoragepath", "wxiddir", "wechatinstallpath", "datarootpath", "initialdir", "sourcepath",
+    "question", "prompt", "content", "text", "condition",
 }
 _URL_QUERY_LOG_KEYS = {
     "remoteurl",
@@ -68,7 +74,7 @@ def _redacted_content_marker(value: Any) -> str:
 def _is_sensitive_log_key(key: Any) -> bool:
     normalized = _normalized_log_key(key)
     return bool(
-        normalized in _SECRET_LOG_KEYS
+        normalized in _SENSITIVE_LOG_KEYS
         or normalized.endswith("password")
         or normalized.endswith("secret")
         or normalized.endswith("token")
@@ -98,8 +104,12 @@ def redact_sensitive_log_data(value: Any, *, _depth: int = 0) -> Any:
 
 
 def redact_sensitive_query_text(value: Any) -> str:
-    """Redact sensitive query values without decoding or rewriting unrelated values."""
+    """Redact chat route identifiers and sensitive query values, leaving other parameters intact."""
     text = str(value or "")
+    if "/chat/" in text:
+        # The drawer and the page itself both put the conversation in a path segment.
+        text = re.sub(r"/chat/sessions/[^/?#\s]+(?=/detail-(?:fast|extra)\b)", "/chat/sessions/<redacted>", text)
+        text = re.sub(r"(?<!/api)/chat/[^/?#\s]+(?=/?(?:[?#\s]|$))", "/chat/<redacted>", text)
     if "?" not in text:
         return text
 
@@ -112,10 +122,7 @@ def redact_sensitive_query_text(value: Any) -> str:
         except Exception:
             decoded_key = raw_key
         normalized_key = _normalized_log_key(decoded_key)
-        if separator and (
-            _is_sensitive_log_key(decoded_key) or normalized_key in _URL_QUERY_LOG_KEYS
-            or normalized_key in {'q', 'query', 'keyword', 'keywords', 'question', 'prompt', 'content', 'text', 'condition'}
-        ):
+        if separator and (_is_sensitive_log_key(decoded_key) or normalized_key in _URL_QUERY_LOG_KEYS):
             redacted_parts.append(f"{raw_key}=<redacted>")
         else:
             redacted_parts.append(part)
@@ -270,25 +277,29 @@ def _extract_response_detail_from_body(response: Response, body: bytes) -> str:
 
 
 async def log_server_errors_middleware(logger, request: Request, call_next):
+    from .server_lifecycle import track_in_flight_request
+
     method = str(request.method or "").upper() or "GET"
     path = str(request.url.path or "").strip() or "/"
-    if path.startswith('/api/ai/') or request.headers.get('X-WCDA-AI-Trace'):
-        from .ai.diagnostics_http import diagnostic_request
-        return await diagnostic_request(request, call_next)
+    safe_path = redact_sensitive_query_text(path)
+    with track_in_flight_request(method, safe_path):
+        if path.startswith('/api/ai/') or request.headers.get('X-WCDA-AI-Trace'):
+            from .ai.diagnostics_http import diagnostic_request
+            return await diagnostic_request(request, call_next)
 
-    try:
-        response = await call_next(request)
-    except Exception as exc:
-        logger.exception("[server-exception] method=%s path=%s error=%s", method, path, exc)
-        raise
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            logger.exception("[server-exception] method=%s path=%s error=%s", method, safe_path, exc)
+            raise
 
-    status = int(getattr(response, "status_code", 0) or 0)
-    if status >= 500:
-        response, body = await _buffer_response_body(response)
-        detail = _extract_response_detail_from_body(response, body) or _extract_response_detail(response)
-        if detail:
-            logger.error("[server-5xx] status=%s method=%s path=%s detail=%s", status, method, path, detail)
-        else:
-            logger.error("[server-5xx] status=%s method=%s path=%s", status, method, path)
+        status = int(getattr(response, "status_code", 0) or 0)
+        if status >= 500:
+            response, body = await _buffer_response_body(response)
+            detail = _extract_response_detail_from_body(response, body) or _extract_response_detail(response)
+            if detail:
+                logger.error("[server-5xx] status=%s method=%s path=%s detail=%s", status, method, safe_path, detail)
+            else:
+                logger.error("[server-5xx] status=%s method=%s path=%s", status, method, safe_path)
 
-    return response
+        return response

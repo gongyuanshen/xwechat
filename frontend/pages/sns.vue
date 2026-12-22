@@ -1,19 +1,22 @@
 <template>
-  <div class="sns-page theme-scope theme-page h-screen flex overflow-hidden" style="background-color: var(--app-shell-bg)">
+  <div class="sns-page sns-workspace theme-scope theme-page h-screen flex overflow-hidden">
+    <SnsInteractions v-if="interactionsOpen" :account="selectedAccount" :version="error ? '' : displayedSnsVersion"
+      :privacy-mode="privacyMode" :restore="pendingInteractionRestore"
+      @close="closeInteractionsDialog" @locate="openInteractionPost" @restored="onInteractionsRestored" />
     <!-- 左侧朋友圈联系人 -->
-    <div class="w-[280px] flex flex-col min-h-0 border-r border-gray-200 bg-[#EDEDED]" style="background-color: var(--app-shell-bg)">
+    <div class="island island-list sns-side-island w-[280px] flex flex-col min-h-0 shrink-0">
       <div class="p-3">
         <div class="flex items-center justify-between gap-2">
-          <div class="text-sm font-semibold text-gray-700">朋友圈联系人</div>
+          <div class="text-sm font-semibold text-[var(--txt-1)]">朋友圈联系人</div>
           <div class="flex items-center gap-2">
-            <div class="text-xs text-gray-500">{{ visibleSnsUsers.length }}</div>
+            <div class="text-xs text-[var(--txt-3)] tabular-nums">{{ visibleSnsUsers.length }}</div>
             <button
                 type="button"
-                class="rounded border border-gray-200 bg-white px-2 py-1 text-xs text-gray-600 transition-colors hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
+                class="sns-key-btn key-glass key-glass-btn rounded-full px-2.5 py-1 text-xs disabled:cursor-not-allowed disabled:opacity-50"
                 :disabled="!selectedAccount || isRefreshing || isLoading || isSnsSyncing"
                 @click="refreshSnsData"
             >
-              {{ isRefreshing || isSnsSyncing ? '刷新中…' : '刷新' }}
+              <span>{{ isRefreshing || isSnsSyncing ? '刷新中…' : '刷新' }}</span>
             </button>
           </div>
         </div>
@@ -22,39 +25,152 @@
             v-model="snsUserQuery"
             type="text"
             placeholder="搜索"
-            class="mt-2 w-full px-3 py-2 rounded-md border border-gray-200 bg-white text-sm outline-none focus:ring-2 focus:ring-[#576b95]/30 focus:border-[#576b95]"
+            class="sns-track-input frosted-track mt-2 w-full px-3.5 py-2 rounded-full text-sm outline-none"
         />
 
-        <div class="mt-3">
+        <div class="mt-3 grid grid-cols-2 gap-2">
           <button
               type="button"
-              class="w-full px-3 py-2.5 rounded-md text-sm border border-gray-200 bg-white hover:bg-gray-50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+              class="sns-key-btn key-glass key-glass-btn rounded-[14px] py-2.5 text-sm disabled:opacity-50"
+              :disabled="!isSnsPageMounted || !selectedAccount || desktopSuspended"
+              aria-haspopup="dialog" @click="openInteractionsDialog"
+          >
+            <span>与我有关</span>
+          </button>
+          <button
+              type="button"
+              class="sns-key-btn key-glass key-glass-btn w-full px-3 py-2.5 rounded-[14px] text-sm disabled:opacity-50 disabled:cursor-not-allowed"
               :disabled="!isSnsPageMounted || !selectedAccount"
               @click="openExportModal"
           >
-            导出朋友圈
+            <span>导出朋友圈</span>
           </button>
         </div>
       </div>
 
-      <div ref="snsUserScrollEl" class="flex-1 overflow-auto min-h-0 bg-white" @scroll="onSnsUserScroll">
+      <div v-if="selectedAccount" class="sns-side-section shrink-0">
+        <button type="button" class="w-full flex justify-between px-3 py-2 text-sm text-[var(--txt-1)]"
+          :aria-expanded="calendarOpen" @click="calendarOpen = !calendarOpen">
+          <span>动态日历</span><span aria-hidden="true">{{ calendarOpen ? '−' : '+' }}</span>
+        </button>
+        <SnsCalendar v-if="calendarOpen && !error && displayedSnsVersion"
+          class="max-h-[43vh] overflow-auto px-3 pb-2" :class="{ 'privacy-blur': privacyMode }"
+          :account="selectedAccount" :version="displayedSnsVersion" :author="selectedSnsUser"
+          :filters="activeTimelineFilters" :month="calendarMonth" :selected="calendarDay"
+          @month="calendarMonth = $event" @select="selectCalendarDay" />
+      </div>
+      <div v-if="selectedAccount" class="sns-side-section sns-side-section--last shrink-0" data-sns-retention-panel>
+        <button
+          type="button"
+          class="w-full flex items-center justify-between gap-2 px-3 py-2 text-sm text-[var(--txt-1)]"
+          :aria-expanded="retentionPanelOpen"
+          data-sns-retention-settings-toggle
+          @click="retentionPanelOpen = !retentionPanelOpen"
+        >
+          <span class="flex items-center gap-2 min-w-0">
+            <span>设置 · 本地留存</span>
+            <span
+              v-if="retentionError"
+              class="sns-status-badge sns-status-badge--danger"
+            >异常</span>
+            <span
+              v-else
+              class="sns-status-badge"
+              :class="retentionStatus.enabled ? 'sns-status-badge--warn' : 'sns-status-badge--muted'"
+            >{{ retentionStatus.enabled ? '已开启' : '已关闭' }}</span>
+          </span>
+          <span aria-hidden="true">{{ retentionPanelOpen ? '−' : '+' }}</span>
+        </button>
+        <div v-if="retentionPanelOpen" class="px-3 pb-3 space-y-2 text-xs text-[var(--txt-2)]">
+          <label class="flex items-start justify-between gap-2 cursor-pointer select-none">
+            <span class="min-w-0">
+              <span class="block font-medium text-[var(--txt-1)]">本地只读留存</span>
+              <span class="block text-[11px] leading-4 text-[var(--txt-2)]">
+                默认关闭；仅跨快照只读留存动态至独立本地库，绝不修改 sns.db。
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              class="sns-accent-check mt-0.5 h-4 w-4 shrink-0"
+              aria-label="本地只读留存"
+              data-sns-retention-switch
+              :checked="retentionStatus.enabled"
+              :disabled="!isSnsPageMounted || !selectedAccount || desktopSuspended || retentionBusy"
+              @change="onToggleSnsRetention($event)"
+            />
+          </label>
+
+          <div v-if="retentionError" role="alert" data-sns-retention-error class="sns-semantic-box sns-semantic-box--danger px-2.5 py-1.5 text-[11px] space-y-1">
+            <p>{{ retentionError }}</p>
+            <button
+              type="button"
+              class="font-medium underline"
+              :disabled="retentionBusy || desktopSuspended"
+              @click="loadRetentionStatus()"
+            >重试读取</button>
+          </div>
+
+          <div v-else class="frosted-track rounded-[12px] px-2.5 py-1.5 text-[11px] leading-4 space-y-0.5" data-sns-retention-status>
+            <div v-if="retentionStatus.enabled" :class="{ 'privacy-blur': privacyMode }">
+              已留存 {{ retentionStatus.retainedCount }} 条 · 当前快照已消失 {{ retentionStatus.disappearedCount }} 条
+            </div>
+            <div v-else>
+              未开启（仅显示当前快照）
+              <span v-if="retentionStatus.retainedCount > 0" :class="{ 'privacy-blur': privacyMode }">
+                · 本地已有 {{ retentionStatus.retainedCount }} 条留存
+              </span>
+            </div>
+          </div>
+
+          <div v-if="confirmClearRetention" data-sns-retention-clear-confirm class="sns-semantic-box sns-semantic-box--warn p-2.5 space-y-2 text-[11px]">
+            <p>确定清除当前账号的全部本地留存动态？不会修改或影响微信原始数据及 sns.db。</p>
+            <div class="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                class="sns-key-btn key-glass key-glass-btn rounded-full px-2.5 py-1"
+                :disabled="retentionBusy"
+                @click="confirmClearRetention = false"
+              ><span>取消</span></button>
+              <button
+                type="button"
+                data-sns-retention-clear-confirm-btn
+                class="sns-danger-btn rounded-full px-2.5 py-1 disabled:opacity-50"
+                :disabled="retentionBusy || desktopSuspended"
+                @click="confirmClearSnsRetention"
+              >{{ retentionBusy ? '清除中…' : '确认清除' }}</button>
+            </div>
+          </div>
+
+          <button
+            v-else
+            type="button"
+            data-sns-retention-clear-btn
+            class="sns-key-btn key-glass key-glass-btn w-full rounded-full px-2.5 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-50"
+            :disabled="!isSnsPageMounted || !selectedAccount || desktopSuspended || retentionBusy || (!retentionStatus.retainedCount && !retentionError)"
+            @click="confirmClearRetention = true"
+          >
+            <span>清除本地留存</span>
+          </button>
+        </div>
+      </div>
+      <div ref="snsUserScrollEl" class="sns-user-list flex-1 overflow-auto min-h-0 px-2 py-2" @scroll.passive="onSnsUserScroll">
         <div
-            class="px-3 py-2 text-sm cursor-pointer flex items-center gap-2 border-b border-gray-100 hover:bg-gray-50"
-            :class="selectedSnsUser ? 'text-gray-700' : 'bg-gray-50 text-gray-900 font-medium'"
+            class="sns-user-row px-3 py-2 text-sm cursor-pointer flex items-center gap-2"
+            :class="selectedSnsUser ? 'text-[var(--txt-1)]' : 'key-glass key-glass-accent sns-user-row--active font-medium'"
             @click="selectSnsUser('')"
         >
-          <div class="w-8 h-8 rounded-md bg-gray-200 flex items-center justify-center text-xs text-gray-500 flex-shrink-0">全</div>
+          <div class="sns-avatar sns-avatar--all w-8 h-8 flex items-center justify-center text-xs flex-shrink-0">全</div>
           <div class="flex-1 min-w-0 truncate">全部</div>
         </div>
 
         <div
             v-for="u in renderedSnsUsers"
             :key="u.username"
-            class="px-3 py-2 text-sm cursor-pointer flex items-center gap-2 border-b border-gray-100 hover:bg-gray-50"
-            :class="selectedSnsUser === u.username ? 'bg-gray-50 text-gray-900 font-medium' : 'text-gray-700'"
+            class="sns-user-row px-3 py-2 text-sm cursor-pointer flex items-center gap-2"
+            :class="selectedSnsUser === u.username ? 'key-glass key-glass-accent sns-user-row--active font-medium' : 'text-[var(--txt-1)]'"
             @click="selectSnsUser(u.username)"
         >
-          <div class="w-8 h-8 rounded-md overflow-hidden bg-gray-300 flex-shrink-0" :class="{ 'privacy-blur': privacyMode }">
+          <div class="sns-avatar w-8 h-8 overflow-hidden flex-shrink-0" :class="{ 'privacy-blur': privacyMode }">
             <img
                 v-if="postAvatarUrl(u.username) && !hasSnsAvatarError(u.username)"
                 v-chat-lazy-src="postAvatarUrl(u.username)"
@@ -68,7 +184,7 @@
             <div
                 v-else
                 class="w-full h-full flex items-center justify-center text-white text-xs font-bold"
-                style="background-color: #4B5563"
+                style="background: linear-gradient(140deg, #4f6f64, #2c4239)"
             >
               {{ (u.displayName || u.username || '友').charAt(0) }}
             </div>
@@ -76,15 +192,15 @@
 
           <div class="flex-1 min-w-0">
             <div class="truncate" :class="{ 'privacy-blur': privacyMode }">{{ u.displayName || u.username }}</div>
-            <div class="text-[11px] text-gray-400 truncate">
+            <div class="text-[11px] text-[var(--txt-3)] truncate">
               <span :class="{ 'privacy-blur': privacyMode }">{{ u.username }}</span>
               <span> · </span>
               <!-- `postCount` is computed from the decrypted sqlite snapshot (cache). The timeline API may only return
                    the visible subset (e.g. privacy setting: "only last 3 days"), so show loaded/cache for the selected user. -->
               <template v-if="selectedSnsUser === u.username">
                 <span>{{ posts.length }}</span>
-                <span v-if="u.postCount != null">/{{ u.postCount || 0 }}</span>
-                <span> 条</span>
+                <span v-if="!hasTimelineFilters && u.postCount != null">/{{ u.postCount || 0 }}</span>
+                <span>{{ hasTimelineFilters ? ' 条匹配' : ' 条' }}</span>
               </template>
               <template v-else>
                 <span>{{ u.postCount || 0 }} 条</span>
@@ -96,11 +212,11 @@
     </div>
 
     <!-- 右侧朋友圈区域 -->
-    <div class="flex-1 flex flex-col min-h-0" style="background-color: var(--app-shell-bg)">
-      <div ref="timelineScrollEl" class="flex-1 overflow-auto min-h-0 bg-white" @scroll="onScroll">
+    <div class="island island-chat sns-main-island flex-1 flex flex-col min-h-0 min-w-0">
+      <div ref="timelineScrollEl" class="flex-1 overflow-auto min-h-0" @scroll.passive="onScroll">
 	        <div class="max-w-2xl mx-auto px-4 py-4">
-            <div class="relative w-full mb-12 -mt-4 bg-white">
-              <div class="h-64 w-full bg-[#333333] relative overflow-hidden group">
+            <div class="relative w-full mb-12">
+              <div class="sns-cover h-64 w-full bg-[#333333] relative overflow-hidden group">
                 <img
                     v-if="activeCover && activeCover.media && activeCover.media.length > 0"
                     :src="getSnsMediaUrl(activeCover, activeCover.media[0], 0, activeCover.media[0].url)"
@@ -110,7 +226,7 @@
 
                 <div
                     v-if="(activeCover && Number(activeCover.createTime || 0)) || (covers && covers.length > 1)"
-                    class="absolute top-3 right-3 z-10 text-[11px] text-white bg-black/40 backdrop-blur-sm px-2 py-1 rounded pointer-events-none"
+                    class="absolute top-3 right-3 z-10 text-[11px] text-white bg-black/55 px-2 py-1 rounded pointer-events-none"
                 >
                   <span v-if="activeCover && Number(activeCover.createTime || 0)">{{ formatCoverTime(activeCover.createTime) }}</span>
                   <span v-if="covers && covers.length > 1">
@@ -143,39 +259,130 @@
                 </button>
               </div>
               <div class="absolute right-4 -bottom-6 flex items-end gap-4">
-                <div class="text-white font-bold text-xl mb-7 drop-shadow-md">
+                <div class="text-white font-bold text-xl mb-7 [text-shadow:0_1px_4px_rgba(0,0,0,0.45)]">
                   {{ selfInfo.nickname || '获取中...' }}
                 </div>
 
-                <div class="w-[72px] h-[72px] rounded-lg bg-white p-[2px] shadow-sm">
+                <div class="w-[72px] h-[72px] rounded-[16px] p-[2px] sns-self-avatar">
                   <img
                       v-if="postAvatarUrl(selfInfo.wxid) && !hasSnsAvatarError(selfInfo.wxid)"
                       :src="postAvatarUrl(selfInfo.wxid)"
-                      class="w-full h-full rounded-md object-cover bg-gray-100"
+                      class="w-full h-full rounded-[14px] object-cover"
                       :alt="selfInfo.nickname"
                       referrerpolicy="no-referrer"
                       @error="onSnsAvatarError(selfInfo.wxid)"
                   />
-                  <div v-else class="w-full h-full rounded-md bg-gray-300 flex items-center justify-center text-gray-500 text-xs">
+                  <div v-else class="sns-avatar w-full h-full rounded-[14px] flex items-center justify-center text-xs">
                     {{ (selfInfo.nickname || '我').charAt(0) }}
                   </div>
                 </div>
               </div>
             </div>
-            <ErrorNotice v-if="error" :message="error" class="my-4" />
+            <form
+              aria-label="筛选朋友圈动态"
+              class="sns-filter-bar mb-4 flex flex-wrap items-end gap-x-3 gap-y-2 pb-4"
+              @submit.prevent="applySnsTimelineFilters"
+            >
+              <label class="min-w-[10rem] flex-1 text-xs text-[var(--txt-2)]">
+                关键词
+                <input
+                  v-model.trim="timelineKeyword"
+                  type="search"
+                  class="sns-track-input frosted-track mt-1 block min-h-9 w-full rounded-full px-3.5 text-sm disabled:opacity-60"
+                  placeholder="搜索动态"
+                  :disabled="!selectedAccount"
+                />
+              </label>
+              <label class="text-xs text-[var(--txt-2)]">
+                开始日期
+                <input
+                  v-model="timelineStartDate"
+                  type="date"
+                  class="sns-track-input frosted-track mt-1 block min-h-9 rounded-full px-3 text-sm disabled:opacity-60"
+                  :disabled="!selectedAccount"
+                />
+              </label>
+              <label class="text-xs text-[var(--txt-2)]">
+                结束日期
+                <input
+                  v-model="timelineEndDate"
+                  type="date"
+                  class="sns-track-input frosted-track mt-1 block min-h-9 rounded-full px-3 text-sm disabled:opacity-60"
+                  :disabled="!selectedAccount"
+                />
+              </label>
+              <div class="flex gap-2">
+                <button
+                  type="submit"
+                  class="key-send min-h-9 rounded-full px-4 text-sm font-semibold text-white disabled:opacity-60"
+                  :disabled="!selectedAccount"
+                ><span>筛选</span></button>
+                <button
+                  type="button"
+                  class="sns-key-btn key-glass key-glass-btn min-h-9 rounded-full px-4 text-sm disabled:opacity-60"
+                  :disabled="!selectedAccount || !(hasTimelineFilters || timelineKeyword || timelineStartDate || timelineEndDate)"
+                  @click="clearSnsTimelineFilters"
+                ><span>清空</span></button>
+              </div>
+              <button v-if="calendarDay" type="button" class="text-xs font-medium text-[var(--accent)] underline"
+                @click="selectCalendarDay('')">清除单日，恢复原范围</button>
+              <p v-if="timelineFilterError" role="alert" class="sns-danger-text basis-full text-sm">{{ timelineFilterError }}</p>
+            </form>
+            <div
+              v-if="selectedAccount && (retentionStatus.enabled || retainedOnlyFilter)"
+              class="mb-3 flex flex-wrap items-center gap-2 text-xs"
+              data-sns-retention-bar
+            >
+              <button
+                type="button"
+                data-sns-retained-only-chip
+                class="sns-retained-chip inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium disabled:opacity-50"
+                :class="retainedOnlyFilter
+                  ? 'sns-retained-chip--active'
+                  : 'sns-key-btn key-glass key-glass-btn'"
+                :aria-pressed="retainedOnlyFilter ? 'true' : 'false'"
+                :disabled="!selectedAccount || desktopSuspended || isLoading"
+                @click="toggleRetainedOnlyFilter"
+              >
+                <span>仅看已消失动态</span>
+                <span
+                  v-if="retentionStatus.disappearedCount > 0"
+                  class="sns-retained-count rounded-full px-1.5 text-[11px]"
+                  :class="{ 'privacy-blur': privacyMode }"
+                >{{ retentionStatus.disappearedCount }}</span>
+              </button>
+              <span
+                v-if="retentionStatus.enabled && !retentionError"
+                class="text-[11px] text-[var(--txt-2)]"
+                :class="{ 'privacy-blur': privacyMode }"
+              >
+                本地只读留存已开启（已消失 {{ retentionStatus.disappearedCount }} 条）
+              </span>
+            </div>
+            <ErrorNotice
+              v-if="retentionError && !error"
+              :message="retentionError"
+              class="mb-3"
+              compact
+            />
+            <ErrorNotice v-if="error" :message="error" :class="{ 'privacy-blur': privacyMode }" class="my-4" />
 
             <div v-else-if="isLoading && posts.length === 0" class="flex flex-col items-center justify-center py-16">
-              <div class="w-8 h-8 border-[3px] border-gray-200 border-t-[#576b95] rounded-full animate-spin"></div>
-              <div class="mt-4 text-sm text-gray-400">正在前往朋友圈...</div>
+              <div class="sns-spinner w-8 h-8 border-[3px] rounded-full animate-spin"></div>
+              <div class="mt-4 text-sm text-[var(--txt-3)]">正在前往朋友圈...</div>
             </div>
 
-            <div v-else-if="posts.length === 0" class="text-sm text-gray-400 py-16 text-center">暂无朋友圈数据</div>
+            <div v-else-if="posts.length === 0 && !retentionError" class="text-sm text-[var(--txt-2)] py-16 text-center" role="status">
+              {{ activeTimelineFilters.retained_only ? '当前快照没有已消失的本地留存动态' : (hasTimelineFilters ? '没有符合筛选条件的动态' : '暂无朋友圈数据') }}
+            </div>
 
-            <div v-if="!error && posts.length > 0" class="text-[11px] text-gray-500 mb-2 flex flex-wrap gap-x-3 gap-y-1">
-              <span v-if="selectedSnsUserInfo">缓存统计：{{ selectedSnsUserInfo.postCount || 0 }}</span>
+            <div v-if="!error && posts.length > 0" class="text-[11px] text-[var(--txt-3)] mb-2 flex flex-wrap gap-x-3 gap-y-1">
+              <span v-if="activeTimelineFilters.post_id" role="status">已定位原动态 · 清除筛选可查看完整时间线</span>
+              <span v-else-if="hasTimelineFilters" role="status">已加载 {{ posts.length }} 条匹配动态</span>
+              <span v-else-if="selectedSnsUserInfo">缓存统计：{{ selectedSnsUserInfo.postCount || 0 }}</span>
               <span v-if="!hasMore && !isLoading">（已到末尾）</span>
             </div>
-            <div v-if="showSnsCountMismatchHint" class="text-[11px] text-amber-700 mb-3">
+            <div v-if="showSnsCountMismatchHint" class="sns-warn-text text-[11px] mb-3">
               提示：左侧“缓存统计”来自解密后的 sns.db；当前 timeline 接口只返回可见部分，所以会出现
               <span class="font-medium">{{ posts.length }}/{{ selectedSnsUserInfo?.postCount || 0 }}</span>。
             </div>
@@ -189,24 +396,31 @@
 	          <div
                 v-for="(post, postIndex) in posts"
                 :key="post.id"
-                class="bg-white rounded-sm px-4 py-4 mb-3"
+                class="sns-post bento-card rounded-[18px] px-4 py-4 mb-3"
+                :class="post.retainedOnly ? 'sns-post--retained' : ''"
                 :data-sns-post-index="postIndex"
                 :data-sns-post-id="String(post.id || post.tid || '')"
+                :data-sns-retained-only="post.retainedOnly ? 'true' : undefined"
+                :data-search-original="activeTimelineFilters.post_id === post.id && !activeTimelineFilters.interactionVersion && destination.target.value ? '' : undefined"
+                tabindex="-1"
               >
 	            <div class="flex items-start gap-3" @contextmenu.prevent="openPostContextMenu($event, post)">
-              <div class="w-9 h-9 rounded-md overflow-hidden bg-gray-300 flex-shrink-0" :class="{ 'privacy-blur': privacyMode }">
+              <div class="sns-avatar w-9 h-9 overflow-hidden flex-shrink-0" :class="{ 'privacy-blur': privacyMode }">
                 <img
                   v-if="postAvatarUrl(post.username) && !hasSnsAvatarError(post.username)"
-                  :src="postAvatarUrl(post.username)"
+                  v-chat-lazy-src="postAvatarUrl(post.username)"
                   :alt="post.displayName || post.username"
                   class="w-full h-full object-cover"
+                  loading="lazy"
+                  decoding="async"
+                  fetchpriority="low"
                   referrerpolicy="no-referrer"
                   @error="onSnsAvatarError(post.username)"
                 />
                 <div
                   v-else
                   class="w-full h-full flex items-center justify-center text-white text-xs font-bold"
-                  style="background-color: #4B5563"
+                  style="background: linear-gradient(140deg, #4f6f64, #2c4239)"
                 >
                   {{ (post.displayName || post.username || '友').charAt(0) }}
                 </div>
@@ -219,7 +433,7 @@
 
                 <div
                     v-if="post.contentDesc"
-                    class="mt-1 text-sm text-gray-900 leading-6 whitespace-pre-wrap break-words"
+                    class="mt-1 text-sm text-[var(--txt-1)] leading-6 whitespace-pre-wrap break-words"
                     :class="{ 'privacy-blur': privacyMode }"
                 >
                   <span v-for="(seg, idx) in parseTextWithEmoji(String(post.contentDesc || ''))" :key="idx">
@@ -229,23 +443,25 @@
                 </div>
 
                 <div v-if="post.type === 3" class="mt-2 w-full" :class="{ 'privacy-blur': privacyMode }">
-                  <a :href="post.contentUrl" target="_blank" class="block w-full bg-[#F7F7F7] p-2 rounded-sm no-underline hover:bg-[#EFEFEF] transition-colors">
+                  <a :href="post.contentUrl" target="_blank" class="sns-inset-card block w-full p-2 no-underline">
                     <div class="flex items-center gap-3">
                       <img
                           v-if="getArticleCardThumbSrc(post)"
-                          :src="getArticleCardThumbSrc(post)"
-                          class="w-12 h-12 object-cover flex-shrink-0 bg-white"
+                          v-chat-lazy-src="getArticleCardThumbSrc(post)"
+                          class="sns-thumb w-12 h-12 object-cover flex-shrink-0"
                           alt=""
                           loading="lazy"
+                          decoding="async"
+                          fetchpriority="low"
                           referrerpolicy="no-referrer"
                           @error="onArticleThumbError(post)"
                       />
-                      <div v-else class="w-12 h-12 flex items-center justify-center bg-gray-200 text-gray-400 flex-shrink-0 text-xs">
+                      <div v-else class="sns-thumb sns-thumb--empty w-12 h-12 flex items-center justify-center flex-shrink-0 text-xs">
                         文章
                       </div>
 
                       <div class="flex-1 min-w-0 flex items-center overflow-hidden h-12">
-                        <div class="text-[13px] text-gray-900 leading-tight line-clamp-2">{{ post.title }}</div>
+                        <div class="text-[13px] text-[var(--txt-1)] leading-tight line-clamp-2">{{ post.title }}</div>
                       </div>
                     </div>
                   </a>
@@ -253,17 +469,19 @@
 
                 <div v-else-if="post.type === 28 && post.finderFeed && Object.keys(post.finderFeed).length > 0" class="mt-2 w-full max-w-[304px]" :class="{ 'privacy-blur': privacyMode }">
                   <!-- 浏览器没有看微信视频号的环境，暂时不进行跳转 -->
-                  <div class="relative w-full overflow-hidden rounded-sm bg-[#F7F7F7]">
+                  <div class="sns-inset-card relative w-full overflow-hidden">
                     <img
                         v-if="getFinderFeedThumbSrc(post)"
-                        :src="getFinderFeedThumbSrc(post)"
+                        v-chat-lazy-src="getFinderFeedThumbSrc(post)"
                         class="block w-full aspect-square object-cover"
                         alt=""
                         loading="lazy"
+                        decoding="async"
+                        fetchpriority="low"
                         referrerpolicy="no-referrer"
                     />
-                    <div v-else class="w-full aspect-square flex items-center justify-center bg-gray-200">
-                      <span class="line-clamp-3 px-4 text-center text-[13px] leading-5 text-gray-500">{{ formatFinderFeedCardText(post) }}</span>
+                    <div v-else class="sns-thumb--empty w-full aspect-square flex items-center justify-center">
+                      <span class="line-clamp-3 px-4 text-center text-[13px] leading-5 text-[var(--txt-2)]">{{ formatFinderFeedCardText(post) }}</span>
                     </div>
                     <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
                       <div class="w-12 h-12 rounded-full bg-black/45 flex items-center justify-center">
@@ -279,44 +497,48 @@
                       :href="getMomentLinkCardUrl(post)"
                       target="_blank"
                       rel="noopener noreferrer"
-                      class="block w-full bg-[#F7F7F7] p-2 rounded-sm no-underline hover:bg-[#EFEFEF] transition-colors"
+                      class="sns-inset-card block w-full p-2 no-underline"
                   >
                     <div class="flex items-center gap-3">
                       <img
                           v-if="getExternalShareCardThumbSrc(post)"
-                          :src="getExternalShareCardThumbSrc(post)"
-                          class="w-12 h-12 object-cover flex-shrink-0 bg-white"
+                          v-chat-lazy-src="getExternalShareCardThumbSrc(post)"
+                          class="sns-thumb w-12 h-12 object-cover flex-shrink-0"
                           alt=""
                           loading="lazy"
+                          decoding="async"
+                          fetchpriority="low"
                           referrerpolicy="no-referrer"
                           @error="onExternalShareCardThumbError(post)"
                       />
-                      <div v-else class="w-12 h-12 flex items-center justify-center bg-gray-200 text-gray-400 flex-shrink-0 text-xs">
+                      <div v-else class="sns-thumb sns-thumb--empty w-12 h-12 flex items-center justify-center flex-shrink-0 text-xs">
                         {{ formatExternalSharePlaceholder(post) }}
                       </div>
 
                       <div class="flex-1 min-w-0 flex items-center overflow-hidden h-12">
-                        <div class="text-[13px] text-gray-900 leading-tight line-clamp-2">{{ formatExternalShareCardTitle(post) }}</div>
+                        <div class="text-[13px] text-[var(--txt-1)] leading-tight line-clamp-2">{{ formatExternalShareCardTitle(post) }}</div>
                       </div>
                     </div>
                   </a>
-                  <div v-else class="block w-full bg-[#F7F7F7] p-2 rounded-sm">
+                  <div v-else class="sns-inset-card block w-full p-2">
                     <div class="flex items-center gap-3">
                       <img
                           v-if="getExternalShareCardThumbSrc(post)"
-                          :src="getExternalShareCardThumbSrc(post)"
-                          class="w-12 h-12 object-cover flex-shrink-0 bg-white"
+                          v-chat-lazy-src="getExternalShareCardThumbSrc(post)"
+                          class="sns-thumb w-12 h-12 object-cover flex-shrink-0"
                           alt=""
                           loading="lazy"
+                          decoding="async"
+                          fetchpriority="low"
                           referrerpolicy="no-referrer"
                           @error="onExternalShareCardThumbError(post)"
                       />
-                      <div v-else class="w-12 h-12 flex items-center justify-center bg-gray-200 text-gray-400 flex-shrink-0 text-xs">
+                      <div v-else class="sns-thumb sns-thumb--empty w-12 h-12 flex items-center justify-center flex-shrink-0 text-xs">
                         {{ formatExternalSharePlaceholder(post) }}
                       </div>
 
                       <div class="flex-1 min-w-0 flex items-center overflow-hidden h-12">
-                        <div class="text-[13px] text-gray-900 leading-tight line-clamp-2">{{ formatExternalShareCardTitle(post) }}</div>
+                        <div class="text-[13px] text-[var(--txt-1)] leading-tight line-clamp-2">{{ formatExternalShareCardTitle(post) }}</div>
                       </div>
                     </div>
                   </div>
@@ -334,7 +556,7 @@
                       <img
                           v-if="Number(post.media[0]?.type || 0) === 6"
                           v-chat-lazy-src="getMediaThumbSrc(post, post.media[0], 0)"
-                          class="rounded-sm max-h-[360px] max-w-full object-cover"
+                          class="rounded-[12px] max-h-[360px] max-w-full object-cover"
                           alt="视频缩略图"
                           loading="lazy"
                           decoding="async"
@@ -348,7 +570,7 @@
                           ref="livePhotoHoverVideoEl"
                           :src="getLivePhotoVideoSrc(post, post.media[0], 0)"
                           :poster="getMediaThumbSrc(post, post.media[0], 0)"
-                          class="rounded-sm max-h-[360px] max-w-full object-cover pointer-events-none"
+                          class="rounded-[12px] max-h-[360px] max-w-full object-cover pointer-events-none"
                           autoplay
                           loop
                           :muted="livePhotoHoverMuted"
@@ -359,7 +581,7 @@
                       <img
                           v-else
                           v-chat-lazy-src="getMediaThumbSrc(post, post.media[0], 0)"
-                          class="rounded-sm max-h-[360px] object-cover"
+                          class="rounded-[12px] max-h-[360px] object-cover"
                           alt=""
                           loading="lazy"
                           decoding="async"
@@ -378,7 +600,7 @@
 
                       <div
                           v-if="isLivePhotoMedia(post.media[0])"
-                          class="absolute top-2 right-2 bg-black/30 backdrop-blur-sm text-white p-1 rounded-full pointer-events-none z-10 shadow-sm"
+                          class="absolute top-2 right-2 bg-black/55 text-white p-1 rounded-full pointer-events-none z-10 shadow-sm"
                       >
                         <LivePhotoIcon :size="16" class="block" />
                       </div>
@@ -403,7 +625,7 @@
 
                       <button
                         type="button"
-                        class="absolute bottom-2 right-2 z-20 flex h-7 w-7 items-center justify-center rounded-full bg-black/45 text-white opacity-0 transition group-hover:opacity-100 hover:bg-[#07c160]"
+                        class="absolute bottom-2 right-2 z-20 flex h-7 w-7 items-center justify-center rounded-full bg-black/45 text-white opacity-0 transition group-hover:opacity-100 hover:bg-[var(--accent)]"
                         title="下载"
                         aria-label="下载朋友圈媒体"
                         @click.stop="downloadSnsMedia(post, post.media[0], 0)"
@@ -415,7 +637,7 @@
                     </div>
                     <div
                         v-else
-                        class="w-[240px] h-[180px] rounded-sm bg-gray-100 border border-gray-200 flex items-center justify-center text-xs text-gray-400"
+                        class="sns-media-tile w-[240px] h-[180px] rounded-[12px] flex items-center justify-center text-xs"
                         title="图片加载失败"
                         @click.stop="onMediaClick(post, post.media[0], 0)"
                         style="cursor: pointer;"
@@ -428,7 +650,7 @@
                     <div
                         v-for="(m, idx) in post.media.slice(0, 9)"
                         :key="idx"
-                        class="w-[116px] h-[116px] rounded-[2px] overflow-hidden bg-gray-100 border border-gray-200 flex items-center justify-center cursor-pointer relative group"
+                        class="sns-media-tile w-[116px] h-[116px] rounded-[10px] overflow-hidden flex items-center justify-center cursor-pointer relative group"
                         @click.stop="onMediaClick(post, m, idx)"
                         @mouseenter="onLivePhotoEnter(post.id, idx, m)"
                         @mouseleave="onLivePhotoLeave(post.id, idx, m)"
@@ -468,7 +690,7 @@
                           @error="onMediaError(post.id, idx)"
                       />
                       <!-- 不知道微信朋友圈可不可以发多视频，先这样写吧-->
-                      <span v-else class="text-[10px] text-gray-400">图片失败</span>
+                      <span v-else class="text-[10px] text-[var(--txt-3)]">图片失败</span>
 
                       <div
                           v-if="Number(m?.type || 0) === 6"
@@ -481,7 +703,7 @@
 
                       <div
                           v-if="isLivePhotoMedia(m)"
-                          class="absolute top-1 right-1 bg-black/30 backdrop-blur-sm text-white p-0.5 rounded-full pointer-events-none z-10 shadow-sm"
+                          class="absolute top-1 right-1 bg-black/55 text-white p-0.5 rounded-full pointer-events-none z-10 shadow-sm"
                       >
                         <LivePhotoIcon :size="14" class="block" />
                       </div>
@@ -506,7 +728,7 @@
 
                       <button
                         type="button"
-                        class="absolute bottom-1.5 right-1.5 z-20 flex h-6 w-6 items-center justify-center rounded-full bg-black/45 text-white opacity-0 transition group-hover:opacity-100 hover:bg-[#07c160]"
+                        class="absolute bottom-1.5 right-1.5 z-20 flex h-6 w-6 items-center justify-center rounded-full bg-black/45 text-white opacity-0 transition group-hover:opacity-100 hover:bg-[var(--accent)]"
                         title="下载"
                         aria-label="下载朋友圈媒体"
                         @click.stop="downloadSnsMedia(post, m, idx)"
@@ -519,24 +741,29 @@
                   </div>
                 </div>
 
-                <div v-if="post.location" class="mt-2 text-xs text-[#576b95] truncate" :class="{ 'privacy-blur': privacyMode }">
+                <div v-if="post.location" class="sns-link mt-2 text-xs truncate" :class="{ 'privacy-blur': privacyMode }">
                   {{ post.location }}
                 </div>
 
-                <div class="mt-2 flex items-center justify-between">
-                  <div class="flex items-center gap-2 min-w-0">
-                    <span class="text-xs text-gray-400" :class="{ 'privacy-blur': privacyMode }">{{ formatRelativeTime(post.createTime) }}</span>
+                <div class="mt-2 flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex flex-wrap items-center gap-2 min-w-0">
+                    <span class="text-xs text-[var(--txt-3)]" :class="{ 'privacy-blur': privacyMode }">{{ formatRelativeTime(post.createTime) }}</span>
+                    <span
+                      v-if="post.retainedOnly"
+                      data-sns-retained-badge
+                      class="sns-retained-badge inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+                    >{{ post.retainedLabel || '本地留存 · 当前快照不可见' }}</span>
                     <button
                       v-if="Number(post?.type || 0) === 3 && formatMomentTypeLabel(post)"
                       type="button"
-                      class="text-xs text-[#576b95] truncate bg-transparent p-0 border-0 hover:underline"
+                      class="sns-link text-xs truncate bg-transparent p-0 border-0 hover:underline"
                       :class="{ 'privacy-blur': privacyMode }"
                       :title="formatMomentTypeLabel(post)"
                       @click.stop="onMomentTypeLabelClick(post)"
                     >{{ formatMomentTypeLabel(post) }}</button>
                     <span
                       v-else-if="formatMomentTypeLabel(post)"
-                      class="text-xs text-[#576b95] truncate"
+                      class="sns-link text-xs truncate"
                       :class="{ 'privacy-blur': privacyMode }"
                       :title="formatMomentTypeLabel(post)"
                     >{{ formatMomentTypeLabel(post) }}</span>
@@ -546,9 +773,9 @@
 	                <!-- 点赞/评论（参考 WeFlow 展示） -->
 	                <div
 	                  v-if="(post.likes && post.likes.length > 0) || (post.comments && post.comments.length > 0)"
-	                  class="mt-2 bg-gray-100 rounded-sm px-2 py-1"
+	                  class="sns-social-well frosted-track mt-2 rounded-[12px] px-2.5 py-1.5"
 	                >
-	                  <div v-if="post.likes && post.likes.length > 0" class="flex items-start gap-1 text-xs text-[#576b95] leading-5">
+	                  <div v-if="post.likes && post.likes.length > 0" class="sns-link flex items-start gap-1 text-xs leading-5">
 	                    <svg
 	                      xmlns="http://www.w3.org/2000/svg"
 	                      width="14"
@@ -568,20 +795,20 @@
 	                    </div>
 	                  </div>
 
-	                  <div v-if="post.likes && post.likes.length > 0 && post.comments && post.comments.length > 0" class="my-1 border-t border-gray-200"></div>
+	                  <div v-if="post.likes && post.likes.length > 0 && post.comments && post.comments.length > 0" class="sns-hairline-t my-1"></div>
 
 	                  <div v-if="post.comments && post.comments.length > 0" class="space-y-1">
 	                    <div v-for="(c, idx) in post.comments" :key="c?.id || idx" class="text-xs leading-5 break-words">
-	                      <span class="font-medium text-[#576b95]" :class="{ 'privacy-blur': privacyMode }">
+	                      <span class="sns-link font-medium" :class="{ 'privacy-blur': privacyMode }">
 	                        {{ cleanLikeName(c?.nickname || c?.displayName || c?.username || '') || '未知' }}
 	                      </span>
 	                      <template v-if="cleanLikeName(c?.refNickname || c?.refUsername || c?.refUserName || '')">
-	                        <span class="mx-1 text-gray-500">回复</span>
-	                        <span class="font-medium text-[#576b95]" :class="{ 'privacy-blur': privacyMode }">
+	                        <span class="mx-1 text-[var(--txt-3)]">回复</span>
+	                        <span class="sns-link font-medium" :class="{ 'privacy-blur': privacyMode }">
 	                          {{ cleanLikeName(c?.refNickname || c?.refUsername || c?.refUserName || '') }}
 	                        </span>
 	                      </template>
-	                      <span class="text-gray-900" :class="{ 'privacy-blur': privacyMode }">:
+	                      <span class="text-[var(--txt-1)]" :class="{ 'privacy-blur': privacyMode }">:
                           <span v-for="(seg, sidx) in parseTextWithEmoji(String(c?.content || '').trim())" :key="sidx">
                             <span v-if="seg.type === 'text'">{{ seg.content }}</span>
                             <img v-else :src="seg.emojiSrc" :alt="seg.content" class="inline-block w-[1.25em] h-[1.25em] align-text-bottom mx-px" />
@@ -592,20 +819,22 @@
                             v-for="(img, iidx) in getCommentImages(c)"
                             :key="commentImageKey(post, c, iidx)"
                             type="button"
-                            class="inline-flex w-10 h-10 rounded-[6px] overflow-hidden bg-gray-200 border border-gray-200 items-center justify-center align-middle cursor-pointer hover:opacity-90"
+                            class="sns-media-tile inline-flex w-10 h-10 rounded-[8px] overflow-hidden items-center justify-center align-middle cursor-pointer hover:opacity-90"
                             title="查看评论图片"
                             @click.stop="openCommentImagePreview(post, img, iidx)"
                           >
                             <img
                               v-if="!hasCommentImageError(post, c, iidx) && getCommentImageThumbSrc(post, img, iidx)"
-                              :src="getCommentImageThumbSrc(post, img, iidx)"
+                              v-chat-lazy-src="getCommentImageThumbSrc(post, img, iidx)"
                               alt="评论图片"
                               class="w-full h-full object-cover"
                               loading="lazy"
+                              decoding="async"
+                              fetchpriority="low"
                               referrerpolicy="no-referrer"
                               @error="onCommentImageError(post, c, iidx)"
                             />
-                            <span v-else class="text-[10px] text-gray-500">图片</span>
+                            <span v-else class="text-[10px] text-[var(--txt-3)]">图片</span>
                           </button>
                         </span>
 	                    </div>
@@ -616,9 +845,9 @@
           </div>
 
             <div v-if="isLoading && posts.length > 0" class="py-4 flex justify-center items-center">
-              <div class="w-5 h-5 border-2 border-gray-400 border-t-transparent rounded-full animate-spin"></div>
+              <div class="sns-spinner w-5 h-5 border-2 rounded-full animate-spin"></div>
             </div>
-            <div v-if="!hasMore && posts.length > 0" class="py-6 text-center text-xs text-gray-400">
+            <div v-if="!hasMore && posts.length > 0" class="py-6 text-center text-xs text-[var(--txt-3)]">
               —— 到底了 ——
             </div>
         </div>
@@ -628,14 +857,14 @@
     <!-- 右键菜单（复制 JSON 方便定位问题） -->
     <div
       v-if="contextMenu.visible"
-      class="fixed z-50 bg-white border border-gray-200 rounded-md shadow-lg text-sm"
+      class="sns-context-menu glass-modal-panel fixed z-50 rounded-[14px] p-1 text-sm"
       :style="{ left: contextMenu.x + 'px', top: contextMenu.y + 'px' }"
       @click.stop
     >
-      <button class="block w-full text-left px-3 py-2 hover:bg-gray-100" type="button" @click="onCopyPostTextClick">
+      <button class="sns-context-item block w-full text-left px-3 py-2 rounded-[10px]" type="button" @click="onCopyPostTextClick">
         复制文案
       </button>
-      <button class="block w-full text-left px-3 py-2 hover:bg-gray-100" type="button" @click="onCopyPostJsonClick">
+      <button class="sns-context-item block w-full text-left px-3 py-2 rounded-[10px]" type="button" @click="onCopyPostJsonClick">
         复制朋友圈 JSON
       </button>
     </div>
@@ -1045,9 +1274,46 @@
 
 	      </div>
 
+	      <button
+	        v-if="canSwitchPreviewMedia"
+	        type="button"
+	        data-testid="sns-preview-prev"
+	        class="absolute left-4 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-black/45 hover:bg-black/70 border border-white/15 text-white flex items-center justify-center transition-colors"
+	        title="上一张 (←)"
+	        aria-label="上一张"
+	        @click.stop="showPrevPreviewMedia"
+	      >
+	        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+	          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
+	        </svg>
+	      </button>
+
+	      <button
+	        v-if="canSwitchPreviewMedia"
+	        type="button"
+	        data-testid="sns-preview-next"
+	        class="absolute right-4 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-black/45 hover:bg-black/70 border border-white/15 text-white flex items-center justify-center transition-colors"
+	        title="下一张 (→)"
+	        aria-label="下一张"
+	        @click.stop="showNextPreviewMedia"
+	      >
+	        <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+	          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
+	        </svg>
+	      </button>
+
+	      <div
+	        v-if="previewCounterText"
+	        data-testid="sns-preview-counter"
+	        class="absolute top-4 left-1/2 -translate-x-1/2 rounded-full bg-black/55 border border-white/15 px-3 py-1 text-xs tabular-nums text-white/90"
+	        @click.stop
+	      >
+	        {{ previewCounterText }}
+	      </div>
+
         <div
           v-if="!previewIsVideo"
-          class="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2 rounded-full bg-black/35 border border-white/15 px-3 py-2 text-white backdrop-blur"
+          class="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2 rounded-full bg-black/65 border border-white/15 px-3 py-2 text-white"
           @click.stop
           @dblclick.stop
         >
@@ -1102,6 +1368,7 @@
 </template>
 
 <script setup>
+import { appAlert } from '~/composables/useAppDialog'
 import { storeToRefs } from 'pinia'
 import { useChatAccountsStore } from '~/stores/chatAccounts'
 import { usePrivacyStore } from '~/stores/privacy'
@@ -1110,8 +1377,17 @@ import { SNS_SETTING_USE_CACHE_KEY, readLocalBoolSetting } from '~/lib/desktop-s
 import { reportServerErrorFromError, reportServerErrorFromResponse } from '~/lib/server-error-logging'
 import { selectSnsImageSource } from '~/lib/sns-media-source'
 import { formatBytes } from '~/lib/format-bytes'
+import SnsCalendar from '~/components/SnsCalendar.vue'
+import SnsInteractions from '~/components/SnsInteractions.vue'
+import { useDesktopSuspended } from '~/composables/useDesktopSuspended'
+import { localDate } from '~/composables/useTimeMachine'
+import { dateToUnixSeconds } from '~/lib/chat/formatters'
 import { useSnapshotRefresh } from '~/composables/chat/useSnapshotRefresh'
 import SnapshotRefreshControl from '~/components/chat/SnapshotRefreshControl.vue'
+import { useSearchDestination } from '~/composables/useSearchDestination'
+import { useSearchVisit } from '~/composables/useSearchVisit'
+import { isImeComposing } from '~/utils/ime'
+import { hasBlockingModal, isEditableOrMediaKeyTarget, SNS_EXTERNAL_MODAL_SELECTOR } from '~/utils/modal'
 
 useHead({ title: '朋友圈 - xwechat' })
 
@@ -1119,6 +1395,8 @@ const api = useApi()
 
 const chatAccounts = useChatAccountsStore()
 const { selectedAccount } = storeToRefs(chatAccounts)
+const destination = useSearchDestination('/sns', selectedAccount)
+const { visit: searchVisit, open: openSearchVisit, clear: clearSearchVisit } = useSearchVisit()
 
 const privacyStore = usePrivacyStore()
 const { privacyMode } = storeToRefs(privacyStore)
@@ -1140,6 +1418,45 @@ const isRefreshing = ref(false)
 // 首次水合时保持按钮禁用，挂载后再按账号状态启用，避免服务端 disabled 残留。
 const isSnsPageMounted = ref(false)
 const error = ref('')
+const timelineKeyword = ref('')
+const timelineStartDate = ref('')
+const timelineEndDate = ref('')
+const timelineFilterError = ref('')
+const activeTimelineFilters = ref({})
+const interactionsOpen = ref(false)
+const pendingInteractionRestore = ref(null)
+const desktopSuspended = useDesktopSuspended()
+let interactionJump
+const calendarOpen = ref(false)
+const calendarMonth = ref(localDate().slice(0, 7))
+const calendarDay = ref('')
+const createDefaultRetentionStatus = () => ({
+  enabled: false,
+  retainedCount: 0,
+  disappearedCount: 0,
+  archiveSizeBytes: 0,
+  lastGeneration: '',
+  lastSnapshotVersion: '',
+  lastArchivedAt: '',
+  updatedAt: '',
+  snapshotVersion: '',
+  badgeText: '本地留存 · 当前快照不可见',
+})
+const retentionPanelOpen = ref(false)
+const retentionStatus = ref(createDefaultRetentionStatus())
+const retentionBusy = ref(false)
+const retentionError = ref('')
+const confirmClearRetention = ref(false)
+const retainedOnlyFilter = ref(false)
+let retentionRequestGeneration = 0
+let retentionAbortController = null
+// A day is a temporary view of the applied range, not a new export or calendar filter.
+const timelineFilters = computed(() => calendarDay.value ? {
+  ...activeTimelineFilters.value,
+  start_time: dateToUnixSeconds(calendarDay.value),
+  end_time: dateToUnixSeconds(calendarDay.value, true),
+} : activeTimelineFilters.value)
+const hasTimelineFilters = computed(() => Object.keys(timelineFilters.value).length > 0)
 const snsUseCache = ref(true)
 const coverData = ref(null)
 const covers = ref([])
@@ -1209,10 +1526,7 @@ const hasSnsAvatarError = (username) => {
 const onSnsAvatarError = (username) => {
   const key = snsAvatarErrorKey(username)
   if (!key || snsAvatarErrors.value[key]) return
-  snsAvatarErrors.value = {
-    ...snsAvatarErrors.value,
-    [key]: true
-  }
+  snsAvatarErrors.value[key] = true
 }
 
 const selectedSnsUserInfo = computed(() => {
@@ -1224,7 +1538,7 @@ const selectedSnsUserInfo = computed(() => {
 
 const showSnsCountMismatchHint = computed(() => {
   const uname = String(selectedSnsUser.value || '').trim()
-  if (!uname) return false
+  if (!uname || hasTimelineFilters.value) return false
   const cached = Number(selectedSnsUserInfo.value?.postCount || 0) || 0
   const shown = Array.isArray(posts.value) ? posts.value.length : 0
   return cached > 0 && shown > 0 && !hasMore.value && !isLoading.value && shown < cached
@@ -2027,7 +2341,10 @@ const saveSnsExportToSelectedFolder = async (options = {}) => {
     exportSaveBusy.value = false
   }
 }
+let exportPollToken = 0
+
 const stopSnsExportPolling = () => {
+  exportPollToken += 1
   if (exportEventSource) {
     try {
       exportEventSource.close()
@@ -2035,7 +2352,7 @@ const stopSnsExportPolling = () => {
     exportEventSource = null
   }
   if (exportPollTimer) {
-    clearInterval(exportPollTimer)
+    clearTimeout(exportPollTimer)
     exportPollTimer = null
   }
 }
@@ -2043,16 +2360,35 @@ const stopSnsExportPolling = () => {
 const startSnsExportHttpPolling = (exportId) => {
   if (!exportId) return
   stopSnsExportPolling()
-  exportPollTimer = setInterval(async () => {
+  const token = ++exportPollToken
+  let consecutiveFailures = 0
+  const pollOnce = async () => {
+    exportPollTimer = null
+    if (token !== exportPollToken || snsPageUnmounted) return
     try {
       const resp = await api.getSnsExport(exportId)
+      if (token !== exportPollToken || snsPageUnmounted) return
+      consecutiveFailures = 0
       exportJob.value = resp?.job || exportJob.value
       const st = String(exportJob.value?.status || '')
-      if (st === 'done' || st === 'error' || st === 'cancelled') stopSnsExportPolling()
-    } catch {
-      // ignore transient errors
+      if (st === 'done' || st === 'error' || st === 'cancelled') {
+        stopSnsExportPolling()
+        return
+      }
+    } catch (err) {
+      if (token !== exportPollToken || snsPageUnmounted) return
+      consecutiveFailures += 1
+      if (consecutiveFailures >= 3) {
+        exportError.value = err?.message || '查询导出进度失败，请检查后端连接后重试。'
+        stopSnsExportPolling()
+        return
+      }
     }
-  }, 1200)
+    if (token === exportPollToken && !snsPageUnmounted) {
+      exportPollTimer = setTimeout(() => { void pollOnce() }, 1200)
+    }
+  }
+  exportPollTimer = setTimeout(() => { void pollOnce() }, 1200)
 }
 
 const startSnsExportPolling = (exportId) => {
@@ -2069,7 +2405,9 @@ const startSnsExportPolling = (exportId) => {
           exportJob.value = next || exportJob.value
           const st = String(exportJob.value?.status || '')
           if (st === 'done' || st === 'error' || st === 'cancelled') stopSnsExportPolling()
-        } catch {}
+        } catch (parseErr) {
+          console.warn('[sns-export] 解析 SSE 导出事件失败:', parseErr)
+        }
       }
       exportEventSource.onerror = () => {
         try {
@@ -2106,8 +2444,8 @@ const cancelSnsExportJob = async () => {
     try {
       const resp = await api.getSnsExport(exportId)
       exportJob.value = resp?.job || exportJob.value
-    } catch {
-      // ignore refresh errors, polling/SSE will continue updating the job
+    } catch (refreshErr) {
+      console.warn('[sns-export] 取消后刷新导出状态失败，交由轮询继续更新:', refreshErr)
     }
   } catch (e) {
     exportError.value = e?.message || '取消导出任务失败'
@@ -2279,7 +2617,10 @@ const loadSnsUsers = async ({ preserveExisting = false } = {}) => {
 
 const selectSnsUser = async (username) => {
   const next = String(username || '').trim()
-  if (selectedSnsUser.value === next) return
+  if (selectedSnsUser.value === next && !activeTimelineFilters.value.post_id) return
+  if (searchVisit.value?.view === 'sns-interactions') clearSearchVisit()
+  if (activeTimelineFilters.value.post_id) activeTimelineFilters.value = {}
+  displayedSnsVersion.value = ''
   selectedSnsUser.value = next
   if (previewCtx.value) closeImagePreview()
   await loadPosts({ reset: true })
@@ -2546,7 +2887,7 @@ const onCopyPostTextClick = async () => {
   try {
     const text = String(post?.contentDesc || '').trim()
     if (!text) {
-      window.alert('该朋友圈没有可复制的文本')
+      void appAlert('该朋友圈没有可复制的文本')
       return
     }
     const ok = await copyTextToClipboard(text)
@@ -2595,10 +2936,15 @@ const postAvatarUrl = (username) => {
 }
 
 const cleanLikeName = (v) => String(v ?? '').replace(/\u00A0/g, ' ').trim()
+const formattedLikesCache = new WeakMap()
 const formatLikes = (likes) => {
   const arr = Array.isArray(likes) ? likes : []
-  const names = arr.map(cleanLikeName).filter(Boolean)
-  return names.join('、')
+  if (!arr.length) return ''
+  const cached = formattedLikesCache.get(arr)
+  if (cached !== undefined) return cached
+  const formatted = arr.map(cleanLikeName).filter(Boolean).join('、')
+  formattedLikesCache.set(arr, formatted)
+  return formatted
 }
 
 const normalizeMediaUrl = (u) => {
@@ -2733,9 +3079,18 @@ const getSnsMediaUrl = (post, m, idx, rawUrl, options = {}) => {
   return normalizeMediaUrl(raw)
 }
 
+const mediaThumbSrcCache = new WeakMap()
 const getMediaThumbSrc = (post, m, idx = 0) => {
+  const canCache = snsUseCache.value && m && typeof m === 'object'
+  const cacheKey = canCache ? `${String(selectedAccount.value || '').trim()}|${String(post?.id || post?.tid || '')}|${Number(idx) || 0}` : ''
+  if (canCache) {
+    const cached = mediaThumbSrcCache.get(m)
+    if (cached && cached.key === cacheKey) return cached.url
+  }
   const source = selectSnsImageSource(m, '', { preferFull: false })
-  return getSnsMediaUrl(post, m, idx, source.url)
+  const url = getSnsMediaUrl(post, m, idx, source.url)
+  if (canCache) mediaThumbSrcCache.set(m, { key: cacheKey, url })
+  return url
 }
 
 const getMediaPreviewSrc = (post, m, idx = 0) => {
@@ -2811,12 +3166,17 @@ const downloadSnsMedia = async (post, m, idx = 0) => {
       const ext = inferSnsDownloadExt(blob, url, isVideo)
       triggerBrowserDownload(blob, makeSnsDownloadName(post, m, idx, ext))
       return
-    } catch {}
+    } catch (downloadErr) {
+      console.warn('[sns] 媒体下载候选源失败，尝试下一个候选:', downloadErr)
+    }
   }
 
   try {
     window.open(urls[0], '_blank', 'noopener,noreferrer')
-  } catch {}
+  } catch (openErr) {
+    console.warn('[sns] 打开媒体原始链接失败:', openErr)
+    showErrorAlert(`下载媒体失败：${openErr?.message || '无法打开媒体链接'}`)
+  }
 }
 
 const commentImageErrors = ref({})
@@ -2829,12 +3189,18 @@ const commentImageKey = (post, comment, idx = 0) => {
   return `${postId}:${commentId}:${imageId}:${Number(idx) || 0}`
 }
 
+const commentImagesCache = new WeakMap()
 const getCommentImages = (comment) => {
-  const list = Array.isArray(comment?.images) ? comment.images : []
-  return list.filter((img) => {
+  if (!comment || typeof comment !== 'object') return []
+  const cached = commentImagesCache.get(comment)
+  if (cached !== undefined) return cached
+  const list = Array.isArray(comment.images) ? comment.images : []
+  const filtered = list.filter((img) => {
     if (!img || typeof img !== 'object') return false
     return !!String(img.url || img.thumb || img.thumbUrl || img.thumb_url || '').trim()
   })
+  commentImagesCache.set(comment, filtered)
+  return filtered
 }
 
 const toCommentImageMedia = (img) => {
@@ -2895,10 +3261,9 @@ const hasCommentImageError = (post, comment, idx = 0) => {
 }
 
 const onCommentImageError = (post, comment, idx = 0) => {
-  commentImageErrors.value = {
-    ...commentImageErrors.value,
-    [commentImageKey(post, comment, idx)]: true
-  }
+  const key = commentImageKey(post, comment, idx)
+  if (!key || commentImageErrors.value[key]) return
+  commentImageErrors.value[key] = true
 }
 
 const openCommentImagePreview = (post, img, idx = 0) => {
@@ -3284,6 +3649,34 @@ const onPreviewVideoError = () => {
   previewVideoError.value = '视频加载失败：可能是本地缓存不存在，或远程下载/解密失败。'
 }
 
+const previewMediaList = computed(() => {
+  const list = previewCtx.value?.post?.media
+  return Array.isArray(list) ? list : []
+})
+
+const canSwitchPreviewMedia = computed(() => previewMediaList.value.length > 1)
+
+const previewCounterText = computed(() => {
+  const total = previewMediaList.value.length
+  if (total <= 1) return ''
+  const idx = Math.max(0, Math.min(total - 1, Number(previewCtx.value?.idx || 0)))
+  return `${idx + 1} / ${total}`
+})
+
+const stepPreviewMedia = (delta) => {
+  const ctx = previewCtx.value
+  const list = previewMediaList.value
+  if (!ctx || list.length <= 1) return
+  const current = Math.max(0, Math.min(list.length - 1, Number(ctx.idx || 0)))
+  const nextIdx = (current + delta + list.length) % list.length
+  const nextMedia = list[nextIdx]
+  if (!nextMedia) return
+  onMediaClick(ctx.post, nextMedia, nextIdx)
+}
+
+const showPrevPreviewMedia = () => stepPreviewMedia(-1)
+const showNextPreviewMedia = () => stepPreviewMedia(1)
+
 const closeImagePreview = () => {
   if (!process.client) return
   previewCtx.value = null
@@ -3327,7 +3720,7 @@ const formatRelativeTime = (tsSeconds) => {
 
 const loadAccounts = async () => {
   error.value = ''
-  await chatAccounts.ensureLoaded({ force: true })
+  await chatAccounts.ensureLoaded()
   if (!selectedAccount.value) {
     error.value = chatAccounts.error || ''
   }
@@ -3337,6 +3730,7 @@ const SNS_VISIBLE_RECONCILE_BUFFER_MIN = 20
 const SNS_VISIBLE_RECONCILE_WINDOW_MAX = 200
 let snsSnapshotVersion = ''
 const displayedSnsGeneration = ref(null)
+const displayedSnsVersion = ref('')
 let snsPageUnmounted = false
 let snsVisiblePostStart = 0
 let snsVisiblePostEnd = -1
@@ -3373,50 +3767,555 @@ const refreshSnsData = async () => {
 let postsRequestGeneration = 0
 
 const isCurrentPostsRequest = (generation, account) => {
-  return generation === postsRequestGeneration
+  return !snsPageUnmounted && generation === postsRequestGeneration
     && account === String(selectedAccount.value || '').trim()
 }
 
-const loadPosts = async ({ reset }) => {
+const resetSnsTimeline = ({ keepScroll = false } = {}) => {
+  if (contextMenu.value.visible) closeContextMenu()
+  resetSnsMediaErrors()
+  timelineOffset.value = 0
+  hasMore.value = true
+  cachePagingExhausted.value = false
+  seenPostIds.clear()
+  posts.value = []
+  resetSnsVisiblePostWindow()
+  if (!keepScroll && timelineScrollEl.value) timelineScrollEl.value.scrollTop = 0
+}
+
+const resetSnsTimelineDraft = () => {
+  timelineKeyword.value = ''
+  timelineStartDate.value = ''
+  timelineEndDate.value = ''
+  timelineFilterError.value = ''
+}
+
+const openInteractionsDialog = () => {
+  if (searchVisit.value?.view === 'sns-interactions') clearSearchVisit()
+  pendingInteractionRestore.value = null
+  interactionsOpen.value = true
+}
+
+const closeInteractionsDialog = () => {
+  interactionsOpen.value = false
+  pendingInteractionRestore.value = null
+}
+
+const onInteractionsRestored = (trip) => {
+  pendingInteractionRestore.value = null
+  if (trip && searchVisit.value === trip) clearSearchVisit()
+}
+
+const isHttp423Error = (err) => {
+  const status = Number(err?.status ?? err?.statusCode ?? err?.response?.status ?? 0)
+  return status === 423
+}
+
+const extractApiErrorMessage = (err, fallback) => {
+  if (typeof err?.data?.detail === 'string' && err.data.detail.trim()) return err.data.detail.trim()
+  if (typeof err?.message === 'string' && err.message.trim()) return err.message.trim()
+  return fallback
+}
+
+const resetRetentionUiState = ({ keepPanelOpen = false } = {}) => {
+  ++retentionRequestGeneration
+  retentionAbortController?.abort()
+  retentionAbortController = null
+  retentionStatus.value = createDefaultRetentionStatus()
+  retentionBusy.value = false
+  retentionError.value = ''
+  confirmClearRetention.value = false
+  retainedOnlyFilter.value = false
+  if (!keepPanelOpen) retentionPanelOpen.value = false
+}
+
+const clearSensitiveSnsStateForLock = (message = '') => {
+  ++postsRequestGeneration
+  interactionJump?.abort()
+  interactionsOpen.value = false
+  pendingInteractionRestore.value = null
+  if (searchVisit.value?.view === 'sns-interactions') clearSearchVisit()
+  resetRetentionUiState()
+  resetSnsTimeline()
+  isLoading.value = false
+  activeTimelineFilters.value = {}
+  snsUsers.value = []
+  selectedSnsUser.value = ''
+  coverData.value = null
+  covers.value = []
+  coverIndex.value = 0
+  selfInfo.value = { wxid: '', nickname: '' }
+  displayedSnsGeneration.value = null
+  displayedSnsVersion.value = ''
+  snsSnapshotVersion = ''
+  if (previewCtx.value) closeImagePreview()
+  if (message) error.value = message
+}
+
+const loadRetentionStatus = async () => {
+  if (typeof api.getSnsRetention !== 'function') return null
   const account = String(selectedAccount.value || '').trim()
-  if (!account) return false
+  if (!account || desktopSuspended.value) return null
+  const generation = ++retentionRequestGeneration
+  retentionAbortController?.abort()
+  retentionAbortController = new AbortController()
+  const { signal } = retentionAbortController
+  retentionError.value = ''
+  try {
+    const resp = await api.getSnsRetention({ account, signal })
+    if (
+      signal.aborted
+      || snsPageUnmounted
+      || generation !== retentionRequestGeneration
+      || account !== String(selectedAccount.value || '').trim()
+      || desktopSuspended.value
+    ) return null
+    if (!resp || resp.account !== account || typeof resp.enabled !== 'boolean') {
+      throw new Error('朋友圈本地留存状态与当前账号不一致，请刷新重试。')
+    }
+    retentionStatus.value = {
+      ...createDefaultRetentionStatus(),
+      ...resp,
+      enabled: Boolean(resp.enabled),
+      retainedCount: Number(resp.retainedCount || 0) || 0,
+      disappearedCount: Number(resp.disappearedCount || 0) || 0,
+    }
+    if (!retentionStatus.value.enabled && retainedOnlyFilter.value) {
+      retainedOnlyFilter.value = false
+      const { retained_only: _ignored, ...rest } = activeTimelineFilters.value
+      activeTimelineFilters.value = rest
+    }
+    return retentionStatus.value
+  } catch (e) {
+    if (
+      signal.aborted
+      || snsPageUnmounted
+      || generation !== retentionRequestGeneration
+      || account !== String(selectedAccount.value || '').trim()
+    ) return null
+    if (isHttp423Error(e)) {
+      clearSensitiveSnsStateForLock(extractApiErrorMessage(e, '应用已锁定，请先在桌面端解锁'))
+      return null
+    }
+    retentionError.value = extractApiErrorMessage(e, '读取朋友圈本地留存状态失败')
+    return null
+  }
+}
+
+const onToggleSnsRetention = async (eventOrChecked) => {
+  const inputEl = eventOrChecked && typeof eventOrChecked === 'object' ? eventOrChecked.target : null
+  const nextEnabled = inputEl ? Boolean(inputEl.checked) : Boolean(eventOrChecked)
+  const syncCheckbox = () => {
+    if (inputEl) inputEl.checked = Boolean(retentionStatus.value.enabled)
+  }
+  if (typeof api.updateSnsRetention !== 'function') {
+    syncCheckbox()
+    return
+  }
+  const account = String(selectedAccount.value || '').trim()
+  if (!account || desktopSuspended.value || retentionBusy.value) {
+    syncCheckbox()
+    return
+  }
+  const generation = ++retentionRequestGeneration
+  retentionAbortController?.abort()
+  retentionAbortController = new AbortController()
+  const { signal } = retentionAbortController
+  retentionBusy.value = true
+  retentionError.value = ''
+  confirmClearRetention.value = false
+  try {
+    const resp = await api.updateSnsRetention({ account, enabled: nextEnabled, signal })
+    if (
+      signal.aborted
+      || snsPageUnmounted
+      || generation !== retentionRequestGeneration
+      || account !== String(selectedAccount.value || '').trim()
+      || desktopSuspended.value
+    ) {
+      syncCheckbox()
+      return
+    }
+    if (!resp || resp.account !== account || typeof resp.enabled !== 'boolean') {
+      throw new Error('朋友圈本地留存设置响应无效，请刷新重试。')
+    }
+    retentionStatus.value = {
+      ...createDefaultRetentionStatus(),
+      ...resp,
+      enabled: Boolean(resp.enabled),
+      retainedCount: Number(resp.retainedCount || 0) || 0,
+      disappearedCount: Number(resp.disappearedCount || 0) || 0,
+    }
+    syncCheckbox()
+    if (!retentionStatus.value.enabled) {
+      retainedOnlyFilter.value = false
+      const { retained_only: _ignored, ...rest } = activeTimelineFilters.value
+      activeTimelineFilters.value = rest
+    }
+    displayedSnsVersion.value = ''
+    await Promise.all([
+      loadSnsUsers({ preserveExisting: false }),
+      loadPosts({ reset: true }),
+    ])
+  } catch (e) {
+    syncCheckbox()
+    if (
+      signal.aborted
+      || snsPageUnmounted
+      || generation !== retentionRequestGeneration
+      || account !== String(selectedAccount.value || '').trim()
+    ) return
+    if (isHttp423Error(e)) {
+      clearSensitiveSnsStateForLock(extractApiErrorMessage(e, '应用已锁定，请先在桌面端解锁'))
+      return
+    }
+    retentionError.value = extractApiErrorMessage(e, '更新朋友圈本地留存设置失败')
+  } finally {
+    if (!snsPageUnmounted && generation === retentionRequestGeneration) {
+      retentionBusy.value = false
+    }
+  }
+}
+
+const confirmClearSnsRetention = async () => {
+  if (typeof api.clearSnsRetention !== 'function') return
+  const account = String(selectedAccount.value || '').trim()
+  if (!account || desktopSuspended.value || retentionBusy.value) return
+  const generation = ++retentionRequestGeneration
+  retentionAbortController?.abort()
+  retentionAbortController = new AbortController()
+  const { signal } = retentionAbortController
+  retentionBusy.value = true
+  retentionError.value = ''
+  try {
+    const resp = await api.clearSnsRetention({ account, signal })
+    if (
+      signal.aborted
+      || snsPageUnmounted
+      || generation !== retentionRequestGeneration
+      || account !== String(selectedAccount.value || '').trim()
+      || desktopSuspended.value
+    ) return
+    if (!resp || resp.account !== account || typeof resp.enabled !== 'boolean') {
+      throw new Error('清除朋友圈本地留存响应无效，请刷新重试。')
+    }
+    retentionStatus.value = {
+      ...createDefaultRetentionStatus(),
+      ...resp,
+      enabled: Boolean(resp.enabled),
+      retainedCount: Number(resp.retainedCount || 0) || 0,
+      disappearedCount: Number(resp.disappearedCount || 0) || 0,
+    }
+    confirmClearRetention.value = false
+    retainedOnlyFilter.value = false
+    const { retained_only: _ignored, ...rest } = activeTimelineFilters.value
+    activeTimelineFilters.value = rest
+    displayedSnsVersion.value = ''
+    await Promise.all([
+      loadSnsUsers({ preserveExisting: false }),
+      loadPosts({ reset: true }),
+    ])
+  } catch (e) {
+    if (
+      signal.aborted
+      || snsPageUnmounted
+      || generation !== retentionRequestGeneration
+      || account !== String(selectedAccount.value || '').trim()
+    ) return
+    if (isHttp423Error(e)) {
+      clearSensitiveSnsStateForLock(extractApiErrorMessage(e, '应用已锁定，请先在桌面端解锁'))
+      return
+    }
+    retentionError.value = extractApiErrorMessage(e, '清除朋友圈本地留存失败')
+  } finally {
+    if (!snsPageUnmounted && generation === retentionRequestGeneration) {
+      retentionBusy.value = false
+    }
+  }
+}
+
+const toggleRetainedOnlyFilter = () => {
+  if (!selectedAccount.value || desktopSuspended.value) return
+  if (searchVisit.value?.view === 'sns-interactions') clearSearchVisit()
+  const next = !retainedOnlyFilter.value
+  retainedOnlyFilter.value = next
+  const { post_id: _pid, interactionVersion: _iv, retained_only: _ro, ...rest } = activeTimelineFilters.value
+  activeTimelineFilters.value = next ? { ...rest, retained_only: true } : rest
+  displayedSnsVersion.value = ''
+  if (previewCtx.value) closeImagePreview()
+  return loadPosts({ reset: true })
+}
+
+const openInteractionPost = async ({ account, id, version, rowEl = null, interactionState = null }) => {
+  interactionsOpen.value = false
+  pendingInteractionRestore.value = null
+  if (account !== selectedAccount.value || desktopSuspended.value) return
+  const priorTimeline = {
+    selectedSnsUser: selectedSnsUser.value,
+    activeTimelineFilters: { ...activeTimelineFilters.value },
+    retainedOnlyFilter: retainedOnlyFilter.value,
+    calendarDay: calendarDay.value,
+    calendarMonth: calendarMonth.value,
+    timelineKeyword: timelineKeyword.value,
+    timelineStartDate: timelineStartDate.value,
+    timelineEndDate: timelineEndDate.value,
+    timelineScrollTop: timelineScrollEl.value?.scrollTop ?? 0,
+    posts: posts.value.slice(),
+    timelineOffset: timelineOffset.value,
+    hasMore: hasMore.value,
+    cachePagingExhausted: cachePagingExhausted.value,
+    displayedSnsGeneration: displayedSnsGeneration.value,
+    displayedSnsVersion: displayedSnsVersion.value,
+    coverData: coverData.value,
+    covers: covers.value.slice(),
+    coverIndex: coverIndex.value,
+  }
+  try {
+    await openSearchVisit({
+      props: { account, embedded: true },
+      view: 'sns-interactions',
+      path: '/sns',
+      row: rowEl,
+      data: {
+        timeline: priorTimeline,
+        interactions: interactionState,
+        key: interactionState?.eventId || id,
+      },
+      target: { origin: 'sns-interactions', account, id, version },
+    })
+  } catch (cause) {
+    error.value = cause.message
+    return
+  }
+  const trip = searchVisit.value
+  resetSnsTimelineDraft()
+  calendarDay.value = ''
+  selectedSnsUser.value = ''
+  retainedOnlyFilter.value = false
+  activeTimelineFilters.value = { post_id: id, interactionVersion: version }
+  interactionJump?.abort()
+  interactionJump = new AbortController()
+  const { signal } = interactionJump
+  const loaded = await loadPosts({ reset: true, signal })
+  if (!loaded) {
+    if (trip && searchVisit.value === trip && error.value) trip.target.error = error.value
+    return
+  }
+  await nextTick()
+  if (signal.aborted || account !== selectedAccount.value || activeTimelineFilters.value.post_id !== id) return
+  const node = findSnsPostNodeById(id)
+  if (!node) {
+    error.value = '原动态未能显示，请重新查看互动。'
+    if (trip && searchVisit.value === trip) trip.target.error = error.value
+    return
+  }
+  node.scrollIntoView({ block: 'center', inline: 'nearest' })
+  node.focus({ preventScroll: true })
+}
+
+const restoreFromInteractionVisit = async (trip) => {
+  interactionJump?.abort()
+  const prev = trip?.data?.timeline
+  if (!prev || trip.account !== selectedAccount.value || desktopSuspended.value) {
+    if (searchVisit.value === trip) clearSearchVisit()
+    return
+  }
+  ++postsRequestGeneration
+  isLoading.value = false
+  error.value = ''
+  timelineFilterError.value = ''
+  selectedSnsUser.value = prev.selectedSnsUser || ''
+  activeTimelineFilters.value = { ...(prev.activeTimelineFilters || {}) }
+  retainedOnlyFilter.value = Boolean(prev.retainedOnlyFilter ?? prev.activeTimelineFilters?.retained_only)
+  calendarDay.value = prev.calendarDay || ''
+  calendarMonth.value = prev.calendarMonth || localDate().slice(0, 7)
+  timelineKeyword.value = prev.timelineKeyword || ''
+  timelineStartDate.value = prev.timelineStartDate || ''
+  timelineEndDate.value = prev.timelineEndDate || ''
+  const canReuseTimeline = Boolean(
+    prev.displayedSnsVersion
+    && (!displayedSnsVersion.value || displayedSnsVersion.value === prev.displayedSnsVersion)
+  )
+  if (canReuseTimeline) {
+    seenPostIds.clear()
+    for (const p of prev.posts || []) {
+      const pid = String(p?.id || p?.tid || '').trim()
+      if (pid) seenPostIds.add(pid)
+    }
+    posts.value = (prev.posts || []).slice()
+    timelineOffset.value = prev.timelineOffset || 0
+    hasMore.value = !!prev.hasMore
+    cachePagingExhausted.value = !!prev.cachePagingExhausted
+    displayedSnsGeneration.value = prev.displayedSnsGeneration
+    displayedSnsVersion.value = prev.displayedSnsVersion
+    coverData.value = prev.coverData || null
+    covers.value = (prev.covers || []).slice()
+    coverIndex.value = prev.coverIndex || 0
+    scheduleSnsVisibleWindowUpdate()
+    await nextTick()
+    if (timelineScrollEl.value && Number.isFinite(prev.timelineScrollTop)) {
+      timelineScrollEl.value.scrollTop = prev.timelineScrollTop
+    }
+  } else {
+    await loadPosts({ reset: true })
+    if (trip !== searchVisit.value || desktopSuspended.value || trip.account !== selectedAccount.value) return
+    await nextTick()
+    if (timelineScrollEl.value && Number.isFinite(prev.timelineScrollTop)) {
+      timelineScrollEl.value.scrollTop = prev.timelineScrollTop
+    }
+  }
+  if (trip !== searchVisit.value || desktopSuspended.value || trip.account !== selectedAccount.value) return
+  pendingInteractionRestore.value = trip
+  interactionsOpen.value = true
+}
+
+watch(() => searchVisit.value?.returning, returning => {
+  const trip = searchVisit.value
+  if (!returning || trip?.view !== 'sns-interactions') return
+  void restoreFromInteractionVisit(trip)
+})
+
+watch([selectedAccount, desktopSuspended], () => {
+  interactionsOpen.value = false
+  pendingInteractionRestore.value = null
+  interactionJump?.abort()
+  if (searchVisit.value?.view === 'sns-interactions') clearSearchVisit()
+  if (desktopSuspended.value) {
+    const interruptedInteraction = Boolean(activeTimelineFilters.value.interactionVersion)
+    clearSensitiveSnsStateForLock(interruptedInteraction ? '查看互动已中断，请重新打开。' : '')
+  }
+}, { flush: 'sync' })
+
+watch(privacyMode, (enabled) => {
+  if (enabled && contextMenu.value.visible) closeContextMenu()
+})
+
+const selectCalendarDay = (day) => {
+  if (searchVisit.value?.view === 'sns-interactions') clearSearchVisit()
+  if (activeTimelineFilters.value.post_id) activeTimelineFilters.value = {}
+  const { keyword, start_time, end_time } = activeTimelineFilters.value
+  calendarDay.value = day
+  timelineStartDate.value = day || (start_time == null ? '' : localDate(new Date(start_time * 1000)))
+  timelineEndDate.value = day || (end_time == null ? '' : localDate(new Date(end_time * 1000)))
+  timelineKeyword.value = keyword || ''
+  timelineFilterError.value = ''
+  if (previewCtx.value) closeImagePreview()
+  return loadPosts({ reset: true })
+}
+
+const applySnsTimelineFilters = () => {
+  const keyword = timelineKeyword.value.trim()
+  const start = dateToUnixSeconds(timelineStartDate.value)
+  const end = dateToUnixSeconds(timelineEndDate.value, true)
+  if ((timelineStartDate.value && start === null) || (timelineEndDate.value && end === null)) {
+    timelineFilterError.value = '请输入有效的筛选日期。'
+    return
+  }
+  if (start !== null && end !== null && start > end) {
+    timelineFilterError.value = '开始日期不能晚于结束日期。'
+    return
+  }
+  timelineFilterError.value = ''
+  const current = timelineFilters.value
+  const wantRetainedOnly = Boolean(retainedOnlyFilter.value)
+  if (!error.value && !current.post_id && current.keyword === (keyword || undefined)
+    && (current.start_time ?? null) === start && (current.end_time ?? null) === end
+    && Boolean(current.retained_only) === wantRetainedOnly) return
+  if (searchVisit.value?.view === 'sns-interactions') clearSearchVisit()
+  calendarDay.value = ''
+  displayedSnsVersion.value = ''
+  const month = (timelineStartDate.value || timelineEndDate.value).slice(0, 7)
+  if (month >= '1971-01' && month <= '9998-12') calendarMonth.value = month
+  activeTimelineFilters.value = {
+    ...(keyword ? { keyword } : {}),
+    ...(start === null ? {} : { start_time: start }),
+    ...(end === null ? {} : { end_time: end }),
+    ...(wantRetainedOnly ? { retained_only: true } : {}),
+  }
+  if (previewCtx.value) closeImagePreview()
+  return loadPosts({ reset: true })
+}
+
+const clearSnsTimelineFilters = () => {
+  resetSnsTimelineDraft()
+  retainedOnlyFilter.value = false
+  return applySnsTimelineFilters()
+}
+
+const loadPosts = async ({ reset, refreshing = false, signal } = {}) => {
+  const account = String(selectedAccount.value || '').trim()
+  if (!account || signal?.aborted) return false
   if (!reset && isLoading.value) return false
   const selectedUsername = String(selectedSnsUser.value || '').trim()
+  const { interactionVersion, ...filters } = timelineFilters.value
+  const original = filters.post_id && !interactionVersion ? destination.target.value : null
+  const scoped = Object.keys(filters).length > 0
   const generation = ++postsRequestGeneration
+  let replace = reset
+  let preserveScroll = refreshing
+  let anchor = refreshing ? captureSnsScrollAnchor() : null
   error.value = ''
   isLoading.value = true
   try {
-    if (reset) {
-      resetSnsMediaErrors()
-      timelineOffset.value = 0
-      hasMore.value = true
-      cachePagingExhausted.value = false
-      seenPostIds.clear()
-      posts.value = []
-      resetSnsVisiblePostWindow()
-      if (process.client && timelineScrollEl.value) {
-        try {
-          timelineScrollEl.value.scrollTop = 0
-        } catch {}
-      }
-    }
-    const offset = reset ? 0 : Number(timelineOffset.value || 0)
-    const resp = await api.listSnsTimeline({
+    if (reset && !refreshing) resetSnsTimeline()
+    let offset = reset ? 0 : timelineOffset.value
+    const target = offset + (refreshing ? Math.max(pageSize, timelineOffset.value) : pageSize)
+    const readPage = (limit) => api.listSnsTimeline({
       account,
-      limit: pageSize,
+      limit,
       offset,
       source: 'decrypted',
-      usernames: selectedUsername ? [selectedUsername] : []
+      usernames: selectedUsername ? [selectedUsername] : [],
+      ...filters,
+      ...(signal ? { signal } : {}),
     })
-    if (!isCurrentPostsRequest(generation, account)) return false
+    const items = []
+    let resp
+    let firstPage
+    while (offset < target) {
+      const limit = Math.min(SNS_VISIBLE_RECONCILE_WINDOW_MAX, target - offset)
+      resp = await readPage(limit)
+      if (signal?.aborted || !isCurrentPostsRequest(generation, account)) return false
+      if (!Array.isArray(resp?.timeline) || typeof resp.hasMore !== 'boolean'
+        || !Number.isInteger(resp.limit) || resp.limit < 1 || resp.limit > limit) {
+        throw new Error('朋友圈分页响应无效，请检查后端版本。')
+      }
+      if (!replace && scoped && (displayedSnsGeneration.value !== resp.snapshotGeneration
+        || displayedSnsVersion.value !== resp.snapshotVersion)) {
+        // A page from another generation cannot extend the old filtered prefix.
+        replace = true
+        preserveScroll = true
+        anchor = captureSnsScrollAnchor()
+        offset = 0
+        continue
+      }
+      firstPage ??= resp
+      if (resp.snapshotGeneration !== firstPage.snapshotGeneration || resp.snapshotVersion !== firstPage.snapshotVersion) {
+        throw new Error('朋友圈快照在读取期间已变更，请重试同步。')
+      }
+      const rows = resp.timeline
+      if (filters.post_id) {
+        if (interactionVersion) {
+          if (resp.account !== account || resp.snapshotVersion !== interactionVersion) {
+            throw new Error('互动对应的账号或快照已变化，请重新查看互动。')
+          }
+        } else {
+          if (!original || original.id !== filters.post_id) throw new Error('查找已失效，请清除筛选或重新查找。')
+          destination.verify(original, resp)
+        }
+        if (rows.length !== 1 || rows[0].id !== filters.post_id || rows[0].type === 7) {
+          throw new Error('原动态不存在或标识已变化，请返回重新查找。')
+        }
+      }
+      items.push(...rows)
+      // OFFSET counts all returned rows, including covers and duplicates hidden in the view.
+      offset += resp.hasMore ? resp.limit : rows.length
+      if (!preserveScroll || !resp.hasMore) break
+    }
+    if (replace && preserveScroll) resetSnsTimeline({ keepScroll: !!anchor })
     displayedSnsGeneration.value = resp.snapshotGeneration
-
-    const items = Array.isArray(resp?.timeline) ? resp.timeline : []
-    // Advance offset by the number of rows consumed by the backend.
-    // When `hasMore` is true, the backend definitely scanned at least `limit` raw rows (even if it filtered some out).
-    // When `hasMore` is false, we're at the end, so advance by the actual returned count.
-    const limitUsed = Number(resp?.limit || pageSize) || pageSize
-    timelineOffset.value = offset + (resp?.hasMore ? limitUsed : items.length)
+    displayedSnsVersion.value = resp.snapshotVersion
+    timelineOffset.value = offset
 
     const nextItems = []
     for (const p of items) {
@@ -3429,11 +4328,11 @@ const loadPosts = async ({ reset }) => {
       nextItems.push(p)
     }
 
-    if (reset) {
+    if (replace) {
       posts.value = nextItems
-      coverData.value = resp?.cover || null
-      const cs = Array.isArray(resp?.covers) ? resp.covers : []
-      covers.value = cs.length > 0 ? cs : (resp?.cover ? [resp.cover] : [])
+      coverData.value = firstPage?.cover || null
+      const cs = Array.isArray(firstPage?.covers) ? firstPage.covers : []
+      covers.value = cs.length > 0 ? cs : (firstPage?.cover ? [firstPage.cover] : [])
       coverIndex.value = 0
     } else {
       posts.value = [...posts.value, ...nextItems]
@@ -3442,7 +4341,7 @@ const loadPosts = async ({ reset }) => {
 
     // Keep sidebar count from lagging behind what we've already loaded (useful when sqlite snapshot is incomplete).
     const selUname = selectedUsername
-    if (selUname && Array.isArray(snsUsers.value) && snsUsers.value.length > 0) {
+    if (!scoped && selUname && Array.isArray(snsUsers.value) && snsUsers.value.length > 0) {
       const idx = snsUsers.value.findIndex((u) => String(u?.username || '').trim() === selUname)
       if (idx >= 0) {
         const cur = Number(snsUsers.value[idx]?.postCount || 0) || 0
@@ -3461,12 +4360,19 @@ const loadPosts = async ({ reset }) => {
 
     const cachedTotal = selUname ? (Number(selectedSnsUserInfo.value?.postCount || 0) || 0) : 0
     const shown = Array.isArray(posts.value) ? posts.value.length : 0
-    const allowCachePaging = !cachePagingExhausted.value && cachedTotal > 0 && shown < cachedTotal
+    const allowCachePaging = !scoped && !cachePagingExhausted.value && cachedTotal > 0 && shown < cachedTotal
     hasMore.value = backendHasMore || allowCachePaging
-    return true
+    if (anchor) await restoreSnsScrollAnchor(anchor)
+    if (original && !refreshing) await destination.focus(original)
+    return !signal?.aborted && isCurrentPostsRequest(generation, account)
   } catch (e) {
-    if (isCurrentPostsRequest(generation, account)) {
-      error.value = e?.message || '加载朋友圈失败'
+    if (!signal?.aborted && isCurrentPostsRequest(generation, account)) {
+      if (isHttp423Error(e)) {
+        clearSensitiveSnsStateForLock(extractApiErrorMessage(e, '应用已锁定，请先在桌面端解锁'))
+        return false
+      }
+      error.value = extractApiErrorMessage(e, '加载朋友圈失败')
+      if (refreshing) throw e
     }
     return false
   } finally {
@@ -3475,19 +4381,19 @@ const loadPosts = async ({ reset }) => {
 
       // Auto-trigger next page when we're already near bottom (e.g. first page too short to scroll,
       // or the local snapshot has more rows than fit in the current window).
-      if (process.client) {
+      if (process.client && !signal?.aborted) {
         setTimeout(async () => {
           try {
             await nextTick()
           } catch {}
-          if (!isCurrentPostsRequest(generation, account)) return
+          if (signal?.aborted || !isCurrentPostsRequest(generation, account)) return
           if (error.value) return
           if (isLoading.value || !hasMore.value) return
           const el = timelineScrollEl.value
           if (!el) return
           const { scrollTop, clientHeight, scrollHeight } = el
           if (scrollTop + clientHeight >= scrollHeight - 200) {
-            loadPosts({ reset: false })
+            loadPosts({ reset: false, signal })
           }
         }, 0)
       }
@@ -3500,13 +4406,28 @@ const updateSnsVisiblePostWindow = () => {
   const scrollEl = timelineScrollEl.value
   if (!scrollEl) return
 
+  const nodes = typeof scrollEl.getElementsByClassName === 'function'
+    ? scrollEl.getElementsByClassName('sns-post')
+    : scrollEl.querySelectorAll('[data-sns-post-index]')
+  if (!nodes.length) return
   const containerRect = scrollEl.getBoundingClientRect()
-  const nodes = scrollEl.querySelectorAll('[data-sns-post-index]')
+
+  // Post nodes follow vertical document order: binary search first potentially visible post, then stop once below viewport.
+  let low = 0
+  let high = nodes.length - 1
+  while (low < high) {
+    const mid = (low + high) >> 1
+    if (nodes[mid].getBoundingClientRect().bottom >= containerRect.top) high = mid
+    else low = mid + 1
+  }
+
   let first = -1
   let last = -1
-  for (const node of nodes) {
+  for (let i = low; i < nodes.length; i++) {
+    const node = nodes[i]
     const rect = node.getBoundingClientRect()
-    if (rect.bottom < containerRect.top || rect.top > containerRect.bottom) continue
+    if (rect.top > containerRect.bottom) break
+    if (rect.bottom < containerRect.top) continue
     const index = Number(node.getAttribute('data-sns-post-index'))
     if (!Number.isFinite(index)) continue
     if (first < 0) first = index
@@ -3574,13 +4495,16 @@ const captureSnsScrollAnchor = () => {
   if (!node || !scrollEl) return null
   return {
     postId: anchorId,
-    top: node.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top
+    top: node.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top,
+    generation: postsRequestGeneration,
+    account: String(selectedAccount.value || '').trim(),
   }
 }
 
 const restoreSnsScrollAnchor = async (anchor) => {
   if (!process.client || !anchor?.postId) return
   await nextTick()
+  if (!isCurrentPostsRequest(anchor.generation, anchor.account)) return
   const scrollEl = timelineScrollEl.value
   const node = findSnsPostNodeById(anchor.postId)
   if (!scrollEl || !node) return
@@ -3624,14 +4548,15 @@ const mergeVisiblePostsWindow = async (windowRange = getSnsVisibleReconcileWindo
       limit: maxScan,
       offset: scanOffset,
       source: 'decrypted',
-      usernames: selectedUsername ? [selectedUsername] : []
+      usernames: selectedUsername ? [selectedUsername] : [],
+      ...timelineFilters.value,
     })
     if (
-      account !== String(selectedAccount.value || '').trim()
+      !isCurrentPostsRequest(requestGeneration, account)
       || selectedUsername !== String(selectedSnsUser.value || '').trim()
-      || requestGeneration !== postsRequestGeneration
     ) return false
     displayedSnsGeneration.value = resp.snapshotGeneration
+    displayedSnsVersion.value = resp.snapshotVersion
 
     const freshWindow = (Array.isArray(resp?.timeline) ? resp.timeline : []).filter((item) => item && item.type !== 7)
     const mergedById = new Map()
@@ -3670,24 +4595,34 @@ const mergeVisiblePostsWindow = async (windowRange = getSnsVisibleReconcileWindo
     }
     await restoreSnsScrollAnchor(anchor)
     scheduleSnsVisibleWindowUpdate()
-    return true
+    return isCurrentPostsRequest(requestGeneration, account)
   } catch (e) {
-    if (account !== selectedAccount.value || selectedUsername !== selectedSnsUser.value || requestGeneration !== postsRequestGeneration) return false
+    if (!isCurrentPostsRequest(requestGeneration, account) || selectedUsername !== selectedSnsUser.value) return false
     error.value = e?.message || '更新朋友圈失败'
     throw e
   }
 }
 
-// 首屏三路并行读取本地快照。
+// 首屏并行读取本地快照与本地留存状态。
 const loadLocalSnsData = async () => {
   const account = String(selectedAccount.value || '').trim()
   if (!account) return false
   const [, , loaded] = await Promise.all([
     loadSelfInfo(),
     loadSnsUsers(),
-    loadPosts({ reset: true })
+    loadPosts({ reset: true }),
+    loadRetentionStatus(),
   ])
-  if (loaded) await updateSnsSnapshotBaseline(account)
+  if (loaded) {
+    const loadedVersion = String(displayedSnsVersion.value || '').trim()
+    if (loadedVersion) {
+      if (account === String(selectedAccount.value || '').trim()) {
+        snsSnapshotVersion = loadedVersion
+      }
+    } else {
+      await updateSnsSnapshotBaseline(account)
+    }
+  }
   return loaded
 }
 
@@ -3704,7 +4639,11 @@ const reconcileSnsSnapshotOnce = async ({ signal } = {}) => {
 
     const [, timelineMerged] = await Promise.all([
       loadSnsUsers({ preserveExisting: true }),
-      mergeVisiblePostsWindow(getSnsVisibleReconcileWindow())
+      (hasTimelineFilters.value || retentionStatus.value.enabled)
+        // A post can drop out of the filter or switch to retained-only on a newer snapshot.
+        ? loadPosts({ reset: true, refreshing: true, signal })
+        : mergeVisiblePostsWindow(getSnsVisibleReconcileWindow()),
+      loadRetentionStatus(),
     ])
     if (!timelineMerged) return false
     if (!signal?.aborted && account === String(selectedAccount.value || '').trim()) {
@@ -3714,7 +4653,11 @@ const reconcileSnsSnapshotOnce = async ({ signal } = {}) => {
     return true
   } catch (e) {
     if (signal?.aborted || account !== selectedAccount.value) return false
-    error.value = e?.message || '核对朋友圈快照失败'
+    if (isHttp423Error(e)) {
+      clearSensitiveSnsStateForLock(extractApiErrorMessage(e, '应用已锁定，请先在桌面端解锁'))
+      return false
+    }
+    error.value = extractApiErrorMessage(e, '核对朋友圈快照失败')
     throw e
   }
 }
@@ -3736,6 +4679,25 @@ watch(
       if (v !== oldV) {
         snsSnapshotVersion = ''
         displayedSnsGeneration.value = null
+        displayedSnsVersion.value = ''
+        calendarDay.value = ''
+        calendarMonth.value = localDate().slice(0, 7)
+        resetSnsTimelineDraft()
+        resetRetentionUiState()
+        activeTimelineFilters.value = destination.target.value ? { post_id: destination.target.value.id } : {}
+        coverData.value = null
+        covers.value = []
+        coverIndex.value = 0
+        selfInfo.value = { wxid: '', nickname: '' }
+        if (!v) {
+          ++postsRequestGeneration
+          resetSnsTimeline()
+          isLoading.value = false
+          error.value = ''
+          snsUsers.value = []
+          selectedSnsUser.value = ''
+          if (previewCtx.value) closeImagePreview()
+        }
       }
       if (v && v !== oldV) {
         stopSnsExportPolling()
@@ -3816,13 +4778,51 @@ const onGlobalClick = () => {
 
 const onGlobalKeyDown = (e) => {
   if (!process.client) return
-  if (String(e?.key || '') === 'Escape') {
-    if (exportModalOpen.value) {
-      closeExportModal()
+  if (e?.defaultPrevented || isImeComposing(e)) return
+  if (hasBlockingModal(SNS_EXTERNAL_MODAL_SELECTOR)) return
+  const key = String(e?.key || '')
+  if (key === 'Escape') {
+    if (interactionsOpen.value) {
+      e.preventDefault()
+      interactionsOpen.value = false
       return
     }
-    if (previewCtx.value) closeImagePreview()
-    if (contextMenu.value.visible) closeContextMenu()
+    if (contextMenu.value.visible) {
+      e.preventDefault()
+      closeContextMenu()
+      return
+    }
+    if (previewCtx.value) {
+      e.preventDefault()
+      closeImagePreview()
+      return
+    }
+    if (exportModalOpen.value) {
+      e.preventDefault()
+      closeExportModal()
+    }
+    return
+  }
+  if (!previewCtx.value || exportModalOpen.value || interactionsOpen.value || contextMenu.value.visible) return
+  if (e.ctrlKey || e.metaKey || e.altKey) return
+  if (isEditableOrMediaKeyTarget(e.target)) {
+    return
+  }
+  if (key === 'ArrowLeft' && canSwitchPreviewMedia.value) {
+    e.preventDefault()
+    showPrevPreviewMedia()
+  } else if (key === 'ArrowRight' && canSwitchPreviewMedia.value) {
+    e.preventDefault()
+    showNextPreviewMedia()
+  } else if (!previewIsVideo.value && (key === '+' || key === '=')) {
+    e.preventDefault()
+    zoomPreviewImageIn()
+  } else if (!previewIsVideo.value && key === '-') {
+    e.preventDefault()
+    zoomPreviewImageOut()
+  } else if (!previewIsVideo.value && key === '0') {
+    e.preventDefault()
+    resetPreviewImageTransform()
   }
 }
 
@@ -3860,7 +4860,7 @@ onMounted(() => {
   if (!process.client) return
   snsPageUnmounted = false
   document.addEventListener('click', onGlobalClick)
-  document.addEventListener('keydown', onGlobalKeyDown)
+  window.addEventListener('keydown', onGlobalKeyDown)
   window.addEventListener('focus', onSnsPassiveRefresh)
   document.addEventListener('visibilitychange', onSnsPassiveRefresh)
 })
@@ -3868,6 +4868,11 @@ onMounted(() => {
 onUnmounted(() => {
   if (!process.client) return
   snsPageUnmounted = true
+  interactionJump?.abort()
+  retentionAbortController?.abort()
+  retentionAbortController = null
+  pendingInteractionRestore.value = null
+  if (searchVisit.value?.view === 'sns-interactions') clearSearchVisit()
   stopSnsExportPolling()
   stopExportContactResizeObserver()
   if (passiveRefreshTimer !== null) {
@@ -3878,8 +4883,9 @@ onUnmounted(() => {
     window.cancelAnimationFrame(snsVisibleWindowRaf)
     snsVisibleWindowRaf = null
   }
+  if (previewCtx.value) closeImagePreview()
   document.removeEventListener('click', onGlobalClick)
-  document.removeEventListener('keydown', onGlobalKeyDown)
+  window.removeEventListener('keydown', onGlobalKeyDown)
   window.removeEventListener('focus', onSnsPassiveRefresh)
   document.removeEventListener('visibilitychange', onSnsPassiveRefresh)
 })
@@ -3893,3 +4899,217 @@ const getProxyExternalUrl = (url) => {
 
 
 </script>
+
+<style scoped>
+/* v4 glass: shell gap + two floating islands, bento Moments posts, frosted tracks, key-glass actions.
+ * Retention/danger badges keep explicit high-contrast semantic colors in both themes. */
+.sns-workspace {
+  --sns-hairline: color-mix(in srgb, var(--txt-3) 18%, transparent);
+  --sns-link: #3f5c94;
+  --sns-warn-fg: #7a4500;
+  --sns-warn-bg: #fdf0d2;
+  --sns-warn-border: #e2a53b;
+  --sns-danger-fg: #a61b1b;
+  --sns-danger-bg: #fdeaea;
+  --sns-danger-border: #ee9f9f;
+  --sns-danger-solid: #c62828;
+  gap: 10px;
+  padding: 10px;
+  color: var(--txt-1);
+  background: transparent; /* app.vue .theme-app-shell already paints --shell-bg */
+}
+html[data-theme='dark'] .sns-workspace {
+  --sns-link: #9fb6e6;
+  --sns-warn-fg: #f9d98c;
+  --sns-warn-bg: rgba(242, 170, 0, 0.18);
+  --sns-warn-border: rgba(242, 170, 0, 0.55);
+  --sns-danger-fg: #ffb4b4;
+  --sns-danger-bg: rgba(250, 81, 81, 0.18);
+  --sns-danger-border: rgba(250, 81, 81, 0.5);
+  --sns-danger-solid: #e5484d;
+}
+
+/* Keep sheen/grain pseudo layers under text nodes inside key-glass controls. */
+.key-glass,
+.key-send {
+  isolation: isolate;
+}
+.key-glass::before,
+.key-glass::after,
+.key-send::before {
+  z-index: -1;
+}
+
+.sns-hairline-t { border-top: 1px solid var(--sns-hairline); }
+.sns-link { color: var(--sns-link); }
+
+.sns-key-btn { color: var(--txt-1); }
+.sns-key-btn:disabled,
+.key-send:disabled { transform: none; }
+
+.sns-track-input {
+  color: var(--txt-1);
+  outline: none;
+}
+.sns-track-input::placeholder { color: var(--txt-3); }
+.sns-track-input:focus-visible,
+.sns-workspace :is(button, a):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.sns-accent-check { accent-color: var(--accent); }
+
+.sns-side-section {
+  border-top: 1px solid var(--sns-hairline);
+}
+.sns-side-section--last {
+  border-bottom: 1px solid var(--sns-hairline);
+}
+
+.sns-user-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+/* 联系人列表与动态卡片内按键无需逐项实时 backdrop-filter，避免滚动合成重绘 */
+.sns-user-list .key-glass,
+.sns-post .key-glass {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.sns-user-row {
+  border-radius: 14px;
+  transition: background-color 0.16s ease;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 52px;
+}
+.sns-user-row:not(.sns-user-row--active):hover {
+  background: color-mix(in srgb, var(--bento-bg) 70%, transparent);
+}
+.sns-user-row--active { color: var(--accent); }
+
+.sns-avatar {
+  border-radius: 10px;
+  color: var(--txt-2);
+  background: var(--track-bg);
+}
+.sns-avatar--all { font-weight: 600; }
+.sns-self-avatar {
+  background: var(--bento-bg);
+  border: 1px solid var(--bento-border);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.18);
+}
+.sns-cover { border-radius: 18px; }
+
+.sns-filter-bar { border-bottom: 1px solid var(--sns-hairline); }
+
+/* Semantic status badges */
+.sns-status-badge {
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 10px;
+  font-weight: 600;
+}
+.sns-status-badge--danger {
+  color: var(--sns-danger-fg);
+  background: var(--sns-danger-bg);
+  border-color: var(--sns-danger-border);
+}
+.sns-status-badge--warn {
+  color: var(--sns-warn-fg);
+  background: var(--sns-warn-bg);
+  border-color: var(--sns-warn-border);
+}
+.sns-status-badge--muted {
+  color: var(--txt-3);
+  background: var(--track-bg);
+}
+.sns-semantic-box {
+  border: 1px solid transparent;
+  border-radius: 12px;
+}
+.sns-semantic-box--danger {
+  color: var(--sns-danger-fg);
+  background: var(--sns-danger-bg);
+  border-color: var(--sns-danger-border);
+}
+.sns-semantic-box--warn {
+  color: var(--sns-warn-fg);
+  background: var(--sns-warn-bg);
+  border-color: var(--sns-warn-border);
+}
+.sns-danger-btn {
+  color: #ffffff;
+  font-weight: 600;
+  background: var(--sns-danger-solid);
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--sns-danger-solid) 30%, transparent);
+}
+.sns-danger-btn:hover:not(:disabled) { filter: brightness(1.06); }
+.sns-danger-text { color: var(--sns-danger-fg); }
+.sns-warn-text { color: var(--sns-warn-fg); }
+
+.sns-retained-chip--active {
+  color: var(--sns-warn-fg);
+  background: var(--sns-warn-bg);
+  border: 1px solid var(--sns-warn-border);
+}
+.sns-retained-count {
+  color: var(--sns-warn-fg);
+  background: color-mix(in srgb, var(--sns-warn-border) 30%, transparent);
+  font-weight: 600;
+}
+.sns-retained-badge {
+  color: var(--sns-warn-fg);
+  background: var(--sns-warn-bg);
+  border: 1px solid var(--sns-warn-border);
+}
+
+.sns-spinner {
+  border-color: var(--track-bg);
+  border-top-color: var(--accent);
+}
+
+/* Moments post cards */
+.sns-post {
+  color: var(--txt-1);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 260px;
+}
+.sns-post--retained {
+  border-left: 4px solid var(--sns-warn-border);
+  background: color-mix(in srgb, var(--sns-warn-bg) 45%, var(--bento-bg));
+}
+.sns-inset-card {
+  border-radius: 12px;
+  background: var(--track-bg);
+  transition: background-color 0.16s ease;
+}
+a.sns-inset-card:hover {
+  background: color-mix(in srgb, var(--track-bg) 70%, var(--bento-bg));
+}
+.sns-thumb {
+  border-radius: 8px;
+  background: var(--bento-bg);
+}
+.sns-thumb--empty {
+  color: var(--txt-3);
+  background: color-mix(in srgb, var(--track-bg) 80%, var(--bento-bg));
+}
+.sns-media-tile {
+  color: var(--txt-3);
+  background: var(--track-bg);
+  border: 1px solid var(--bento-border);
+}
+.sns-social-well { border-radius: 12px; }
+
+/* .glass-modal-panel (tailwind.css) owns the menu glass across clear/solid/dark. */
+.sns-context-menu {
+  min-width: 168px;
+  color: var(--txt-1);
+}
+.sns-context-item:hover {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+</style>

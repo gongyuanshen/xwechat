@@ -9,7 +9,6 @@ const { createRequire } = require('node:module');
 const mainPath = path.join(__dirname, '../src/main.cjs');
 const mainSource = fs.readFileSync(mainPath, 'utf8');
 const startupSource = mainSource.slice(0, mainSource.indexOf('if (!gotSingleInstanceLock)'));
-const parsePortSource = mainSource.slice(mainSource.indexOf('function parsePort('), mainSource.indexOf('function formatHostForUrl('));
 const mainRequire = createRequire(mainPath);
 const legacyName = 'wechat-data-analysis-desktop';
 
@@ -29,6 +28,7 @@ function fixture(t, isPackaged) {
     },
     setPath(name, value) { paths[name] = value; calls.push(name); },
     setName(name) { this.name = name; calls.push('name'); },
+    setAppUserModelId(id) { this.aumid = id; calls.push('aumid'); },
     requestSingleInstanceLock() { calls.push('lock'); return true; },
   };
   function state(profile, marker = 'desktop-settings.json', bytes = 'existing user state') {
@@ -41,7 +41,7 @@ function fixture(t, isPackaged) {
     return directory;
   }
   function start() {
-    vm.runInNewContext(parsePortSource + startupSource, {
+    vm.runInNewContext(startupSource, {
       require: name => name === 'electron' ? { app } : mainRequire(name),
       process, __dirname: path.dirname(mainPath),
     });
@@ -50,7 +50,9 @@ function fixture(t, isPackaged) {
     assert.equal(app.getPath('userData'), path.join(appData, expected));
     assert.equal(app.getPath('sessionData'), path.join(appData, expected));
     assert.equal(app.name, 'xwechat');
-    assert.deepEqual(calls, ['userData', 'sessionData', 'name', 'lock']);
+    const windowsPackage = isPackaged && process.platform === 'win32';
+    assert.equal(app.aumid, windowsPackage ? require('../electron-builder.json').appId : undefined);
+    assert.deepEqual(calls, ['userData', 'sessionData', 'name', ...(windowsPackage ? ['aumid'] : []), 'lock']);
     assert.ok(fs.statSync(app.getPath('userData')).isDirectory());
   }
   return { appData, app, calls, state, start, selected };
@@ -182,7 +184,7 @@ test('the existing desktop IPC bridge stays available with its current brand mar
     process,
     require: () => ({
       contextBridge: { exposeInMainWorld(name, api) { exposed.push({ name, api }); } },
-      ipcRenderer: { send() {} }, webUtils: {},
+      ipcRenderer: { send() {}, on() {} }, webUtils: {},
     }),
   });
   assert.equal(exposed.length, 1);
@@ -191,4 +193,116 @@ test('the existing desktop IPC bridge stays available with its current brand mar
   for (const method of ['minimize', 'close', 'getBackendPort', 'setBackendPort']) {
     assert.equal(typeof exposed[0].api[method], 'function');
   }
+});
+
+test('applyDevTaskbarIdentity sets Windows taskbar AUMID and relaunch icon in unpackaged dev mode only', () => {
+  const { applyDevTaskbarIdentity, DEV_WINDOWS_APP_USER_MODEL_ID } = require('../src/desktop-identity.cjs');
+  const iconPath = path.join(__dirname, '../src/icon.ico');
+  const calls = [];
+  const win = { setAppDetails(details) { calls.push(details); } };
+
+  const applied = applyDevTaskbarIdentity(win, iconPath, {
+    app: { isPackaged: false },
+    platform: 'win32',
+    execPath: 'C:\\electron\\electron.exe',
+    appDir: 'G:\\xwechat\\desktop',
+  });
+  assert.equal(applied, true);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], {
+    appId: DEV_WINDOWS_APP_USER_MODEL_ID,
+    appIconPath: path.resolve(iconPath),
+    appIconIndex: 0,
+    relaunchCommand: `"C:\\electron\\electron.exe" "${path.resolve('G:\\xwechat\\desktop')}"`,
+    relaunchDisplayName: 'xwechat',
+  });
+
+  // Packaged builds, non-Windows, missing icons, and asar-embedded paths must be skipped.
+  assert.equal(applyDevTaskbarIdentity(win, iconPath, { app: { isPackaged: true }, platform: 'win32' }), false);
+  assert.equal(applyDevTaskbarIdentity(win, iconPath, { app: { isPackaged: false }, platform: 'darwin' }), false);
+  assert.equal(applyDevTaskbarIdentity(win, '', { app: { isPackaged: false }, platform: 'win32' }), false);
+  assert.equal(applyDevTaskbarIdentity(win, path.join(__dirname, '../src/nonexistent.ico'), { app: { isPackaged: false }, platform: 'win32' }), false);
+  assert.equal(applyDevTaskbarIdentity(win, 'C:\\app\\resources\\app.asar\\src\\icon.ico', { app: { isPackaged: false }, platform: 'win32' }), false);
+  assert.equal(applyDevTaskbarIdentity({}, iconPath, { app: { isPackaged: false }, platform: 'win32' }), false);
+  assert.equal(
+    applyDevTaskbarIdentity(
+      { isDestroyed: () => true, setAppDetails(details) { calls.push(details); } },
+      iconPath,
+      { app: { isPackaged: false }, platform: 'win32' }
+    ),
+    false
+  );
+  assert.equal(calls.length, 1);
+});
+
+test('preload exposes isSoftwareCompositing across all window roles from renderer argv', () => {
+  const preloadSource = fs.readFileSync(path.join(__dirname, '../src/preload.cjs'), 'utf8');
+  const load = (argv) => {
+    let api = null;
+    vm.runInNewContext(preloadSource, {
+      process: { platform: 'win32', argv },
+      require: () => ({
+        contextBridge: { exposeInMainWorld(_name, exposed) { api = exposed; } },
+        ipcRenderer: { send() {}, on() {}, invoke: () => Promise.resolve(null), removeListener() {} },
+        webUtils: { getPathForFile: () => '' },
+      }),
+    });
+    return api;
+  };
+  for (const roleArg of [[], ['--xwechat-session-window'], ['--xwechat-forward-window'], ['--xwechat-media-preview-window']]) {
+    assert.equal(load(['electron', '--disable-gpu-compositing', ...roleArg]).isSoftwareCompositing, true);
+    assert.equal(load(['electron', ...roleArg]).isSoftwareCompositing, false);
+  }
+});
+
+test('setupChildWindowBranding hides unpackaged win32 popups until dev taskbar identity is applied, then shows them', () => {
+  const { EventEmitter } = require('node:events');
+  const brandingStart = mainSource.indexOf('function setupChildWindowBranding(');
+  const brandingEnd = mainSource.indexOf('function createMainWindow()', brandingStart);
+  assert.ok(brandingStart >= 0 && brandingEnd > brandingStart);
+
+  class FakeWin extends EventEmitter {
+    constructor(name) {
+      super();
+      this.name = name;
+      this.title = 'xwechat';
+      this.webContents = new EventEmitter();
+      this.webContents.setWindowOpenHandler = (fn) => { this.openHandler = fn; };
+    }
+    setTitle(t) { this.title = t; }
+    isDestroyed() { return false; }
+    show() { this.events.push('show'); }
+  }
+
+  const runCase = ({ isPackaged, platform }) => {
+    const events = [];
+    const context = {
+      URL,
+      appLock: null,
+      auxiliaryWindows: new Set(),
+      app: { isPackaged },
+      process: { platform },
+      applyDevTaskbarIdentity(win) { events.push(`identity:${win.name}`); },
+    };
+    vm.createContext(context);
+    vm.runInContext(mainSource.slice(brandingStart, brandingEnd), context);
+
+    const parent = new FakeWin('parent');
+    parent.events = events;
+    context.setupChildWindowBranding(parent, 'C:\\xwechat\\icon.ico');
+    const decision = parent.openHandler({ url: 'https://example.com/' });
+    const child = new FakeWin('child');
+    child.events = events;
+    parent.webContents.emit('did-create-window', child, { url: 'https://example.com/' });
+    return { decision, events };
+  };
+
+  const devWin = runCase({ isPackaged: false, platform: 'win32' });
+  assert.equal(devWin.decision.action, 'allow');
+  assert.equal(devWin.decision.overrideBrowserWindowOptions.show, false);
+  assert.deepEqual(devWin.events, ['identity:parent', 'identity:child', 'show']);
+
+  const pkgWin = runCase({ isPackaged: true, platform: 'win32' });
+  assert.equal('show' in pkgWin.decision.overrideBrowserWindowOptions, false);
+  assert.deepEqual(pkgWin.events, ['identity:parent', 'identity:child']);
 });

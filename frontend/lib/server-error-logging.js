@@ -166,7 +166,7 @@ export const reportServerError = async (context = {}) => {
     message: String(context.message || '').trim(),
     backend_detail: String(context.backendDetail || '').trim(),
     source: String(context.source || '').trim(),
-    page_url: String(window.location?.href || '').trim(),
+    page_url: window.location.pathname.replace(/^\/chat\/[^/]+/, '/chat/:username'),
   }
 
   try {

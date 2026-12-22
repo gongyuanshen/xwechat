@@ -1,5 +1,7 @@
-import { nextTick, ref, toRaw } from 'vue'
+import { nextTick, ref, toRaw, watch } from 'vue'
+import { createSessionDraftStore } from '~/utils/nativeSendHelpers'
 import { showErrorAlert } from '~/composables/useErrorNotice'
+import { appAlert } from '~/composables/useAppDialog'
 
 const CONTEXT_MENU_MARGIN = 8
 
@@ -64,6 +66,12 @@ export const useChatEditing = ({
     })
   }
 
+  watch(contextMenuElement, (el) => {
+    if (el && contextMenu.value.visible) {
+      scheduleContextMenuReposition()
+    }
+  }, { flush: 'post' })
+
   const openMediaContextMenu = (event, message, kind) => {
     if (!process.client) return
     event.preventDefault()
@@ -118,7 +126,7 @@ export const useChatEditing = ({
     try {
       const text = String(message?.content || '').trim()
       if (!text) {
-        window.alert('该消息没有可复制的文本')
+        void appAlert('该消息没有可复制的文本')
         return
       }
       const ok = await copyTextToClipboard(text)
@@ -194,6 +202,8 @@ export const useChatEditing = ({
   }
 
   return {
+    // Account changes unmount the composer while the next session list loads.
+    draftStore: createSessionDraftStore(),
     contextMenu,
     contextMenuElement,
     closeContextMenu,

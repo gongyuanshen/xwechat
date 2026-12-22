@@ -125,6 +125,8 @@
 
 <script setup>
 import { nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
+import { isImeComposing } from '~/utils/ime'
+import { hasBlockingModal, TOP_PRIORITY_MODAL_SELECTOR } from '~/utils/modal'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -161,6 +163,9 @@ const requestClose = () => {
 const onKeydown = (event) => {
   if (!props.open) return
   if (event.key === 'Escape') {
+    if (event.defaultPrevented || isImeComposing(event) || hasBlockingModal(TOP_PRIORITY_MODAL_SELECTOR)) return
+    event.preventDefault()
+    event.stopPropagation()
     requestClose()
     return
   }
@@ -223,7 +228,6 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
   z-index: 12000;
   padding: 16px;
   background: rgba(25, 25, 25, 0.48);
-  backdrop-filter: blur(2px);
 }
 
 /* 一整块连续表面：不分头/身/脚色带，层级交给字号、留白和发丝线 */

@@ -11,6 +11,44 @@ from .account_workers import AccountFileResponse
 
 
 _attachment_downloads = {}
+LIBRARY_ITEM_KINDS = frozenset({'message', 'report', 'attachment', 'extracted_text', 'favorite', 'biz'})
+
+
+def _validate_structured_source(item_kind, source, row_id):
+    if item_kind == 'favorite':
+        required = {'source_kind', 'favorite_id', 'local_id', 'server_id', 'username', 'anchor',
+                    'text', 'sender', 'create_time', 'render_type'}
+        if (not isinstance(source, dict) or not required.issubset(source)
+                or source['source_kind'] != 'favorite'
+                or not isinstance(source['favorite_id'], str) or not source['favorite_id'].strip()
+                or type(source['local_id']) is not int or source['local_id'] < 1
+                or not isinstance(source['server_id'], str) or not source['server_id'].removeprefix('-').isdigit()
+                or not isinstance(source['username'], str) or not source['username'].strip()
+                or not isinstance(source['anchor'], str) or not source['anchor'].lower().startswith('favorite:')
+                or not isinstance(source['text'], str) or not isinstance(source['sender'], str)
+                or not isinstance(source['render_type'], str) or not source['render_type'].strip()
+                or type(source['create_time']) is not int or source['create_time'] < 0):
+            raise ValueError(f'微信收藏资料来源损坏: {row_id}')
+        original_chat = source.get('original_chat')
+        if original_chat is not None:
+            if (not isinstance(original_chat, dict)
+                    or not isinstance(original_chat.get('username'), str) or not original_chat['username'].strip()
+                    or not isinstance(original_chat.get('anchor'), str) or not original_chat['anchor'].strip()):
+                raise ValueError(f'微信收藏原消息定位损坏: {row_id}')
+    elif item_kind == 'biz':
+        required = {'source_kind', 'username', 'anchor', 'biz_name', 'local_id', 'article_index',
+                    'text', 'sender', 'create_time', 'render_type'}
+        if (not isinstance(source, dict) or not required.issubset(source)
+                or source['source_kind'] != 'biz'
+                or not isinstance(source['username'], str) or not source['username'].strip()
+                or not isinstance(source['anchor'], str) or not source['anchor'].lower().startswith('biz:')
+                or not isinstance(source['biz_name'], str)
+                or type(source['local_id']) is not int or source['local_id'] < 1
+                or type(source['article_index']) is not int or source['article_index'] < 0
+                or not isinstance(source['text'], str) or not isinstance(source['sender'], str)
+                or not isinstance(source['render_type'], str) or not source['render_type'].strip()
+                or type(source['create_time']) is not int or source['create_time'] < 0):
+            raise ValueError(f'公众号资料来源损坏: {row_id}')
 
 
 class LibraryFileResponse(AccountFileResponse):
@@ -66,13 +104,56 @@ class LibraryService:
                 if not isinstance(item, dict) or 'id' not in item:
                     raise ValueError(f'专题版本资料损坏: {row["id"]}')
                 LibraryService.decode({'id': item['id'], 'body': json.dumps(item)}, 'library_item', account)
-        if kind == 'library_item' and value['kind'] == 'extracted_text':
+        if kind == 'library_item':
+            if not isinstance(value['kind'], str) or value['kind'] not in LIBRARY_ITEM_KINDS:
+                raise ValueError(f'资料类型不支持: {kind}/{row["id"]}')
+            if value['kind'] == 'extracted_text':
+                extraction, source = value.get('extraction'), value['source']
+                if (not isinstance(extraction, dict) or not {'status', 'complete', 'extraction_method', 'ocr_units',
+                        'file_hash', 'version', 'ocr_engine', 'cache_token', 'updated'}.issubset(extraction)
+                        or not isinstance(source, dict) or not {'username', 'anchor', 'text', 'sender', 'create_time', 'render_type'}.issubset(source)
+                        or not isinstance(value['content'], str)):
+                    raise ValueError(f'提取文字资料来源损坏: {row["id"]}')
+            elif value['kind'] in {'favorite', 'biz'}:
+                if not isinstance(value['content'], str):
+                    raise ValueError(f'资料正文损坏: {row["id"]}')
+                _validate_structured_source(value['kind'], value['source'], row['id'])
+        return value
+
+    @staticmethod
+    def _ensure_indexes(db):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='records_library_folder'").fetchone() is None:
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS records_library_folder "
+                "ON records(kind, account, json_extract(body, '$.folder_id'), updated)"
+            )
+
+    @staticmethod
+    def decode_summary(row, account):
+        value = json.loads(row['body'])
+        required = {'id', 'account', 'created_at', 'updated_at', 'kind', 'folder_id',
+                    'title', 'source', 'report', 'notes', 'tags', 'verified'}
+        content_type = row['content_type']
+        if (not isinstance(value, dict) or not required.issubset(value) or content_type is None
+                or value['account'] != account or value['id'] != row['id']):
+            raise ValueError(f'资料记录损坏: library_item/{row["id"]}')
+        if not isinstance(value['kind'], str) or value['kind'] not in LIBRARY_ITEM_KINDS:
+            raise ValueError(f'资料类型不支持: library_item/{row["id"]}')
+        if value['kind'] == 'extracted_text':
             extraction, source = value.get('extraction'), value['source']
             if (not isinstance(extraction, dict) or not {'status', 'complete', 'extraction_method', 'ocr_units',
                     'file_hash', 'version', 'ocr_engine', 'cache_token', 'updated'}.issubset(extraction)
                     or not isinstance(source, dict) or not {'username', 'anchor', 'text', 'sender', 'create_time', 'render_type'}.issubset(source)
-                    or not isinstance(value['content'], str)):
+                    or content_type != 'text'):
                 raise ValueError(f'提取文字资料来源损坏: {row["id"]}')
+        elif value['kind'] in {'favorite', 'biz'}:
+            if content_type != 'text':
+                raise ValueError(f'资料正文损坏: {row["id"]}')
+            _validate_structured_source(value['kind'], value['source'], row['id'])
+        value.pop('content', None)
+        value['content_preview'] = row['content_preview'] if row['content_preview'] is not None else ''
+        value['content_length'] = int(row['content_length']) if row['content_length'] is not None else 0
+        value['content_omitted'] = True
         return value
 
     def get(self, db, kind, id, account):
@@ -81,13 +162,29 @@ class LibraryService:
             raise HTTPException(404, '资料记录不存在')
         return self.decode(row, kind, account)
 
-    def list(self, kind, account, folder_id=None):
+    def list(self, kind, account, folder_id=None, *, include_content=None):
         with self.store.connection() as db:
+            self._ensure_indexes(db)
             if folder_id is not None:
                 self.get(db, 'library_folder', folder_id, account)
-            rows = db.execute('SELECT id,body FROM records WHERE kind=? AND account=? ORDER BY updated DESC', (kind, account)).fetchall()
-            records = [self.decode(row, kind, account) for row in rows]
-            return [r for r in records if folder_id is None or r['folder_id'] == folder_id]
+            where = 'kind=? AND account=?'
+            params = [kind, account]
+            if folder_id is not None:
+                where += " AND json_extract(body,'$.folder_id')=?"
+                params.append(folder_id)
+            if kind == 'library_item' and not include_content:
+                rows = db.execute(
+                    "SELECT id, "
+                    "json_remove(body, '$.content', '$.report.answer', '$.report.evidence') AS body, "
+                    "CASE WHEN json_type(body, '$.content')='text' THEN substr(json_extract(body, '$.content'), 1, 240) ELSE NULL END AS content_preview, "
+                    "CASE WHEN json_type(body, '$.content')='text' THEN length(json_extract(body, '$.content')) ELSE NULL END AS content_length, "
+                    "json_type(body, '$.content') AS content_type "
+                    f"FROM records WHERE {where} ORDER BY updated DESC",
+                    params,
+                ).fetchall()
+                return [self.decode_summary(row, account) for row in rows]
+            rows = db.execute(f'SELECT id,body FROM records WHERE {where} ORDER BY updated DESC', params).fetchall()
+            return [self.decode(row, kind, account) for row in rows]
 
     @staticmethod
     def put(db, kind, record):
@@ -129,9 +226,17 @@ class LibraryService:
     def update(self, kind, id, account, fields):
         with self.transaction(account) as (db, account):
             record = self.get(db, kind, id, account)
+            if kind == 'library_folder' and fields.get('search_id') is not None:
+                search = self.get(db, 'library_search', fields['search_id'], account)
+                if search['criteria']['retrieval_mode'] != 'keyword':
+                    raise HTTPException(422, '只能关联关键词搜索。')
             if kind == 'library_item':
                 if 'content' in fields and record['kind'] != 'report':
-                    detail = '提取文字不能修改；可在笔记中记录人工更正。' if record['kind'] == 'extracted_text' else '原始消息内容不能修改'
+                    detail = {
+                        'extracted_text': '提取文字不能修改；可在笔记中记录人工更正。',
+                        'favorite': '原始收藏内容不能修改；可在笔记中记录补充说明。',
+                        'biz': '原始公众号内容不能修改；可在笔记中记录补充说明。',
+                    }.get(record['kind'], '原始消息内容不能修改')
                     raise HTTPException(422, detail)
                 if 'content' in fields:
                     fields = {**fields, 'user_edited': fields['content'] != record['report']['answer']}
@@ -164,6 +269,7 @@ class LibraryService:
                 'changed': sorted(changed, key=lambda change: change['after']['id'])}
 
     def dossier_state(self, db, account, folder_id):
+        self._ensure_indexes(db)
         folder = self.get(db, 'library_folder', folder_id, account)
         rows = db.execute("SELECT id,body FROM records WHERE kind='library_item' AND account=? "
                           "AND json_extract(body,'$.folder_id')=? ORDER BY id", (account, folder_id)).fetchall()
@@ -183,10 +289,35 @@ class LibraryService:
                               "json_extract(body,'$.number') AS number,json_extract(body,'$.created_at') AS created_at "
                               "FROM records WHERE kind='library_version' AND account=? AND json_extract(body,'$.folder_id')=? "
                               "ORDER BY json_extract(body,'$.number') DESC", (account, folder_id)).fetchall()
-            return {'folder_name': folder['name'], 'item_count': len(items), 'token': token,
+            return {'folder_name': folder['name'], 'item_count': len(items), 'token': token, 'search_id': folder.get('search_id'),
                     'versions': [dict(row) for row in rows],
                     'previous_folder_name': latest['folder_name'] if latest else None,
                     'changes': self.compare_items(latest['items'] if latest else [], items)}
+
+    def compare_topic(self, account, folder_id, search, sources, selected):
+        with self.transaction(account) as (db, owner):
+            folder = self.get(db, 'library_folder', folder_id, owner)
+            if folder.get('search_id') != search['id'] or self.get(db, 'library_search', search['id'], owner) != search:
+                raise HTTPException(409, '已关联的搜索已变化，请重新检查。')
+            previous = {}
+            for row in db.execute("SELECT id,body FROM records WHERE kind='library_item' AND account=? "
+                                  "AND json_extract(body,'$.folder_id')=? AND json_extract(body,'$.kind')='message'",
+                                  (owner, folder_id)):
+                source = self.decode(row, 'library_item', owner)['source']
+                previous.setdefault((source['username'], source['anchor']), []).append(source)
+            remaining = []
+            for signature, source in sources.items():
+                saved = previous.get((source['username'], source['anchor']), [])
+                if source in saved:
+                    continue
+                if signature not in selected:
+                    remaining.append(dict(signature=signature, source=source, changed=bool(saved)))
+                    continue
+                now = time.time()
+                self.put(db, 'library_item', dict(id=uuid.uuid4().hex, account=owner, folder_id=folder_id,
+                    kind='message', title=source['text'].strip()[:80] or '消息资料', content=source['text'],
+                    source=source, notes='', tags=[], verified=False, user_edited=False, report=None, created_at=now, updated_at=now))
+            return remaining
 
     def save_version(self, account, folder_id, fields):
         with self.transaction(account) as (db, owner):
@@ -223,7 +354,31 @@ class LibraryService:
                 return item
         raise HTTPException(404, '专题版本中不存在此附件')
 
-    def create_attachment(self, account, fields, resolved):
+    def _archived(self, db, account, folder_id, source):
+        self.get(db, 'library_folder', folder_id, account)
+        row = db.execute(
+            "SELECT id, body FROM records WHERE kind='library_item' AND account=? "
+            "AND json_extract(body,'$.kind')='attachment' AND json_extract(body,'$.folder_id')=? "
+            "AND json_extract(body,'$.source.username')=? AND json_extract(body,'$.source.anchor')=? COLLATE NOCASE "
+            "ORDER BY updated DESC LIMIT 1", (account, folder_id, source['username'], source['anchor'])).fetchone()
+        return self.decode(row, 'library_item', account) if row else None
+
+    def archived_attachment(self, account, folder_id, source):
+        with self.store.connection() as db:
+            item = self._archived(db, account, folder_id, source)
+        if item is None:
+            return None
+        path = self.attachment_path(account, item['id'])
+        try:
+            with path.open('rb') as fp:
+                digest = hashlib.file_digest(fp, 'sha256').hexdigest()
+        except OSError as exc:
+            raise HTTPException(409, '已存在归档记录，但无法读取副本。请先检查资料夹。') from exc
+        if digest != item['attachment']['sha256']:
+            raise HTTPException(409, '已存在的归档副本与保存记录不符，请先检查资料夹。')
+        return item
+
+    def create_attachment(self, account, fields, resolved, *, once=False):
         # Copy outside the short records transaction, so large videos do not
         # block Agent writes. The caller holds an account work reservation.
         with self.store.connection() as db:
@@ -253,9 +408,17 @@ class LibraryService:
                     digest.update(resolved['data'])
                     copied = size
             metadata = {key: resolved[key] for key in ('name', 'kind', 'media_type', 'preservation_note')}
+            if resolved['kind'] == 'image':
+                metadata['image_variant'] = resolved['image_variant']
             metadata.update(size=copied, sha256=digest.hexdigest())
             with self.transaction(account) as (db, owner):
-                self.get(db, 'library_folder', fields['folder_id'], owner)
+                if once:
+                    # A second request can finish copying while a previous reply is still in flight.
+                    db.execute('BEGIN IMMEDIATE')
+                    if self._archived(db, owner, fields['folder_id'], fields['source']):
+                        raise HTTPException(409, '同一消息已归档，请核对已保存的副本。')
+                else:
+                    self.get(db, 'library_folder', fields['folder_id'], owner)
                 now = time.time()
                 item = {**fields, 'id': id, 'account': owner, 'attachment': metadata,
                         'created_at': now, 'updated_at': now}

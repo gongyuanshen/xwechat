@@ -1,6 +1,6 @@
 <template>
   <div ref="host" class="agent-assistant-thread" data-chat-library="ai-elements-vue">
-    <Conversation v-if="mounted" ref="conversation" class="agent-thread-root" :initial="false" resize="instant" aria-label="AI 对话" @scroll.capture="onScroll" @wheel.capture.passive="onWheel" @keydown.capture="onKeydown" @touchstart.capture.passive="onTouchStart" @touchmove.capture.passive="onTouchMove">
+    <Conversation v-if="mounted" ref="conversation" class="agent-thread-root" :initial="false" resize="instant" aria-label="AI 对话" @scroll.capture.passive="onScroll" @wheel.capture.passive="onWheel" @keydown.capture="onKeydown" @touchstart.capture.passive="onTouchStart" @touchmove.capture.passive="onTouchMove">
       <ConversationContent class="agent-message-list">
         <slot v-if="!messages.length" name="welcome" />
         <Message v-for="message in messages" :key="message.id" :from="message.role" class="agent-message">

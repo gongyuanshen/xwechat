@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from ..account_workers import account_to_thread
 from ..logging_config import get_logger
 from ..media_helpers import (
     _collect_emoticon_download_catalog,
@@ -26,12 +27,11 @@ from ..media_helpers import (
     _try_fetch_emoticon_from_remote,
     _try_find_decrypted_resource,
 )
-from ..path_fix import PathFixRoute
 from ..key_store import upsert_account_keys_in_store
 
 logger = get_logger(__name__)
 
-router = APIRouter(route_class=PathFixRoute)
+router = APIRouter()
 
 
 def _media_key_log_metadata(*, xor_key: Optional[str] = None, aes_key: Optional[str] = None) -> dict:
@@ -67,11 +67,8 @@ def _is_valid_cached_emoji(path) -> bool:
     if not data:
         return False
 
-    try:
-        if len(data) >= 8 and data[4:8] == b"ftyp":
-            return True
-    except Exception:
-        pass
+    if isinstance(data, (bytes, bytearray, memoryview)) and len(data) >= 8 and bytes(data[4:8]) == b"ftyp":
+        return True
 
     media_type = _detect_image_media_type(data[:32])
     if media_type == "application/octet-stream":
@@ -137,7 +134,7 @@ class MediaDecryptRequest(BaseModel):
 
 
 @router.post("/api/media/keys", summary="保存图片解密密钥")
-async def save_media_keys_api(request: MediaKeysSaveRequest):
+def save_media_keys_api(request: MediaKeysSaveRequest):
     """手动保存图片解密密钥
 
     参数:
@@ -178,8 +175,12 @@ async def save_media_keys_api(request: MediaKeysSaveRequest):
             image_xor_key=f"0x{xor_int:02X}",
             image_aes_key=aes_str[:16] if aes_str else "",
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning(
+            "[media] failed to sync media keys into key store for account=%s: %s",
+            account_dir.name,
+            exc,
+        )
     logger.info(
         "[media] save_media_keys done: account=%s keys=%s",
         account_dir.name,
@@ -195,7 +196,7 @@ async def save_media_keys_api(request: MediaKeysSaveRequest):
 
 
 @router.post("/api/media/decrypt_all", summary="批量解密所有图片资源")
-async def decrypt_all_media(request: MediaDecryptRequest):
+def decrypt_all_media(request: MediaDecryptRequest):
     """批量解密所有图片资源到 output/databases/{账号}/resource 目录
 
     解密后的图片按MD5哈希命名，存储在 resource/{md5前2位}/{md5}.{ext} 路径下。
@@ -335,7 +336,7 @@ async def decrypt_all_media(request: MediaDecryptRequest):
 
 
 @router.get("/api/media/resource/{md5}", summary="获取已解密的资源文件")
-async def get_decrypted_resource(md5: str, account: Optional[str] = None):
+def get_decrypted_resource(md5: str, account: Optional[str] = None):
     """直接从解密资源目录获取图片
 
     如果资源已解密，直接返回解密后的文件。
@@ -467,7 +468,7 @@ async def decrypt_all_media_stream(
             yield sse({"type": "scanning", "message": "正在扫描图片文件..."})
             await asyncio.sleep(0)
 
-            dat_files = _collect_all_dat_files(wxid_dir)
+            dat_files = await account_to_thread(account_dir, _collect_all_dat_files, wxid_dir)
             total_files = len(dat_files)
             scan_elapsed_ms = round((time.perf_counter() - scan_started_at) * 1000, 1)
             logger.info(
@@ -842,7 +843,11 @@ async def download_all_emojis_stream(
             yield sse({"type": "scanning", "message": "正在扫描表情资源..."})
             await asyncio.sleep(0)
 
-            candidate_map, scan_stats = _collect_emoticon_download_catalog(account_dir)
+            candidate_map, scan_stats = await account_to_thread(
+                account_dir,
+                _collect_emoticon_download_catalog,
+                account_dir,
+            )
             md5_list = list(candidate_map.keys())
             total_files = len(md5_list)
             scan_elapsed_ms = round((time.perf_counter() - scan_started_at) * 1000, 1)

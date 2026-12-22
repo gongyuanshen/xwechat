@@ -1,6 +1,6 @@
 """Verify real live labels on artificial single/group messages, never private chats.
 
-Reads only the currently selected provider through ReadOnlyModelSettings. All
+Requires an explicit isolated test configuration; never opens application settings. All
 labels, usage, events and reports are written beneath this checkout's tmp folder.
 Three explicit requests: one peer message, new peer messages with context,
 then other group members' messages. A failure stops the run without retries.
@@ -22,11 +22,10 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 
-from verify_chat_insights_model import (ACCOUNT, PEER, GROUP, SELF, AcceptanceSetupError,
-    ReadOnlyModelSettings, artificial_reader, sample_messages)
+from ai_validation import AcceptanceSetupError, isolated_model
+from verify_chat_insights_model import ACCOUNT, PEER, GROUP, SELF, artificial_reader, sample_messages
 from wechat_decrypt_tool.ai import insights, insight_label_stream, insight_live
-from wechat_decrypt_tool.ai.model_selection import SelectedModel
-from wechat_decrypt_tool.ai.providers import ModelService, audit_task_id
+from wechat_decrypt_tool.ai.providers import audit_task_id
 from wechat_decrypt_tool.ai.service import AIService
 from wechat_decrypt_tool.ai.storage import AIStore
 
@@ -36,25 +35,12 @@ def ref(item):
                 fingerprint=hashlib.sha256(item['text'].encode()).hexdigest())
 
 
-async def run(settings_path, output, preflight=False):
+async def run(settings_path, output, preflight=False, approval=None):
     store = AIStore(output / 'ai')
-    settings = ReadOnlyModelSettings(settings_path, store)
-    choice = settings.get('selected_model', 'global')
-    if not choice or choice.get('unavailable'):
-        raise AcceptanceSetupError('The globally selected model is missing or unavailable')
-    choice = SelectedModel.model_validate({k: v for k, v in choice.items() if k != 'id'}).model_dump()
-    settings.profile_id = choice['profile_id']
-    models = ModelService(settings)
-    catalog_path = settings_path.parent / 'models-dev.json'
-    if catalog_path.is_file():
-        catalog = json.loads(catalog_path.read_text(encoding='utf-8'))
-        models.metadata.data = catalog['data']
-        models.metadata.updated_at = float(catalog['updated_at'])
-    profile = models.resolve_turn(choice['profile_id'], choice['model_id'], choice['reasoning_effort'],
-                                  choice['thinking_mode'], choice['thinking_budget'])
+    models, profile, choice = isolated_model(settings_path, store, 'recognition', preflight, approval, account=ACCOUNT)
     mode = insight_label_stream.delivery_mode(profile)
     report = dict(synthetic_only=True, model=profile['model'], provider=profile.get('provider'),
-                  delivery_mode=mode, settings_read='immutable read-only; credentials in memory only',
+                  delivery_mode=mode, settings_read='explicit isolated test configuration',
                   model_inference_enabled=not preflight, cases=[],
                   limits='Execution and evidence validation; not a measurement of classification accuracy')
     if preflight:
@@ -79,7 +65,7 @@ async def run(settings_path, output, preflight=False):
                 yield response
 
     async def case(name, username, items, context):
-        scope = dict(account=ACCOUNT, username=username, engine='api', selected_model=choice)
+        scope = dict(account=ACCOUNT, username=username, selected_model=choice)
         await live.settings(scope | dict(enabled=True))
         started = time.time()
         batch = live.create_batch(scope | dict(messages=[ref(item) for item in items],
@@ -158,9 +144,9 @@ async def run(settings_path, output, preflight=False):
 
 
 def main():
-    from wechat_decrypt_tool.app_paths import get_output_dir
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--settings-db', type=Path, default=get_output_dir() / 'ai' / 'ai.sqlite3')
+    parser.add_argument('--model-config', type=Path, help='Isolated ProviderInput JSON under tmp; no credentials')
+    parser.add_argument('--approve-recipient', help='Explicit destination for sending synthetic inputs (may incur charges)')
     parser.add_argument('--output', type=Path, required=True, help='New output directory inside this checkout tmp')
     parser.add_argument('--preflight', action='store_true', help='Read model settings only; no model request')
     args = parser.parse_args()
@@ -176,9 +162,7 @@ def main():
     logging.getLogger('httpcore').setLevel(logging.CRITICAL)
     started = time.monotonic()
     try:
-        if not args.settings_db.is_file():
-            raise AcceptanceSetupError('The AI settings database is missing')
-        report = asyncio.run(run(args.settings_db, output, args.preflight))
+        report = asyncio.run(run(args.model_config, output, args.preflight, args.approve_recipient))
     except Exception as error:
         path = output / 'report.json'
         report = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}

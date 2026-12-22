@@ -1,17 +1,35 @@
 from typing import Optional
 import psutil
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, HTTPException, Response
 
+from ..access_control import local_only
 from ..logging_config import get_logger
-from ..path_fix import PathFixRoute
 
 logger = get_logger(__name__)
 
-router = APIRouter(route_class=PathFixRoute)
+router = APIRouter()
+
+
+@router.get("/api/wechat/discover", dependencies=[Depends(local_only)], summary="查找本机微信正在使用的资料目录")
+def discover_wechat(response: Response):
+    from ..wechat_detection import discover_running_wechat
+
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return discover_running_wechat()
+    except NotImplementedError:
+        raise HTTPException(400, detail={"code": "WECHAT_DISCOVERY_UNSUPPORTED", "message": "运行目录检测仅支持 Windows"}) from None
+    except (PermissionError, psutil.AccessDenied):
+        raise HTTPException(403, detail={"code": "WECHAT_DISCOVERY_DENIED", "message": "无权核对微信目录，请确认两个应用的运行权限一致"}) from None
+    except psutil.NoSuchProcess:
+        raise HTTPException(409, detail={"code": "WECHAT_DISCOVERY_CHANGED", "message": "检测期间微信进程已变化，请重新检测"}) from None
+    except (psutil.Error, OSError) as exc:
+        logger.error("微信目录检测失败: %s, winerror=%s", type(exc).__name__, getattr(exc, "winerror", None))
+        raise HTTPException(503, detail={"code": "WECHAT_DISCOVERY_FAILED", "message": "系统未能完成微信目录检测"}) from None
 
 
 @router.get("/api/wechat-detection", summary="详细检测微信安装信息")
-async def detect_wechat_detailed(data_root_path: Optional[str] = None):
+def detect_wechat_detailed(data_root_path: Optional[str] = None):
     """详细检测微信安装信息，包括版本、路径、消息目录等。"""
     logger.info("开始执行微信检测")
     try:
@@ -64,7 +82,7 @@ async def detect_wechat_detailed(data_root_path: Optional[str] = None):
 
 
 @router.get("/api/current-account", summary="检测当前登录账号")
-async def detect_current_account(data_root_path: Optional[str] = None):
+def detect_current_account(data_root_path: Optional[str] = None):
     """检测当前登录的微信账号"""
     logger.info("开始检测当前登录账号")
     try:
@@ -88,7 +106,7 @@ async def detect_current_account(data_root_path: Optional[str] = None):
 
 
 @router.get("/api/wechat/status", summary="检查微信运行状态")
-async def check_wechat_status():
+def check_wechat_status():
     """
     检查系统微信主进程状态
     逻辑：

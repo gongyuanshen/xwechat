@@ -6,6 +6,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -15,7 +16,23 @@ from starlette.requests import Request
 
 from ..access_control import require_local_request, require_strict_local_request
 from ..logging_config import get_log_file_path, get_logger
+from ..mcp.snippets import build_mcp_client_snippets_payload
+from ..mcp_clients import (
+    McpClientConflictError,
+    McpClientNotFoundError,
+    McpClientValidationError,
+    create_mcp_client,
+    disable_legacy_mcp_token,
+    get_active_mcp_client,
+    is_legacy_shared_token_active,
+    list_mcp_clients_state,
+    migrate_legacy_mcp_token,
+    revoke_mcp_client,
+    rotate_mcp_client_token,
+    update_mcp_client,
+)
 from ..network_access import get_lan_access_host
+from ..request_logging import redact_sensitive_query_text
 from ..runtime_settings import (
     LAN_BACKEND_HOST,
     LOOPBACK_BACKEND_HOST,
@@ -41,6 +58,7 @@ logger = get_logger(__name__)
 
 DEFAULT_BACKEND_PORT = 10392
 _PORT_CHANGE_IN_PROGRESS = False
+_PORT_CHANGE_LOCK = threading.Lock()
 
 
 def _format_host_for_url(host: str) -> str:
@@ -95,7 +113,8 @@ _LOG_DETAIL_MAX_LEN = 1000
 def _sanitize_log_field(value: object, *, max_len: int, default: str = "") -> str:
     if value is None:
         return default
-    text = _LOG_CONTROL_CHARS_RE.sub(" ", str(value)).strip()
+    # Fetch errors can echo the full request URL in the message as well as the URL field.
+    text = redact_sensitive_query_text(_LOG_CONTROL_CHARS_RE.sub(" ", str(value)).strip())
     if not text:
         return default
     if len(text) <= max_len:
@@ -109,13 +128,13 @@ def _get_current_log_file_path() -> Path:
     log_file = Path(get_log_file_path())
     try:
         log_file.parent.mkdir(parents=True, exist_ok=True)
-    except Exception:
-        pass
+    except OSError as exc:
+        logger.warning("Failed to create log directory %s: %s", log_file.parent, exc)
     if not log_file.exists():
         try:
             log_file.touch(exist_ok=True)
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.warning("Failed to create log file %s: %s", log_file, exc)
     return log_file
 
 
@@ -151,8 +170,8 @@ async def _wait_for_backend_ready(health_url: str, timeout_s: float = 30.0) -> b
                 resp = await client.get(health_url)
                 if resp.status_code < 500:
                     return True
-            except Exception:
-                pass
+            except (httpx.HTTPError, OSError) as exc:
+                logger.debug("Backend health probe not ready yet (%s): %s", health_url, exc)
             await asyncio.sleep(0.3)
     return False
 
@@ -240,14 +259,14 @@ async def _exit_process_after(delay_s: float) -> None:
 
 
 @router.get("/api/admin/log-file", summary="获取当前后端日志文件路径")
-async def get_backend_log_file(request: Request) -> dict:
+def get_backend_log_file(request: Request) -> dict:
     require_local_request(request, allow_remote_opt_in=True, detail=_LOCAL_ACCESS_ERROR_DETAIL)
     log_file = _get_current_log_file_path()
     return {"path": str(log_file), "exists": log_file.exists()}
 
 
 @router.post("/api/admin/log-file/open", summary="打开当前后端日志文件（默认仅本机；远程模式可用）")
-async def open_backend_log_file(request: Request) -> dict:
+def open_backend_log_file(request: Request) -> dict:
     require_local_request(request, allow_remote_opt_in=True, detail=_LOCAL_ACCESS_ERROR_DETAIL)
 
     log_file = _get_current_log_file_path()
@@ -260,7 +279,7 @@ async def open_backend_log_file(request: Request) -> dict:
 
 
 @router.post("/api/admin/log-frontend-server-error", summary="记录前端感知到的服务器错误")
-async def log_frontend_server_error(payload: dict, request: Request) -> dict:
+def log_frontend_server_error(payload: dict, request: Request) -> dict:
     require_local_request(request, allow_remote_opt_in=True, detail=_LOCAL_ACCESS_ERROR_DETAIL)
 
     data = payload if isinstance(payload, dict) else {}
@@ -300,14 +319,14 @@ async def log_frontend_server_error(payload: dict, request: Request) -> dict:
 
 
 @router.get("/api/admin/port", summary="获取后端端口（用于前端设置页）")
-async def get_backend_port(request: Request) -> dict:
+def get_backend_port(request: Request) -> dict:
     require_local_request(request, allow_remote_opt_in=True, detail=_LOCAL_ACCESS_ERROR_DETAIL)
     port, source = read_effective_backend_port(default=DEFAULT_BACKEND_PORT)
     return {"port": port, "source": source, "default_port": DEFAULT_BACKEND_PORT}
 
 
 @router.get("/api/admin/mcp-access", summary="获取 MCP 局域网接入状态")
-async def get_mcp_access(request: Request) -> dict:
+def get_mcp_access(request: Request) -> dict:
     require_local_request(request, allow_remote_opt_in=True, detail=_LOCAL_ACCESS_ERROR_DETAIL)
     host, source = read_effective_backend_host(default=default_backend_host())
     port, port_source = read_effective_backend_port(default=DEFAULT_BACKEND_PORT)
@@ -325,10 +344,23 @@ async def get_mcp_access(request: Request) -> dict:
 
 
 @router.get("/api/admin/mcp-token", summary="获取 MCP token（仅本机）")
-async def get_mcp_token(request: Request) -> dict:
+def get_mcp_token(request: Request) -> dict:
     require_strict_local_request(request, detail=_LOCAL_ACCESS_ERROR_DETAIL)
 
     from ..runtime_settings import ensure_mcp_token
+
+    state = list_mcp_clients_state()
+    legacy_status = state["legacy_shared_token_status"]
+    legacy_active = bool(state["legacy_token_active"])
+    if not legacy_active:
+        return {
+            "success": True,
+            "token": "",
+            "source": legacy_status,
+            "env_file": None,
+            "legacy_shared_token_status": legacy_status,
+            "legacy_token_active": False,
+        }
 
     token, source = ensure_mcp_token()
     env_file = write_mcp_token_env_file(token)
@@ -337,12 +369,20 @@ async def get_mcp_token(request: Request) -> dict:
         "token": token,
         "source": source,
         "env_file": str(env_file) if env_file else None,
+        "legacy_shared_token_status": legacy_status,
+        "legacy_token_active": True,
     }
 
 
 @router.post("/api/admin/mcp-token/reset", summary="重置 MCP token（仅本机）")
-async def reset_mcp_token_endpoint(request: Request) -> dict:
+def reset_mcp_token_endpoint(request: Request) -> dict:
     require_strict_local_request(request, detail=_LOCAL_ACCESS_ERROR_DETAIL)
+
+    if not is_legacy_shared_token_active():
+        raise HTTPException(
+            status_code=409,
+            detail="旧共享 MCP Token 已停用或已启用客户端独立授权，请在客户端授权中创建和管理凭据。",
+        )
 
     previous, previous_source = read_effective_mcp_token()
     token = reset_mcp_token()
@@ -355,7 +395,152 @@ async def reset_mcp_token_endpoint(request: Request) -> dict:
         "previous_source": previous_source,
         "source": "reset",
         "env_file": str(env_file) if env_file else None,
+        "legacy_shared_token_status": "active_legacy",
+        "legacy_token_active": True,
     }
+
+
+@router.get("/api/admin/mcp-skill-bundle", summary="获取 MCP skill 文档（仅本机）")
+def get_admin_mcp_skill_bundle(request: Request) -> dict:
+    require_strict_local_request(request, detail=_LOCAL_ACCESS_ERROR_DETAIL)
+
+    from .mcp import _read_skill_bundle
+
+    payload = _read_skill_bundle()
+    if payload.get("status") != "success":
+        raise HTTPException(status_code=404, detail=str(payload.get("message") or "Skill not found."))
+    return payload
+
+
+@router.get("/api/admin/mcp-clients", summary="获取 MCP 客户端授权列表（仅本机）")
+def get_mcp_clients_endpoint(request: Request) -> dict:
+    require_strict_local_request(request, detail=_LOCAL_ACCESS_ERROR_DETAIL)
+    return list_mcp_clients_state()
+
+
+def _attach_mcp_client_snippets(result: dict, *, raw_token: str | None = None) -> dict:
+    client = result.get("client")
+    if not isinstance(client, dict):
+        return result
+    port, _ = read_effective_backend_port(default=DEFAULT_BACKEND_PORT)
+    return {
+        **result,
+        "config_snippets": build_mcp_client_snippets_payload(
+            client=client,
+            port=port,
+            raw_token=raw_token,
+        ),
+    }
+
+
+@router.post("/api/admin/mcp-clients", summary="创建 MCP 客户端并签发一次性凭据（仅本机）")
+def create_mcp_client_endpoint(payload: dict, request: Request) -> dict:
+    require_strict_local_request(request, detail=_LOCAL_ACCESS_ERROR_DETAIL)
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象。")
+    try:
+        result = create_mcp_client(
+            name=payload.get("name"),
+            allowed_accounts=payload.get("allowed_accounts", []),
+            allowed_conversations=payload.get("allowed_conversations"),
+            all_conversations_accounts=payload.get("all_conversations_accounts"),
+            allowed_tools=payload.get("allowed_tools"),
+        )
+    except McpClientValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _attach_mcp_client_snippets(result, raw_token=result.get("token"))
+
+
+@router.put("/api/admin/mcp-clients/{client_id}", summary="更新 MCP 客户端授权范围（仅本机）")
+def update_mcp_client_endpoint(client_id: str, payload: dict, request: Request) -> dict:
+    require_strict_local_request(request, detail=_LOCAL_ACCESS_ERROR_DETAIL)
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象。")
+
+    kwargs: dict = {}
+    for field in ("name", "allowed_accounts", "allowed_conversations", "all_conversations_accounts", "allowed_tools"):
+        if field in payload:
+            kwargs[field] = payload[field]
+
+    try:
+        return update_mcp_client(client_id, **kwargs)
+    except McpClientNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except McpClientConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except McpClientValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/api/admin/mcp-clients/{client_id}/config-snippets", summary="获取单个 MCP 客户端只读配置片段预览（仅本机）")
+def get_mcp_client_config_snippets_endpoint(client_id: str, request: Request) -> dict:
+    require_strict_local_request(request, detail=_LOCAL_ACCESS_ERROR_DETAIL)
+    try:
+        client = get_active_mcp_client(client_id)
+    except McpClientNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except McpClientConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    port, _ = read_effective_backend_port(default=DEFAULT_BACKEND_PORT)
+    return {
+        "status": "success",
+        "client": client,
+        "config_snippets": build_mcp_client_snippets_payload(
+            client=client,
+            port=port,
+            raw_token=None,
+        ),
+    }
+
+
+@router.post("/api/admin/mcp-clients/{client_id}/rotate", summary="轮换单个 MCP 客户端凭据（仅本机）")
+def rotate_mcp_client_endpoint(client_id: str, request: Request) -> dict:
+    require_strict_local_request(request, detail=_LOCAL_ACCESS_ERROR_DETAIL)
+    try:
+        result = rotate_mcp_client_token(client_id)
+    except McpClientNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except McpClientConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return _attach_mcp_client_snippets(result, raw_token=result.get("token"))
+
+
+@router.post("/api/admin/mcp-clients/{client_id}/revoke", summary="撤销 MCP 客户端凭据（仅本机）")
+def revoke_mcp_client_endpoint(client_id: str, request: Request) -> dict:
+    require_strict_local_request(request, detail=_LOCAL_ACCESS_ERROR_DETAIL)
+    try:
+        return revoke_mcp_client(client_id)
+    except McpClientNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/api/admin/mcp-clients/legacy-migrate", summary="迁移旧共享 MCP 凭据到客户端凭据（仅本机）")
+def migrate_legacy_mcp_token_endpoint(payload: dict, request: Request) -> dict:
+    require_strict_local_request(request, detail=_LOCAL_ACCESS_ERROR_DETAIL)
+    data = payload if isinstance(payload, dict) else {}
+    disable_only = bool(data.get("disable_only", False))
+    try:
+        result = migrate_legacy_mcp_token(
+            name=data.get("name"),
+            allowed_accounts=data.get("allowed_accounts"),
+            allowed_conversations=data.get("allowed_conversations"),
+            all_conversations_accounts=data.get("all_conversations_accounts"),
+            allowed_tools=data.get("allowed_tools"),
+            disable_only=disable_only,
+        )
+    except McpClientValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    write_mcp_token_env_file(None)
+    return _attach_mcp_client_snippets(result, raw_token=result.get("token"))
+
+
+@router.post("/api/admin/mcp-clients/legacy-disable", summary="停用旧共享 MCP 凭据（仅本机）")
+def disable_legacy_mcp_token_endpoint(request: Request) -> dict:
+    require_strict_local_request(request, detail=_LOCAL_ACCESS_ERROR_DETAIL)
+    result = disable_legacy_mcp_token()
+    write_mcp_token_env_file(None)
+    return result
 
 
 @router.post("/api/admin/port", summary="修改后端端口并重启（默认仅本机；远程模式可用）")
@@ -363,8 +548,9 @@ async def set_backend_port(payload: dict, request: Request, background_tasks: Ba
     require_local_request(request, allow_remote_opt_in=True, detail=_LOCAL_ACCESS_ERROR_DETAIL)
 
     global _PORT_CHANGE_IN_PROGRESS
-    if _PORT_CHANGE_IN_PROGRESS:
-        raise HTTPException(status_code=409, detail="端口切换中，请稍后重试")
+    with _PORT_CHANGE_LOCK:
+        if _PORT_CHANGE_IN_PROGRESS:
+            raise HTTPException(status_code=409, detail="端口切换中，请稍后重试")
 
     raw = payload.get("port") if isinstance(payload, dict) else None
     try:
@@ -392,7 +578,10 @@ async def set_backend_port(payload: dict, request: Request, background_tasks: Ba
         raise HTTPException(status_code=409, detail=f"端口 {next_port} 已被占用，请换一个端口")
 
     proc = None
-    _PORT_CHANGE_IN_PROGRESS = True
+    with _PORT_CHANGE_LOCK:
+        if _PORT_CHANGE_IN_PROGRESS:
+            raise HTTPException(status_code=409, detail="端口切换中，请稍后重试")
+        _PORT_CHANGE_IN_PROGRESS = True
     try:
         try:
             proc = _spawn_backend_process(next_port)
@@ -424,16 +613,18 @@ async def set_backend_port(payload: dict, request: Request, background_tasks: Ba
             "env_file": str(env_file) if env_file else None,
         }
     finally:
-        _PORT_CHANGE_IN_PROGRESS = False
+        with _PORT_CHANGE_LOCK:
+            _PORT_CHANGE_IN_PROGRESS = False
 
 
 @router.post("/api/admin/mcp-access", summary="开启或关闭 MCP 局域网接入并重启后端（默认仅本机；远程模式可用）")
-async def set_mcp_access(payload: dict, request: Request, background_tasks: BackgroundTasks) -> dict:
+def set_mcp_access(payload: dict, request: Request, background_tasks: BackgroundTasks) -> dict:
     require_local_request(request, allow_remote_opt_in=True, detail=_LOCAL_ACCESS_ERROR_DETAIL)
 
     global _PORT_CHANGE_IN_PROGRESS
-    if _PORT_CHANGE_IN_PROGRESS:
-        raise HTTPException(status_code=409, detail="后端切换中，请稍后重试")
+    with _PORT_CHANGE_LOCK:
+        if _PORT_CHANGE_IN_PROGRESS:
+            raise HTTPException(status_code=409, detail="后端切换中，请稍后重试")
 
     enabled = bool(payload.get("enabled")) if isinstance(payload, dict) else False
     next_host = LAN_BACKEND_HOST if enabled else LOOPBACK_BACKEND_HOST
@@ -454,7 +645,10 @@ async def set_mcp_access(payload: dict, request: Request, background_tasks: Back
             **_get_mcp_access_urls(int(current_port), next_host),
         }
 
-    _PORT_CHANGE_IN_PROGRESS = True
+    with _PORT_CHANGE_LOCK:
+        if _PORT_CHANGE_IN_PROGRESS:
+            raise HTTPException(status_code=409, detail="后端切换中，请稍后重试")
+        _PORT_CHANGE_IN_PROGRESS = True
     try:
         write_backend_host_setting(next_host)
         env_file = write_backend_host_env_file(next_host)
@@ -476,4 +670,5 @@ async def set_mcp_access(payload: dict, request: Request, background_tasks: Back
             **_get_mcp_access_urls(int(current_port), next_host),
         }
     finally:
-        _PORT_CHANGE_IN_PROGRESS = False
+        with _PORT_CHANGE_LOCK:
+            _PORT_CHANGE_IN_PROGRESS = False

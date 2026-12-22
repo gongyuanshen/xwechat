@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import time
-from typing import Annotated, Literal
+from typing import Annotated
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
@@ -15,8 +15,14 @@ def nonblank(value: str) -> str:
     return value
 
 
+def short_label(value: str) -> str:
+    if value.casefold() == "null":
+        raise ValueError("无法判断时应返回 JSON null，不能用字符串代替")
+    return nonblank(value)
+
+
 Nonblank = Annotated[str, Field(min_length=1), AfterValidator(nonblank)]
-ShortLabel = Annotated[str, Field(min_length=1, max_length=4), AfterValidator(nonblank)]
+ShortLabel = Annotated[str, Field(min_length=1, max_length=4), AfterValidator(short_label)]
 
 
 class StrictModel(BaseModel):
@@ -33,14 +39,11 @@ class InsightTaskInput(StrictModel):
     member_username: str = ""
     start: int = Field(ge=0)
     end: int = Field(ge=0)
-    engine: Literal['api', 'laya'] = 'api'
     selected_model: InsightSelectedModel | None = None
     reuse_existing: bool = True
 
     @model_validator(mode="after")
     def validate_range_and_member(self):
-        if self.engine == 'laya' and self.selected_model is not None:
-            raise ValueError('本地 Laya 不能同时指定 API 模型')
         if self.end <= self.start:
             raise ValueError("结束时间必须晚于开始时间")
         if self.end > int(time.time()):
@@ -61,6 +64,10 @@ class EvidenceText(StrictModel):
         if self.text.strip() and not self.sources:
             raise ValueError("非空结论必须提供原文出处")
         return self
+
+
+class PortraitPoint(EvidenceText):
+    sources: list[Nonblank] = Field(min_length=1, max_length=2)
 
 
 class Score(StrictModel):
@@ -93,13 +100,32 @@ class MBTI(StrictModel):
 
 class Portrait(StrictModel):
     summary: EvidenceText
-    topics: list[EvidenceText]
-    communication: list[EvidenceText]
+    topics: list[PortraitPoint] = Field(max_length=4)
+    communication: list[PortraitPoint] = Field(max_length=4)
     mood: EvidenceText | None
     traits: Traits
     affinity: Score | None
     mbti: MBTI | None
     uncertain: list[Nonblank]
+
+
+# These keys remain required. Do not ask a constrained decoder to generate ineligible estimates.
+class ShortPortrait(Portrait):
+    mbti: None
+
+
+class MemberPortrait(Portrait):
+    affinity: None
+
+
+class GroupPortrait(MemberPortrait):
+    mbti: None
+
+
+def portrait_schema(*, allow_affinity, allow_mbti):
+    if allow_affinity:
+        return Portrait if allow_mbti else ShortPortrait
+    return MemberPortrait if allow_mbti else GroupPortrait
 
 
 class MessageLabel(StrictModel):
@@ -123,14 +149,7 @@ class LabelsOutput(StrictModel):
 class LiveScope(StrictModel):
     account: Nonblank
     username: Nonblank
-    engine: Literal['api', 'laya'] = 'api'
     selected_model: InsightSelectedModel | None = None
-
-    @model_validator(mode='after')
-    def validate_engine(self):
-        if self.engine == 'laya' and self.selected_model is not None:
-            raise ValueError('本地 Laya 不能同时指定 API 模型')
-        return self
 
 
 class LiveMessageRef(StrictModel):

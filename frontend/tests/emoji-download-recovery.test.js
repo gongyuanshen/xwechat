@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import MessageContent from '~/components/chat/MessageContent.vue'
 import { useChatMessages } from '~/composables/chat/useChatMessages'
+import { appDialog } from '~/composables/useAppDialog'
 
 
 let originalClient
@@ -95,7 +96,7 @@ describe('emoji download recovery', () => {
   })
 
   it('exposes download failure and leaves the manual retry available', async () => {
-    const alert = vi.spyOn(window, 'alert').mockImplementation(() => {})
+    const alert = vi.spyOn(appDialog, 'alert').mockResolvedValue(undefined)
     const download = vi.fn().mockRejectedValue(new Error('表情 MD5 不匹配'))
     const { wrapper, message } = mountEmoji(download)
     message._emojiDownloaded = false

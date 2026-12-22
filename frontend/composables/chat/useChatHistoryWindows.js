@@ -218,7 +218,7 @@ export const useChatHistoryWindows = ({
       return
     }
     if (kind === 'image' || kind === 'emoji') {
-      openImagePreview(url)
+      openImagePreview(url, null, kind)
     }
   }
 
@@ -311,7 +311,9 @@ export const useChatHistoryWindows = ({
         }
         return response
       }
-    } catch {}
+    } catch (error) {
+      console.warn('[chat-history] 解析转发链接卡片失败:', error)
+    }
     finally {
       try { record._linkResolving = false } catch {}
     }
@@ -457,8 +459,14 @@ export const useChatHistoryWindows = ({
             renderType: 'text'
           }))
         }
-        try { resolveChatHistoryLinkRecords(windowItem) } catch {}
-      } catch {}
+        try {
+          resolveChatHistoryLinkRecords(windowItem)
+        } catch (linkError) {
+          console.warn('[chat-history] 触发嵌套转发链接解析失败:', linkError)
+        }
+      } catch (error) {
+        console.warn('[chat-history] 解析嵌套合并转发记录失败:', error)
+      }
       finally {
         windowItem.loading = false
         try { record._nestedResolving = false } catch {}

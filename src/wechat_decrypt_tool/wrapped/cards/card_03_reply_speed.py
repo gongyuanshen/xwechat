@@ -1,5 +1,7 @@
 from __future__ import annotations
-from ._shared import _mask_name, _year_range_epoch_seconds
+from ..exclusions import excluded_sessions, open_report_index
+from ..scope import active_target_username
+from ._shared import _active_date_range, _mask_name, _year_range_epoch_seconds
 from ...snapshot_registry import resolve_account_database_dir
 
 import heapq
@@ -7,11 +9,13 @@ import math
 import sqlite3
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 from ...chat_helpers import (
+    REPLY_SYSTEM_TYPES,
+    ReplyTurns,
     _build_avatar_url,
     _load_contact_rows,
     _pick_display_name,
@@ -106,21 +110,21 @@ def _compute_best_buddy_extras_from_index(*, account_dir: Path, year: int, buddy
     where = (
         f"{ts_expr} >= ? AND {ts_expr} < ? "
         "AND db_stem NOT LIKE 'biz_message%' "
-        "AND CAST(local_type AS INTEGER) != 10000 "
+        f"AND CAST(local_type AS INTEGER) NOT IN {REPLY_SYSTEM_TYPES} "
         "AND username = ? "
         "AND username NOT LIKE '%@chatroom'"
     )
 
     sql_days = (
         "SELECT DISTINCT "
-        "CAST(strftime('%j', datetime(ts, 'unixepoch', 'localtime')) AS INTEGER) AS doy "
+        "date(datetime(ts, 'unixepoch', 'localtime')) AS day_str "
         "FROM ("
         f"  SELECT {ts_expr} AS ts "
         "  FROM message_fts "
         f"  WHERE {where}"
         ") sub "
         "WHERE ts > 0 "
-        "ORDER BY doy ASC"
+        "ORDER BY day_str ASC"
     )
 
     sql_peak_hour = (
@@ -138,7 +142,7 @@ def _compute_best_buddy_extras_from_index(*, account_dir: Path, year: int, buddy
         "LIMIT 1"
     )
 
-    conn = sqlite3.connect(str(index_path))
+    conn = open_report_index(index_path)
     try:
         has_fts = (
             conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_fts' LIMIT 1").fetchone()
@@ -158,7 +162,7 @@ def _compute_best_buddy_extras_from_index(*, account_dir: Path, year: int, buddy
             if not r or r[0] is None:
                 continue
             try:
-                doys.append(int(r[0]))
+                doys.append(date.fromisoformat(str(r[0]).strip()).toordinal())
             except Exception:
                 continue
 
@@ -229,7 +233,7 @@ def compute_reply_speed_stats(*, account_dir: Path, year: int) -> dict[str, Any]
     Notes / 口径说明：
     - 仅统计 1v1（非群聊）会话：username 不以 "@chatroom" 结尾。
     - “一次回复”定义：对方发出消息后，你发送的第一条消息（同一段连续你发的消息只计 1 次）。
-    - 默认过滤系统消息（local_type=10000），并排除 biz_message*.db。
+    - 过滤系统消息，并排除 biz_message*.db。
     - 优先使用 chat_search_index.db（全量合并所有 shard），没有索引时做 best-effort 降级。
     """
 
@@ -349,7 +353,7 @@ def compute_reply_speed_stats(*, account_dir: Path, year: int) -> dict[str, Any]
     except Exception:
         index_status = None
     if index_path.exists() and bool(((index_status or {}).get("index") or {}).get("ready")):
-        conn = sqlite3.connect(str(index_path))
+        conn = open_report_index(index_path)
         try:
             has_fts = (
                 conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_fts' LIMIT 1").fetchone()
@@ -370,7 +374,7 @@ def compute_reply_speed_stats(*, account_dir: Path, year: int) -> dict[str, Any]
                 where = (
                     f"{ts_expr} >= ? AND {ts_expr} < ? "
                     "AND db_stem NOT LIKE 'biz_message%' "
-                    "AND CAST(local_type AS INTEGER) != 10000 "
+                    f"AND CAST(local_type AS INTEGER) NOT IN {REPLY_SYSTEM_TYPES} "
                     "AND username NOT LIKE '%@chatroom'"
                 )
 
@@ -396,7 +400,7 @@ def compute_reply_speed_stats(*, account_dir: Path, year: int) -> dict[str, Any]
                 sum_gap_capped = 0
                 min_gap = 0
                 max_gap = 0
-                prev_other_ts: int | None = None
+                turns = ReplyTurns()
                 prev_any_ts: int | None = None
 
                 def flush() -> None:
@@ -434,7 +438,7 @@ def compute_reply_speed_stats(*, account_dir: Path, year: int) -> dict[str, Any]
                         incoming = outgoing = replies = 0
                         sum_gap = sum_gap_capped = 0
                         min_gap = max_gap = 0
-                        prev_other_ts = None
+                        turns = ReplyTurns()
                         prev_any_ts = None
 
                     # Drop system/official-ish sessions (best-effort).
@@ -454,10 +458,10 @@ def compute_reply_speed_stats(*, account_dir: Path, year: int) -> dict[str, Any]
                             init_to_me_counts[username] = init_to_me_counts.get(username, 0) + 1
                     prev_any_ts = ts
 
+                    gap = turns.observe(ts, is_me)
                     if is_me:
                         outgoing += 1
-                        if prev_other_ts is not None and ts >= prev_other_ts:
-                            gap = int(ts - prev_other_ts)
+                        if gap is not None:
                             replies += 1
                             total_replies += 1
                             sum_gap += gap
@@ -475,12 +479,8 @@ def compute_reply_speed_stats(*, account_dir: Path, year: int) -> dict[str, Any]
                             if global_slowest is None or gap > global_slowest:
                                 global_slowest = gap
                                 global_slowest_u = username
-
-                            # Only count the first outgoing message as the "reply" to this prompt.
-                            prev_other_ts = None
                     else:
                         incoming += 1
-                        prev_other_ts = ts
 
                 flush()
 
@@ -710,9 +710,9 @@ def compute_reply_speed_stats(*, account_dir: Path, year: int) -> dict[str, Any]
     # Prepare "bar race" data: all 1v1 sessions (exclude official/system), cumulative per day.
     race = None
     if used_index and all_totals:
-        days_in_year = int((datetime(int(year) + 1, 1, 1) - datetime(int(year), 1, 1)).days)
+        start_day, end_day, days_in_range = _active_date_range(int(year))
         u_list = [u for u, _ in sorted(all_totals.items(), key=lambda kv: (-int(kv[1] or 0), str(kv[0] or ""))) if u]
-        if days_in_year > 0 and u_list:
+        if days_in_range > 0 and u_list:
             # Convert millisecond timestamps defensively.
             ts_expr = (
                 "CASE "
@@ -725,13 +725,13 @@ def compute_reply_speed_stats(*, account_dir: Path, year: int) -> dict[str, Any]
             base_where = (
                 f"{ts_expr} >= ? AND {ts_expr} < ? "
                 "AND db_stem NOT LIKE 'biz_message%' "
-                "AND CAST(local_type AS INTEGER) != 10000 "
+                f"AND CAST(local_type AS INTEGER) NOT IN {REPLY_SYSTEM_TYPES} "
                 "AND username NOT LIKE '%@chatroom'"
             )
 
             sql_daily = (
                 "SELECT username, "
-                "CAST(strftime('%j', datetime(ts, 'unixepoch', 'localtime')) AS INTEGER) - 1 AS doy, "
+                "date(datetime(ts, 'unixepoch', 'localtime')) AS day_str, "
                 "sender_username, "
                 "COUNT(1) AS cnt "
                 "FROM ("
@@ -739,7 +739,7 @@ def compute_reply_speed_stats(*, account_dir: Path, year: int) -> dict[str, Any]
                 "  FROM message_fts "
                 f"  WHERE {base_where}"
                 ") sub "
-                "GROUP BY username, doy, sender_username"
+                "GROUP BY username, day_str, sender_username"
             )
 
             u_set = set(u_list)
@@ -747,7 +747,7 @@ def compute_reply_speed_stats(*, account_dir: Path, year: int) -> dict[str, Any]
             per_user_daily_outgoing: dict[str, list[int]] = {}
             per_user_daily_incoming: dict[str, list[int]] = {}
             try:
-                conn2 = sqlite3.connect(str(index_path))
+                conn2 = open_report_index(index_path)
                 try:
                     rows = conn2.execute(sql_daily, (start_ts, end_ts)).fetchall()
                 finally:
@@ -762,29 +762,29 @@ def compute_reply_speed_stats(*, account_dir: Path, year: int) -> dict[str, Any]
                 if not u or u not in u_set:
                     continue
                 try:
-                    doy = int(r[1] if r[1] is not None else -1)
+                    doy = (date.fromisoformat(str(r[1] or "").strip()) - start_day).days
                     sender = str(r[2] or "").strip()
                     cnt = int(r[3] or 0)
                 except Exception:
                     continue
-                if cnt <= 0 or doy < 0 or doy >= days_in_year:
+                if cnt <= 0 or doy < 0 or doy >= days_in_range:
                     continue
                 daily_total = per_user_daily_total.get(u)
                 if daily_total is None:
-                    daily_total = [0] * days_in_year
+                    daily_total = [0] * days_in_range
                     per_user_daily_total[u] = daily_total
                 daily_total[doy] += cnt
 
                 if sender == my_username:
                     daily_outgoing = per_user_daily_outgoing.get(u)
                     if daily_outgoing is None:
-                        daily_outgoing = [0] * days_in_year
+                        daily_outgoing = [0] * days_in_range
                         per_user_daily_outgoing[u] = daily_outgoing
                     daily_outgoing[doy] += cnt
                 else:
                     daily_incoming = per_user_daily_incoming.get(u)
                     if daily_incoming is None:
-                        daily_incoming = [0] * days_in_year
+                        daily_incoming = [0] * days_in_range
                         per_user_daily_incoming[u] = daily_incoming
                     daily_incoming[doy] += cnt
 
@@ -796,23 +796,23 @@ def compute_reply_speed_stats(*, account_dir: Path, year: int) -> dict[str, Any]
                     CHUNK = 900
                     for i in range(0, len(extra_usernames), CHUNK):
                         contact_rows.update(_load_contact_rows(resolve_account_database_dir(account_dir) / "contact.db", extra_usernames[i : i + CHUNK]))
-                except Exception:
-                    pass
+                except (sqlite3.Error, OSError) as exc:
+                    logger.warning("Failed to load supplemental contact rows for reply-speed card (%s): %s", account_dir.name, exc)
 
             series: list[dict[str, Any]] = []
             for u in u_list:
                 daily_total = per_user_daily_total.get(u)
                 if not daily_total:
                     continue
-                daily_outgoing = per_user_daily_outgoing.get(u) or [0] * days_in_year
-                daily_incoming = per_user_daily_incoming.get(u) or [0] * days_in_year
+                daily_outgoing = per_user_daily_outgoing.get(u) or [0] * days_in_range
+                daily_incoming = per_user_daily_incoming.get(u) or [0] * days_in_range
                 cum_total: list[int] = []
                 cum_outgoing: list[int] = []
                 cum_incoming: list[int] = []
                 running_total = 0
                 running_outgoing = 0
                 running_incoming = 0
-                for i in range(days_in_year):
+                for i in range(days_in_range):
                     running_total += int(daily_total[i] or 0)
                     running_outgoing += int(daily_outgoing[i] or 0)
                     running_incoming += int(daily_incoming[i] or 0)
@@ -844,51 +844,63 @@ def compute_reply_speed_stats(*, account_dir: Path, year: int) -> dict[str, Any]
 
             race = {
                 "year": int(year),
-                "startDate": f"{int(year)}-01-01",
-                "endDate": f"{int(year)}-12-31",
-                "days": int(days_in_year),
+                "startDate": start_day.isoformat(),
+                "endDate": end_day.isoformat(),
+                "days": int(days_in_range),
                 "series": series,
             }
 
-    # Load all contacts for lottery animation (up to 50 random contacts)
+    # Load all contacts for lottery animation (up to 50 random contacts, or only the scoped private chat)
     all_contacts_list: list[dict[str, Any]] = []
-    try:
-        contact_db_path = resolve_account_database_dir(account_dir) / "contact.db"
-        if contact_db_path.exists():
-            conn = sqlite3.connect(str(contact_db_path))
-            conn.row_factory = sqlite3.Row
-            try:
-                # Get contacts that are real users (not chatrooms, not official accounts)
-                sql = """
-                    SELECT username, remark, nick_name, alias, big_head_url, small_head_url
-                    FROM contact
-                    WHERE username NOT LIKE '%@chatroom'
-                      AND username NOT LIKE 'gh_%'
-                      AND username NOT LIKE 'weixin'
-                      AND username NOT LIKE 'filehelper'
-                      AND username NOT LIKE 'fmessage'
-                      AND username NOT IN ('medianote', 'floatbottle', 'shakeapp', 'lbsapp', 'newsapp')
-                      AND (nick_name IS NOT NULL AND nick_name != '')
-                    ORDER BY RANDOM()
-                    LIMIT 50
-                """
-                rows = conn.execute(sql).fetchall()
-                for r in rows:
-                    u = str(r["username"] or "").strip()
-                    if not u:
-                        continue
-                    display = _pick_display_name(r, u)
-                    avatar = _build_avatar_url(str(account_dir.name or ""), u) if u else ""
-                    all_contacts_list.append({
-                        "username": u,
-                        "displayName": display,
-                        "maskedName": _mask_name(display),
-                        "avatarUrl": avatar,
-                    })
-            finally:
-                conn.close()
-    except Exception:
-        pass
+    target_username = active_target_username()
+    if not (target_username and target_username.endswith("@chatroom")):
+        try:
+            contact_db_path = resolve_account_database_dir(account_dir) / "contact.db"
+            if contact_db_path.exists():
+                conn = sqlite3.connect(str(contact_db_path))
+                conn.row_factory = sqlite3.Row
+                try:
+                    blocked = excluded_sessions()
+                    conn.create_function("wrapped_included", 1, lambda name: name not in blocked, deterministic=True)
+                    if target_username:
+                        sql = """
+                            SELECT username, remark, nick_name, alias, big_head_url, small_head_url
+                            FROM contact
+                            WHERE wrapped_included(username) AND username = ?
+                            LIMIT 1
+                        """
+                        rows = conn.execute(sql, (target_username,)).fetchall()
+                    else:
+                        sql = """
+                            SELECT username, remark, nick_name, alias, big_head_url, small_head_url
+                            FROM contact
+                            WHERE wrapped_included(username) AND username NOT LIKE '%@chatroom'
+                              AND username NOT LIKE 'gh_%'
+                              AND username NOT LIKE 'weixin'
+                              AND username NOT LIKE 'filehelper'
+                              AND username NOT LIKE 'fmessage'
+                              AND username NOT IN ('medianote', 'floatbottle', 'shakeapp', 'lbsapp', 'newsapp')
+                              AND (nick_name IS NOT NULL AND nick_name != '')
+                            ORDER BY RANDOM()
+                            LIMIT 50
+                        """
+                        rows = conn.execute(sql).fetchall()
+                    for r in rows:
+                        u = str(r["username"] or "").strip()
+                        if not u:
+                            continue
+                        display = _pick_display_name(r, u)
+                        avatar = _build_avatar_url(str(account_dir.name or ""), u) if u else ""
+                        all_contacts_list.append({
+                            "username": u,
+                            "displayName": display,
+                            "maskedName": _mask_name(display),
+                            "avatarUrl": avatar,
+                        })
+                finally:
+                    conn.close()
+        except Exception:
+            pass
 
     return {
         "year": int(year),

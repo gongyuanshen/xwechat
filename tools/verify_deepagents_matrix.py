@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
-import sqlite3
+from ai_validation import agent_model, agent_options
 import time
 
 
@@ -121,31 +121,15 @@ CASES = [
 
 
 async def main(args):
+    os.environ['WECHAT_TOOL_DATA_DIR'] = str(args.output.resolve())
+    os.environ['WECHAT_TOOL_OUTPUT_DIR'] = str(args.output.resolve() / 'output')
     from wechat_decrypt_tool.ai.storage import AIStore
     from wechat_decrypt_tool.ai.service import AIService
-    from wechat_decrypt_tool.ai.providers import ModelService, public_profile
     from wechat_decrypt_tool.ai.agent_service import AgentService
     from wechat_decrypt_tool.ai.agent_references import valid_answer_references
-    source = args.data / 'output/ai/ai.sqlite3'
-    with sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True) as db:
-        profile = json.loads(db.execute("SELECT body FROM records WHERE kind='profile' AND id=?", (args.profile,)).fetchone()[0])
-    if getattr(args, 'api_key_env', ''):
-        key = os.environ.get(args.api_key_env, '').strip()
-        if not key:
-            raise ValueError('指定的测试密钥环境变量为空')
-        profile['api_key'] = key
     args.output.mkdir(parents=True, exist_ok=True)
     store = AIStore(args.output / 'state')
-    store.put('profile', public_profile(profile), id=profile['id'])
-    store.put('defaults', {'text': profile['id']}, id='global')
-    models = ModelService(store)
-    original_resolve = models.resolve
-    def resolve(*values, **kwargs):
-        result = original_resolve(*values, **kwargs)
-        if result['id'] == profile['id']:
-            result['api_key'] = profile.get('api_key', '')
-        return result
-    models.resolve = resolve
+    models, profile, selection = agent_model(args, store, 'matrix')
     tools = MatrixTools()
     service = AgentService(AIService(store, models), tools)
     results, stats_thread = [], None
@@ -158,7 +142,7 @@ async def main(args):
             if name == 'statistics':
                 stats_thread = thread
             started = time.monotonic()
-            run = await service.submit(thread['id'], 'matrix', {'text': question, 'request_id': str(time.time_ns())})
+            run = await service.submit(thread['id'], 'matrix', {'text': question, 'request_id': str(time.time_ns()), **selection})
             worker = service.workers[run['id']]
             while not worker.done():
                 await asyncio.wait([worker], timeout=10)
@@ -216,10 +200,7 @@ async def main(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    # Match the source desktop profile pinned by desktop-identity.cjs; this is a storage identity.
-    parser.add_argument('--data', type=Path, default=Path(os.environ['APPDATA']) / 'wechat-data-analysis-desktop')
-    parser.add_argument('--profile', required=True)
-    parser.add_argument('--api-key-env', default='', help='仅从进程环境读取临时测试密钥，不写入配置或结果')
+    agent_options(parser)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--cases', default='')
     parser.add_argument('--timeout', type=float, default=420)

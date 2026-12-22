@@ -25,7 +25,7 @@ const materialKind = computed(() => {
   if (component?.startsWith('evidence:')) return '报告保存的引用资料'
   if (component === 'source_message') return '附件对应的原消息正文'
   if (component === 'attachment_metadata') return '附件元数据'
-  return ({ message: '聊天原文', report: '保存的 AI 报告', extracted_text: '识别/提取文字' })[props.source.material_kind]
+  return ({ message: '聊天原文', report: '保存的 AI 报告', extracted_text: '识别/提取文字', favorite: '微信收藏', biz: '公众号 / 服务号' })[props.source.material_kind]
 })
 const text = ref(''), loading = ref(false), loaded = ref(false), error = ref(''), nextOffset = ref(0)
 let revision = 0

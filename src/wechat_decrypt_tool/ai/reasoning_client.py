@@ -7,7 +7,8 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 
 
 class ReasoningClient:
-    def __init__(self, profile, fallback, extra=None):
+    def __init__(self, profile, fallback, extra, http):
+        self.http = http
         self.profile, self.fallback, self.options = profile, fallback, dict(extra or {})
 
     def __getattr__(self, name):
@@ -57,7 +58,7 @@ class ReasoningClient:
     def client(self):
         from openai import AsyncOpenAI
         from .providers import model_base_url
-        return AsyncOpenAI(api_key=self.profile.get('api_key') or 'local', base_url=model_base_url(self.profile['base_url']), max_retries=0, timeout=90)
+        return AsyncOpenAI(api_key=self.profile.get('api_key') or 'local', base_url=model_base_url(self.profile['base_url']), max_retries=0, timeout=90, http_client=self.http)
 
     async def astream(self, messages, config=None, **kwargs):
         options = {**self.options, **kwargs}

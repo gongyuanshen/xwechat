@@ -6,8 +6,7 @@
   display: grid;
   place-items: center;
   padding: 16px;
-  background: rgba(25, 25, 25, 0.48);
-  backdrop-filter: blur(2px);
+  background: var(--modal-backdrop, rgba(12, 30, 24, 0.34));
 }
 
 .app-export-backdrop__hit-area {
@@ -15,18 +14,27 @@
   inset: 0;
 }
 
+.app-export-backdrop,
 .app-export-modal,
 .app-export-embedded {
-  --export-accent-soft: #edf9f2;
-  --export-accent-border: #bce7cc;
-  --export-accent-text: #087a41;
+  --export-accent: var(--accent);
+  --export-accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --export-accent-border: color-mix(in srgb, var(--accent) 32%, transparent);
+  --export-accent-text: var(--accent);
+  --export-accent-hover: color-mix(in srgb, var(--accent) 86%, #000000);
+  --export-on-accent: #ffffff;
+  --export-line: color-mix(in srgb, var(--txt-1) 10%, transparent);
+  --export-line-soft: color-mix(in srgb, var(--txt-1) 6%, transparent);
+  --export-hover: color-mix(in srgb, var(--accent) 8%, var(--bento-bg));
+  --export-side-bg: color-mix(in srgb, var(--track-bg) 55%, transparent);
+  --export-card-shadow: 0 6px 18px rgba(20, 108, 84, 0.07), inset 0 1.5px 0 rgba(255, 255, 255, 0.5);
   --export-warning-soft: #fff8e8;
   --export-warning-border: #f2d79a;
   --export-warning-text: #8a5a00;
   --export-danger-soft: #fff2f1;
   --export-danger-border: #f1c0bc;
   --export-danger-text: #b42318;
-  color: var(--app-text-primary);
+  color: var(--txt-1);
   letter-spacing: 0;
 }
 
@@ -38,10 +46,10 @@
   min-height: min(620px, calc(100dvh - 32px));
   flex-direction: column;
   overflow: hidden;
-  border: 1px solid var(--app-border);
-  border-radius: 8px;
-  background: var(--app-surface-bg);
-  box-shadow: 0 28px 70px rgba(25, 25, 25, 0.26);
+  border: 1px solid var(--island-border);
+  border-radius: 22px;
+  background: var(--modal-bg);
+  box-shadow: 0 28px 72px rgba(14, 72, 64, 0.22), 0 4px 16px rgba(14, 72, 64, 0.08), inset 0 1.5px 0 rgba(255, 255, 255, 0.5);
 }
 
 .app-export-modal--compact {
@@ -60,7 +68,7 @@
 
 .app-export-modal :is(button, input, select, a):focus-visible,
 .app-export-embedded :is(button, input, select, a):focus-visible {
-  outline: 2px solid var(--app-accent);
+  outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
@@ -71,8 +79,8 @@
   align-items: center;
   gap: 12px;
   padding: 14px 20px;
-  border-bottom: 1px solid var(--app-border);
-  background: var(--app-surface-bg);
+  border-bottom: 1px solid var(--export-line);
+  background: transparent;
 }
 
 .app-export-header__icon {
@@ -82,9 +90,9 @@
   flex: 0 0 auto;
   place-items: center;
   border: 1px solid var(--export-accent-border);
-  border-radius: 7px;
+  border-radius: 12px;
   background: var(--export-accent-soft);
-  color: var(--app-accent);
+  color: var(--accent);
 }
 
 .app-export-header__icon svg {
@@ -106,7 +114,7 @@
 
 .app-export-header h2 {
   margin: 0;
-  color: var(--app-text-primary);
+  color: var(--txt-1);
   font-size: 17px;
   font-weight: 650;
   line-height: 1.35;
@@ -114,7 +122,7 @@
 
 .app-export-header p {
   margin: 3px 0 0;
-  color: var(--app-text-muted);
+  color: var(--txt-3);
   font-size: 12px;
   line-height: 1.4;
 }
@@ -127,16 +135,16 @@
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: 999px;
   background: transparent;
-  color: var(--app-text-muted);
+  color: var(--txt-3);
   cursor: pointer;
   transition: background-color 160ms ease, color 160ms ease, transform 160ms ease;
 }
 
 .app-export-icon-button:hover {
-  background: var(--app-neutral-btn-hover);
-  color: var(--app-text-primary);
+  background: var(--export-hover);
+  color: var(--txt-1);
 }
 
 .app-export-icon-button--danger:hover {
@@ -204,7 +212,7 @@
   min-height: 0;
   grid-template-columns: minmax(390px, 0.78fr) minmax(560px, 1.22fr);
   overflow: hidden;
-  background: var(--app-surface-bg);
+  background: transparent;
 }
 
 .app-export-scope {
@@ -213,15 +221,15 @@
   min-height: 0;
   flex-direction: column;
   padding: 18px 20px 20px;
-  background: var(--app-surface-bg);
+  background: transparent;
 }
 
 .app-export-settings {
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
-  border-left: 1px solid var(--app-border);
-  background: var(--app-surface-soft);
+  border-left: 1px solid var(--export-line);
+  background: var(--export-side-bg);
   scrollbar-color: var(--scrollbar-thumb) transparent;
   scrollbar-width: thin;
 }
@@ -235,7 +243,7 @@
 .app-export-panel {
   width: 100%;
   padding: 16px 18px 18px;
-  border-bottom: 1px solid var(--app-border);
+  border-bottom: 1px solid var(--export-line);
 }
 
 .app-export-panel:last-child {
@@ -259,7 +267,7 @@
 }
 
 .app-export-panel__header h3 {
-  color: var(--app-text-primary);
+  color: var(--txt-1);
   font-size: 15px;
   font-weight: 650;
   line-height: 1.4;
@@ -267,7 +275,7 @@
 
 .app-export-panel__header p {
   margin-top: 2px;
-  color: var(--app-text-muted);
+  color: var(--txt-3);
   font-size: 11px;
   line-height: 1.4;
 }
@@ -280,7 +288,7 @@
   align-items: center;
   padding: 4px 9px;
   border: 1px solid var(--export-accent-border);
-  border-radius: 5px;
+  border-radius: 999px;
   background: var(--export-accent-soft);
   color: var(--export-accent-text);
   font-size: 11px;
@@ -304,9 +312,9 @@
 }
 
 .app-export-status[data-status='cancelled'] {
-  border-color: var(--app-border);
-  background: var(--app-surface-muted);
-  color: var(--app-text-secondary);
+  border-color: var(--export-line);
+  background: var(--track-bg);
+  color: var(--txt-2);
 }
 
 .app-export-format-grid {
@@ -325,7 +333,7 @@
 .app-export-option-group + .app-export-option-group {
   margin-top: 14px;
   padding-top: 14px;
-  border-top: 1px solid var(--app-border);
+  border-top: 1px solid var(--export-line);
 }
 
 .app-export-option-group__header {
@@ -342,7 +350,7 @@
 }
 
 .app-export-option-group__header strong {
-  color: var(--app-text-primary);
+  color: var(--txt-1);
   font-size: 12px;
   font-weight: 650;
   line-height: 1.3;
@@ -350,7 +358,7 @@
 
 .app-export-option-group__header small {
   overflow: hidden;
-  color: var(--app-text-muted);
+  color: var(--txt-3);
   font-size: 10px;
   line-height: 1.35;
   text-overflow: ellipsis;
@@ -364,8 +372,8 @@
   flex: 0 0 auto;
   place-items: center;
   border-radius: 50%;
-  background: var(--app-surface-muted);
-  color: var(--app-text-secondary);
+  background: var(--track-bg);
+  color: var(--txt-2);
   font-size: 10px;
   font-weight: 700;
 }
@@ -384,17 +392,17 @@
   align-items: center;
   gap: 1px 8px;
   padding: 8px 9px 8px 11px;
-  border: 1px solid var(--app-border);
-  border-radius: 6px;
-  background: var(--app-surface-bg);
-  color: var(--app-text-primary);
+  border: 1px solid var(--export-line);
+  border-radius: 12px;
+  background: var(--bento-bg);
+  color: var(--txt-1);
   text-align: left;
   cursor: pointer;
   transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease, transform 150ms ease;
 }
 
 .app-export-format-option:hover {
-  background: var(--app-neutral-btn-hover);
+  background: var(--export-hover);
 }
 
 .app-export-format-option:active {
@@ -409,7 +417,7 @@
 
 .app-export-format-option__code {
   min-width: 0;
-  color: var(--app-text-primary);
+  color: var(--txt-1);
   font-size: 13px;
   font-weight: 700;
   line-height: 1.3;
@@ -430,8 +438,8 @@
 .app-export-format-option__code--split small {
   padding: 1px 4px;
   border-radius: 999px;
-  background: var(--app-surface-muted);
-  color: var(--app-text-secondary);
+  background: var(--track-bg);
+  color: var(--txt-2);
   font-size: 9px;
   font-weight: 650;
   line-height: 1.4;
@@ -445,7 +453,7 @@
 .app-export-format-option__meta {
   grid-column: 1;
   overflow: hidden;
-  color: var(--app-text-muted);
+  color: var(--txt-3);
   font-size: 10px;
   line-height: 1.3;
   text-overflow: ellipsis;
@@ -459,7 +467,7 @@
   grid-column: 2;
   grid-row: 1 / span 2;
   place-items: center;
-  border: 1px solid var(--app-border);
+  border: 1px solid var(--export-line);
   border-radius: 50%;
   color: transparent;
 }
@@ -470,14 +478,14 @@
 }
 
 .app-export-format-option.is-active .app-export-radio-check {
-  border-color: var(--app-accent);
-  background: var(--app-accent);
-  color: #fff;
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--export-on-accent);
 }
 
 .app-export-format-option.is-disabled,
 .app-export-format-option.is-disabled:hover {
-  background: var(--app-surface-muted);
+  background: var(--track-bg);
   cursor: not-allowed;
   opacity: 0.52;
   transform: none;
@@ -486,9 +494,9 @@
 .app-export-mode-details {
   margin-top: 14px;
   padding: 12px;
-  border: 1px solid var(--app-border);
-  border-radius: 7px;
-  background: var(--app-surface-bg);
+  border: 1px solid var(--export-line);
+  border-radius: 15px;
+  background: var(--bento-bg);
 }
 
 .app-export-mode-details .app-export-field--plain {
@@ -516,13 +524,13 @@
 }
 
 .app-export-folder-preview > div > span {
-  color: var(--app-text-muted);
+  color: var(--txt-3);
   font-size: 10px;
 }
 
 .app-export-folder-preview strong {
   overflow: hidden;
-  color: var(--app-text-primary);
+  color: var(--txt-1);
   font-size: 12px;
   font-weight: 650;
   text-overflow: ellipsis;
@@ -545,7 +553,7 @@
   align-items: flex-start;
   gap: 9px;
   padding-top: 10px;
-  border-top: 1px solid var(--app-border);
+  border-top: 1px solid var(--export-line);
   cursor: pointer;
 }
 
@@ -553,7 +561,7 @@
   width: 15px;
   height: 15px;
   margin: 1px 0 0;
-  accent-color: var(--app-accent);
+  accent-color: var(--accent);
 }
 
 .app-export-reset-option > span {
@@ -562,20 +570,20 @@
 }
 
 .app-export-reset-option strong {
-  color: var(--app-text-primary);
+  color: var(--txt-1);
   font-size: 11px;
   font-weight: 650;
 }
 
 .app-export-reset-option small {
-  color: var(--app-text-muted);
+  color: var(--txt-3);
   font-size: 10px;
   line-height: 1.4;
 }
 
 .app-export-field {
   padding: 11px 0 0;
-  border-top: 1px solid var(--app-border);
+  border-top: 1px solid var(--export-line);
 }
 
 .app-export-panel__header + .app-export-field,
@@ -598,14 +606,14 @@
 
 .app-export-field__label h4,
 .app-export-field__label > label {
-  color: var(--app-text-primary);
+  color: var(--txt-1);
   font-size: 12px;
   font-weight: 650;
 }
 
 .app-export-field__label > span {
   overflow: hidden;
-  color: var(--app-text-muted);
+  color: var(--txt-3);
   font-size: 10px;
   line-height: 1.3;
   text-overflow: ellipsis;
@@ -623,25 +631,26 @@
   min-width: 0;
   height: 36px;
   padding: 0 12px;
-  border: 1px solid var(--app-input-border);
-  border-radius: 6px;
+  border: 1px solid var(--export-line);
+  border-radius: 999px;
   outline: 0;
-  background: var(--app-input-bg);
-  color: var(--app-text-primary);
+  background: var(--track-bg);
+  box-shadow: inset 0 1.5px 4px rgba(16, 62, 50, 0.08);
+  color: var(--txt-1);
   font-size: 12px;
   transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
 }
 
 .app-export-input:hover,
 .app-export-search input:hover {
-  background: var(--app-input-hover);
+  background: var(--export-hover);
 }
 
 .app-export-input:focus,
 .app-export-search input:focus {
-  border-color: var(--app-accent);
-  background: var(--app-input-bg);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--app-accent) 15%, transparent);
+  border-color: var(--accent);
+  background: var(--track-bg);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 15%, transparent);
 }
 
 .app-export-search {
@@ -657,7 +666,7 @@
   left: 11px;
   width: 15px;
   height: 15px;
-  color: var(--app-text-muted);
+  color: var(--txt-3);
   pointer-events: none;
 }
 
@@ -683,7 +692,7 @@
 }
 
 .app-export-text-button:hover {
-  color: var(--app-accent-hover);
+  color: var(--export-accent-hover);
 }
 
 .app-export-secondary-button,
@@ -696,7 +705,7 @@
   gap: 7px;
   padding: 8px 14px;
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: 999px;
   font-size: 12px;
   font-weight: 600;
   line-height: 1.2;
@@ -706,26 +715,28 @@
 }
 
 .app-export-secondary-button {
-  border-color: var(--app-border);
-  background: var(--app-neutral-btn-bg);
-  color: var(--app-text-secondary);
+  border-color: var(--bento-border);
+  background: var(--bento-bg);
+  color: var(--txt-2);
+  box-shadow: var(--export-card-shadow);
 }
 
 .app-export-secondary-button:hover {
-  background: var(--app-neutral-btn-hover);
-  color: var(--app-text-primary);
+  background: var(--export-hover);
+  color: var(--txt-1);
 }
 
 .app-export-primary-button {
   min-width: 104px;
-  border-color: var(--app-accent);
-  background: var(--app-accent);
-  color: #fff;
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--export-on-accent);
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--accent) 28%, transparent), inset 0 1.5px 0 rgba(255, 255, 255, 0.36);
 }
 
 .app-export-primary-button:hover {
-  border-color: var(--app-accent-hover);
-  background: var(--app-accent-hover);
+  border-color: var(--export-accent-hover);
+  background: var(--export-accent-hover);
 }
 
 .app-export-danger-button {
@@ -755,12 +766,12 @@
   gap: 16px;
   margin-top: 11px;
   padding-top: 10px;
-  border-top: 1px solid var(--app-border);
+  border-top: 1px solid var(--export-line);
 }
 
 .app-export-type-heading h4 {
   margin: 0;
-  color: var(--app-text-primary);
+  color: var(--txt-1);
   font-size: 12px;
   font-weight: 650;
 }
@@ -779,17 +790,17 @@
   align-items: center;
   gap: 7px;
   padding: 6px 8px;
-  border: 1px solid var(--app-border);
-  border-radius: 6px;
-  background: var(--app-surface-bg);
-  color: var(--app-text-secondary);
+  border: 1px solid var(--export-line);
+  border-radius: 12px;
+  background: var(--bento-bg);
+  color: var(--txt-2);
   font-size: 11px;
   cursor: pointer;
   transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease, transform 150ms ease;
 }
 
 .app-export-type-option:hover {
-  background: var(--app-neutral-btn-hover);
+  background: var(--export-hover);
 }
 
 .app-export-type-option.is-active,
@@ -805,9 +816,9 @@
   height: 17px;
   flex: 0 0 auto;
   place-items: center;
-  border: 1px solid var(--app-border);
-  border-radius: 4px;
-  background: var(--app-surface-bg);
+  border: 1px solid var(--export-line);
+  border-radius: 6px;
+  background: var(--bento-bg);
   color: transparent;
 }
 
@@ -820,9 +831,9 @@
 
 .app-export-type-option.is-active .app-export-checkbox,
 .app-export-contact.is-active .app-export-checkbox {
-  border-color: var(--app-accent);
-  background: var(--app-accent);
-  color: #fff;
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--export-on-accent);
 }
 
 .app-export-choice-grid {
@@ -838,15 +849,15 @@
   align-items: start;
   gap: 10px;
   padding: 11px;
-  border: 1px solid var(--app-border);
-  border-radius: 7px;
-  background: var(--app-surface-bg);
+  border: 1px solid var(--export-line);
+  border-radius: 15px;
+  background: var(--bento-bg);
   cursor: pointer;
   transition: border-color 150ms ease, background-color 150ms ease, transform 150ms ease;
 }
 
 .app-export-choice:hover {
-  background: var(--app-neutral-btn-hover);
+  background: var(--export-hover);
 }
 
 .app-export-choice.is-active {
@@ -859,10 +870,10 @@
   width: 34px;
   height: 34px;
   place-items: center;
-  border: 1px solid var(--app-border);
-  border-radius: 6px;
-  background: var(--app-surface-bg);
-  color: var(--app-text-muted);
+  border: 1px solid var(--export-line);
+  border-radius: 10px;
+  background: var(--bento-bg);
+  color: var(--txt-3);
 }
 
 .app-export-choice.is-active .app-export-choice__icon {
@@ -881,14 +892,14 @@
 
 .app-export-choice__copy strong {
   display: block;
-  color: var(--app-text-primary);
+  color: var(--txt-1);
   font-size: 12px;
   font-weight: 650;
 }
 
 .app-export-choice__copy p {
   margin: 3px 0 0;
-  color: var(--app-text-muted);
+  color: var(--txt-3);
   font-size: 10px;
   line-height: 1.45;
 }
@@ -899,9 +910,9 @@
 }
 
 .app-export-choice.is-active .app-export-radio-check {
-  border-color: var(--app-accent);
-  background: var(--app-accent);
-  color: #fff;
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--export-on-accent);
 }
 
 .app-export-destination {
@@ -912,7 +923,7 @@
   gap: 9px;
   padding: 9px;
   border: 1px dashed var(--export-warning-border);
-  border-radius: 7px;
+  border-radius: 15px;
   background: var(--export-warning-soft);
   color: var(--export-warning-text);
 }
@@ -946,20 +957,20 @@
 }
 
 .app-export-destination__copy strong {
-  color: var(--app-text-primary);
+  color: var(--txt-1);
   font-size: 12px;
   font-weight: 600;
 }
 
 .app-export-destination__copy small {
-  color: var(--app-text-muted);
+  color: var(--txt-3);
   font-size: 10px;
 }
 
 .app-export-load-state {
   min-height: 26px;
   padding: 7px 2px 5px;
-  color: var(--app-text-muted);
+  color: var(--txt-3);
   font-size: 11px;
 }
 
@@ -967,9 +978,9 @@
   min-height: 220px;
   flex: 1 1 auto;
   overflow-y: auto;
-  border: 1px solid var(--app-border);
-  border-radius: 7px;
-  background: var(--app-surface-bg);
+  border: 1px solid var(--export-line);
+  border-radius: 15px;
+  background: var(--bento-bg);
   scrollbar-color: var(--scrollbar-thumb) transparent;
   scrollbar-width: thin;
 }
@@ -984,9 +995,9 @@
   gap: 10px;
   padding: 8px 10px;
   border: 0;
-  border-bottom: 1px solid var(--app-border-subtle);
-  background: var(--app-surface-bg);
-  color: var(--app-text-primary);
+  border-bottom: 1px solid var(--export-line-soft);
+  background: transparent;
+  color: var(--txt-1);
   text-align: left;
   cursor: pointer;
   transition: background-color 150ms ease;
@@ -1001,11 +1012,10 @@
   position: absolute;
   inset: 0 0 auto;
   width: 100%;
-  will-change: transform;
 }
 
 .app-export-contact:hover {
-  background: var(--app-neutral-btn-hover);
+  background: var(--export-hover);
 }
 
 .app-export-contact.is-active {
@@ -1016,8 +1026,8 @@
   width: 36px;
   height: 36px;
   overflow: hidden;
-  border-radius: 6px;
-  background: var(--app-surface-muted);
+  border-radius: 10px;
+  background: var(--track-bg);
 }
 
 .app-export-contact__avatar img {
@@ -1031,8 +1041,8 @@
   width: 100%;
   height: 100%;
   place-items: center;
-  background: var(--app-text-secondary);
-  color: var(--app-surface-bg);
+  background: color-mix(in srgb, var(--accent) 62%, var(--txt-2));
+  color: var(--export-on-accent);
   font-size: 11px;
   font-weight: 700;
 }
@@ -1052,13 +1062,13 @@
 }
 
 .app-export-contact__copy strong {
-  color: var(--app-text-primary);
+  color: var(--txt-1);
   font-size: 12px;
   font-weight: 600;
 }
 
 .app-export-contact__copy small {
-  color: var(--app-text-muted);
+  color: var(--txt-3);
   font-size: 10px;
 }
 
@@ -1067,7 +1077,7 @@
   min-height: 180px;
   place-items: center;
   padding: 24px;
-  color: var(--app-text-muted);
+  color: var(--txt-3);
   font-size: 12px;
   text-align: center;
 }
@@ -1084,8 +1094,8 @@
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   margin-bottom: 16px;
-  border-top: 1px solid var(--app-border);
-  border-bottom: 1px solid var(--app-border);
+  border-top: 1px solid var(--export-line);
+  border-bottom: 1px solid var(--export-line);
 }
 
 .app-export-task-stats > div {
@@ -1094,7 +1104,7 @@
   flex-direction: column;
   gap: 3px;
   padding: 11px 12px;
-  border-right: 1px solid var(--app-border);
+  border-right: 1px solid var(--export-line);
 }
 
 .app-export-task-stats > div:last-child {
@@ -1103,14 +1113,14 @@
 
 .app-export-task-stats span {
   overflow: hidden;
-  color: var(--app-text-muted);
+  color: var(--txt-3);
   font-size: 10px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .app-export-task-stats strong {
-  color: var(--app-text-primary);
+  color: var(--txt-1);
   font-size: 17px;
   font-weight: 650;
   font-variant-numeric: tabular-nums;
@@ -1119,7 +1129,7 @@
 .app-export-progress-block + .app-export-progress-block {
   margin-top: 14px;
   padding-top: 14px;
-  border-top: 1px solid var(--app-border);
+  border-top: 1px solid var(--export-line);
 }
 
 .app-export-progress-heading {
@@ -1127,7 +1137,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  color: var(--app-text-secondary);
+  color: var(--txt-2);
   font-size: 11px;
 }
 
@@ -1139,7 +1149,7 @@
 }
 
 .app-export-progress-heading strong {
-  color: var(--app-text-primary);
+  color: var(--txt-1);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
@@ -1149,15 +1159,15 @@
   height: 7px;
   margin-top: 8px;
   overflow: hidden;
-  border-radius: 4px;
-  background: var(--app-surface-muted);
+  border-radius: 999px;
+  background: var(--track-bg);
 }
 
 .app-export-progress > span {
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  background: var(--app-accent);
+  background: var(--accent);
   transform: scaleX(0);
   transform-origin: left center;
   transition: transform 260ms ease;
@@ -1172,7 +1182,7 @@
 
 .app-export-progress-note {
   margin: 7px 0 0;
-  color: var(--app-text-muted);
+  color: var(--txt-3);
   font-size: 10px;
   line-height: 1.45;
 }
@@ -1190,7 +1200,7 @@
   margin-top: 14px;
   padding: 11px;
   border: 1px solid;
-  border-radius: 7px;
+  border-radius: 15px;
   font-size: 11px;
   line-height: 1.5;
   overflow-wrap: anywhere;
@@ -1229,8 +1239,8 @@
   justify-content: space-between;
   gap: 20px;
   padding: 12px 18px;
-  border-top: 1px solid var(--app-border);
-  background: var(--app-surface-bg);
+  border-top: 1px solid var(--export-line);
+  background: transparent;
 }
 
 .app-export-summary {
@@ -1238,13 +1248,13 @@
   min-width: 0;
   align-items: center;
   gap: 9px;
-  color: var(--app-text-muted);
+  color: var(--txt-3);
   font-size: 11px;
   line-height: 1.3;
 }
 
 .app-export-summary strong {
-  color: var(--app-text-primary);
+  color: var(--txt-1);
   font-weight: 650;
   font-variant-numeric: tabular-nums;
 }
@@ -1253,7 +1263,7 @@
   width: 1px;
   height: 14px;
   flex: 0 0 auto;
-  background: var(--app-border);
+  background: var(--export-line);
 }
 
 .app-export-summary__path {
@@ -1277,26 +1287,31 @@
 
 .app-export-embedded {
   overflow: hidden;
-  border: 1px solid var(--app-border);
-  border-radius: 8px;
-  background: var(--app-surface-soft);
+  border: 1px solid var(--bento-border);
+  border-radius: 18px;
+  background: var(--bento-bg);
+  box-shadow: var(--export-card-shadow);
 }
 
 .app-export-embedded .app-export-panel {
   padding: 16px;
 }
 
+html[data-theme='dark'] .app-export-backdrop,
 html[data-theme='dark'] .app-export-modal,
 html[data-theme='dark'] .app-export-embedded {
-  --export-accent-soft: rgba(62, 181, 117, 0.14);
-  --export-accent-border: rgba(82, 201, 136, 0.34);
-  --export-accent-text: #7bd8a2;
+  --export-on-accent: #0b1c16;
+  --export-card-shadow: 0 6px 18px rgba(0, 0, 0, 0.24), inset 0 1.5px 0 rgba(255, 255, 255, 0.08);
   --export-warning-soft: rgba(214, 153, 30, 0.13);
   --export-warning-border: rgba(225, 170, 58, 0.32);
   --export-warning-text: #e9c46c;
   --export-danger-soft: rgba(218, 76, 67, 0.13);
   --export-danger-border: rgba(235, 103, 94, 0.32);
   --export-danger-text: #ff9189;
+}
+
+html[data-theme='dark'] .app-export-modal {
+  box-shadow: 0 28px 72px rgba(0, 0, 0, 0.5), inset 0 1.5px 0 rgba(255, 255, 255, 0.1);
 }
 
 html[data-theme='dark'] .app-export-modal :is(input, select),
@@ -1321,7 +1336,7 @@ html[data-theme='dark'] .app-export-embedded :is(input, select) {
 
   .app-export-settings {
     overflow: visible;
-    border-top: 1px solid var(--app-border);
+    border-top: 1px solid var(--export-line);
     border-left: 0;
   }
 }

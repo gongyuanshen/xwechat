@@ -1,6 +1,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { normalizeSessionPreview } from '~/lib/chat/formatters'
 import { createPerfTrace } from '~/lib/chat/perf-logger'
+import { isAbortError } from '~/utils/abort'
 
 const SESSION_LIST_WIDTH_KEY = 'ui.chat.session_list_width_css_v2'
 const SESSION_LIST_WIDTH_KEY_CSS_V1 = 'ui.chat.session_list_width_css'
@@ -31,15 +32,6 @@ export const useChatSessions = ({ chatAccounts, selectedAccount, api }) => {
   let sessionsRequestPromise = null
   let sessionsRequestKey = ''
   let sessionsRequestSeq = 0
-
-  const isAbortError = (error, controller = null) => {
-    return !!(
-      controller?.signal?.aborted
-      || error?.name === 'AbortError'
-      || error?.cause?.name === 'AbortError'
-      || error?.message === 'This operation was aborted'
-    )
-  }
 
   const abortSessionsRequest = () => {
     sessionsRequestSeq += 1
@@ -144,6 +136,9 @@ export const useChatSessions = ({ chatAccounts, selectedAccount, api }) => {
     setSessionListResizingActive(false)
     try {
       window.removeEventListener('pointermove', onSessionListResizerPointerMove)
+      window.removeEventListener('pointerup', onSessionListResizerPointerUp)
+      window.removeEventListener('pointercancel', onSessionListResizerPointerUp)
+      window.removeEventListener('blur', onSessionListResizerPointerUp)
     } catch {}
     saveSessionListWidth()
   }
@@ -166,6 +161,8 @@ export const useChatSessions = ({ chatAccounts, selectedAccount, api }) => {
     try {
       window.addEventListener('pointermove', onSessionListResizerPointerMove)
       window.addEventListener('pointerup', onSessionListResizerPointerUp, { once: true })
+      window.addEventListener('pointercancel', onSessionListResizerPointerUp, { once: true })
+      window.addEventListener('blur', onSessionListResizerPointerUp, { once: true })
     } catch {}
   }
 
@@ -184,6 +181,7 @@ export const useChatSessions = ({ chatAccounts, selectedAccount, api }) => {
   )
 
   onUnmounted(() => {
+    stopSessionListResize()
     abortSessionsRequest()
   })
 
@@ -268,25 +266,17 @@ export const useChatSessions = ({ chatAccounts, selectedAccount, api }) => {
     }
 
     const requestAccount = String(selectedAccount.value || '').trim()
-    const trace = createPerfTrace('chat-sessions', {
-      account: requestAccount,
-      action: 'loadSessionsForSelectedAccount'
-    })
-    trace.log('loadSessions:start', {
-      source: DEFAULT_CHAT_SOURCE
-    })
+    const trace = createPerfTrace('chat-sessions', { action: 'loadSessionsForSelectedAccount' })
+    trace.log('loadSessions:start')
 
     let requestSeq
     try {
-      trace.log('loadSessions:request:start', {
-        source: DEFAULT_CHAT_SOURCE
-      })
+      trace.log('loadSessions:request:start')
       const request = requestSessionsForSelectedAccount(DEFAULT_CHAT_SOURCE)
       requestSeq = sessionsRequestSeq
       const sessionsResp = await request
       if (requestSeq !== sessionsRequestSeq || requestAccount !== String(selectedAccount.value || '').trim()) return contacts.value
       trace.log('loadSessions:request:end', {
-        source: sessionsResp?.source || DEFAULT_CHAT_SOURCE,
         rawCount: Array.isArray(sessionsResp?.sessions) ? sessionsResp.sessions.length : 0
       })
       const sessions = Array.isArray(sessionsResp?.sessions) ? sessionsResp.sessions : []
@@ -298,10 +288,7 @@ export const useChatSessions = ({ chatAccounts, selectedAccount, api }) => {
       return contacts.value
     } catch (error) {
       if (requestSeq !== sessionsRequestSeq || requestAccount !== String(selectedAccount.value || '').trim() || isAbortError(error)) return contacts.value
-      trace.log('loadSessions:request:error', {
-        source: DEFAULT_CHAT_SOURCE,
-        message: error?.message || ''
-      })
+      trace.log('loadSessions:request:error', { status: error?.status, errorName: error?.name })
       clearContactsState(error?.message || '加载会话失败')
       return []
     }
@@ -313,39 +300,26 @@ export const useChatSessions = ({ chatAccounts, selectedAccount, api }) => {
     if (isLoadingContacts.value && !force) return
 
     const requestAccount = String(selectedAccount.value || '').trim()
-    const previousUsername = selectedContact.value?.username || ''
     const desiredSource = (sourceOverride != null)
       ? String(sourceOverride || '').trim()
       : DEFAULT_CHAT_SOURCE
-    const trace = createPerfTrace('chat-sessions', {
-      account: requestAccount,
-      action: 'refreshSessionsForSelectedAccount',
-      desiredSource
-    })
-    trace.log('refreshSessions:start', {
-      previousUsername
-    })
+    const trace = createPerfTrace('chat-sessions', { action: 'refreshSessionsForSelectedAccount' })
+    trace.log('refreshSessions:start', { hadSelection: !!selectedContact.value?.username })
 
     let sessionsResp = null
     let requestSeq
     try {
-      trace.log('refreshSessions:request:start', {
-        source: desiredSource || DEFAULT_CHAT_SOURCE
-      })
+      trace.log('refreshSessions:request:start')
       const request = requestSessionsForSelectedAccount(desiredSource || DEFAULT_CHAT_SOURCE, { force, signal })
       requestSeq = sessionsRequestSeq
       sessionsResp = await request
       if (signal?.aborted || requestSeq !== sessionsRequestSeq || requestAccount !== String(selectedAccount.value || '').trim()) return
       trace.log('refreshSessions:request:end', {
-        source: sessionsResp?.source || desiredSource || DEFAULT_CHAT_SOURCE,
         rawCount: Array.isArray(sessionsResp?.sessions) ? sessionsResp.sessions.length : 0
       })
     } catch (error) {
       if (signal?.aborted || requestSeq !== sessionsRequestSeq || requestAccount !== String(selectedAccount.value || '').trim() || isAbortError(error)) return
-      trace.log('refreshSessions:request:error', {
-        source: desiredSource || DEFAULT_CHAT_SOURCE,
-        message: error?.message || ''
-      })
+      trace.log('refreshSessions:request:error', { status: error?.status, errorName: error?.name })
       contactsError.value = error?.message || '刷新会话失败'
       if (throwOnError) throw error
       return
@@ -356,13 +330,14 @@ export const useChatSessions = ({ chatAccounts, selectedAccount, api }) => {
     contacts.value = nextContacts
     contactsError.value = ''
 
-    if (previousUsername) {
-      const matched = nextContacts.find((contact) => contact.username === previousUsername)
+    const currentUsername = selectedContact.value?.username
+    if (currentUsername) {
+      const matched = nextContacts.find((contact) => contact.username === currentUsername)
       if (matched) selectedContact.value = matched
     }
     trace.log('refreshSessions:end', {
       contactCount: nextContacts.length,
-      selectedUsername: String(selectedContact.value?.username || '').trim()
+      hasSelection: !!selectedContact.value?.username
     })
   }
 
@@ -373,10 +348,7 @@ export const useChatSessions = ({ chatAccounts, selectedAccount, api }) => {
 
     isLoadingContacts.value = true
     contactsError.value = ''
-    const trace = createPerfTrace('chat-sessions', {
-      account: String(selectedAccount.value || '').trim(),
-      action: 'loadContacts'
-    })
+    const trace = createPerfTrace('chat-sessions', { action: 'loadContacts' })
     trace.log('loadContacts:start', {
       cachedContacts: contacts.value.length
     })
@@ -394,9 +366,7 @@ export const useChatSessions = ({ chatAccounts, selectedAccount, api }) => {
 
       if (!selectedAccount.value) {
         clearContactsState(chatAccounts.error || '未检测到聊天账号，请先保存密钥/db_storage 路径或使用旧模式解密数据库。')
-        trace.log('loadContacts:no-account', {
-          error: contactsError.value
-        })
+        trace.log('loadContacts:no-account')
         return { usedPrefetched: false }
       }
 
@@ -407,15 +377,13 @@ export const useChatSessions = ({ chatAccounts, selectedAccount, api }) => {
       return { usedPrefetched: false }
     } catch (error) {
       clearContactsState(error?.message || '加载联系人失败')
-      trace.log('loadContacts:error', {
-        message: String(error?.message || '')
-      })
+      trace.log('loadContacts:error', { status: error?.status, errorName: error?.name })
       return { usedPrefetched: false }
     } finally {
       isLoadingContacts.value = false
       trace.log('loadContacts:exit', {
         loading: isLoadingContacts.value,
-        error: contactsError.value
+        hasError: !!contactsError.value
       })
     }
   }

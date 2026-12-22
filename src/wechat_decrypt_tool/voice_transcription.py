@@ -4,7 +4,9 @@ import errno
 import hashlib
 import gc
 import importlib.util
+import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -18,14 +20,12 @@ import threading
 import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Optional
 from types import SimpleNamespace
-
-import httpx
 
 
 TRANSCRIPT_TEXT_VERSION = 1
@@ -1097,8 +1097,8 @@ def load_voice_data(account_dir: Path, server_id: int) -> bytes:
                 create_time = int(row[1] or 0)
                 if data and create_time >= best_local[0]:
                     best_local = (create_time, data)
-        except Exception:
-            pass
+        except sqlite3.Error as exc:
+            logger.warning("Failed to read VoiceInfo from %s for svr_id=%s: %s", media_db_path.name, sid, exc)
         finally:
             if conn is not None:
                 conn.close()
@@ -1338,6 +1338,23 @@ class VoiceTranscriptionService:
             "reason": reason,
         }
 
+    def acceleration_runtime_summary(self) -> dict[str, Any]:
+        """Lightweight in-memory runtime summary for Local Acceleration status polling."""
+        spec = ASR_MODEL_SPECS.get(self.config.model)
+        reason = ""
+        if not self.config.enabled:
+            reason = "语音转文字功能未启用。"
+        return {
+            "model": _public_model_name(self.config.model),
+            "supportedDevices": spec["devices"] if spec else ["cpu", "cuda"],
+            "requestedDevice": self.config.device,
+            "activeDevice": self._active_device or None,
+            "modelLoaded": self._model is not None and getattr(self._model, "is_loaded", True),
+            "usingFallback": bool(self._fallback_reason),
+            "fallbackReason": self._fallback_reason or "",
+            "reason": reason,
+        }
+
     def ensure_available(self) -> dict[str, Any]:
         self._raise_if_retired()
         status = self.status()
@@ -1463,15 +1480,20 @@ class VoiceTranscriptionService:
                         expected_epoch=cache_epoch,
                         expected_generation=operation_generation,
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to write voice transcription cache for account=%s svr_id=%s: %s",
+                        account_path.name,
+                        sid,
+                        exc,
+                    )
                 return result
             finally:
                 if temp_path is not None:
                     try:
                         temp_path.unlink(missing_ok=True)
-                    except Exception:
-                        pass
+                    except OSError as exc:
+                        logger.debug("Failed to unlink temporary voice file %s: %s", temp_path, exc)
 
     @staticmethod
     def _raise_if_cancelled(cancel_event: Optional[threading.Event]) -> None:
@@ -2174,6 +2196,8 @@ def _download_voice_model_snapshot(
 
 
 def _voice_model_download_error_message(exc: Exception) -> str:
+    import httpx
+
     chain: list[BaseException] = []
     current: Optional[BaseException] = exc
     seen: set[int] = set()
@@ -3213,3 +3237,431 @@ def delete_voice_model(model: str) -> dict[str, Any]:
 
 VOICE_MODEL_DOWNLOAD_MANAGER = VoiceModelDownloadManager()
 VOICE_TRANSCRIPTION_BATCH_MANAGER = VoiceTranscriptionBatchManager()
+
+_VOICE_CONTENT_LENGTH_RE = re.compile(r"^\[语音\s+(\d+)秒\]$")
+_VOICE_CACHE_REQUIRED_COLUMNS = frozenset({
+    "server_id",
+    "source_hash",
+    "model",
+    "language",
+    "text",
+    "detected_language",
+    "duration",
+    "updated_at",
+})
+_VOICE_MODEL_LABELS: dict[str, str] = {
+    str(item["id"]): str(item["name"]) for item in VOICE_MODEL_CATALOG if item.get("id")
+}
+
+
+def friendly_voice_model_label(raw_model: str) -> tuple[str, str]:
+    """Return `(model_id, display_label)` from a raw `transcript.model` cache key."""
+
+    raw = str(raw_model or "").strip()
+    if not raw:
+        return "", ""
+    base = raw.split("@", 1)[0].strip()
+    model_id = _public_model_name(base)
+    label = _VOICE_MODEL_LABELS.get(model_id) or model_id
+    return model_id, label
+
+
+def extract_voice_length_from_content(content: Any) -> Optional[int]:
+    """Extract raw `voicelength` digits embedded in indexed voice summary text."""
+
+    text = str(content or "").strip()
+    if not text:
+        return None
+    matched = _VOICE_CONTENT_LENGTH_RE.fullmatch(text)
+    if not matched:
+        return None
+    try:
+        value = int(matched.group(1))
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def parse_voice_duration_seconds(
+    raw_length: Any,
+    *,
+    fallback_seconds: Optional[float] = None,
+) -> tuple[Optional[int], Optional[int]]:
+    """Return `(duration_ms, duration_seconds)` matching chat voice duration display."""
+
+    ms_val: Optional[int] = None
+    if raw_length is not None and raw_length != "":
+        try:
+            parsed = float(str(raw_length).strip())
+            if math.isfinite(parsed) and parsed > 0:
+                ms_val = int(round(parsed))
+        except (ValueError, TypeError):
+            ms_val = None
+    if ms_val is not None and ms_val > 0:
+        return ms_val, max(1, int(round(ms_val / 1000.0)))
+    if fallback_seconds is not None and type(fallback_seconds) in (int, float):
+        sec = float(fallback_seconds)
+        if math.isfinite(sec) and sec > 0:
+            return int(round(sec * 1000.0)), max(1, int(round(sec)))
+    return None, None
+
+
+def read_completed_local_voice_transcripts(
+    account_dir: Path,
+    *,
+    server_ids: Optional[set[int]] = None,
+) -> dict[int, list[dict[str, Any]]]:
+    """Strictly read-only loader for completed local ASR caches under an account.
+
+    Missing cache DB returns an empty mapping. Existing but corrupt, linked, or
+    schema-invalid cache files raise explicit errors rather than returning empty.
+    """
+
+    from .sqlite_diagnostics import open_sqlite_readonly
+
+    account_path = Path(account_dir)
+    cache_path = _voice_transcript_cache_path(account_path)
+    if _path_is_link_or_junction(cache_path.parent) or _path_is_link_or_junction(cache_path):
+        raise ValueError("语音转写缓存路径不安全，已拒绝读取。")
+    if not cache_path.exists():
+        return {}
+    if not cache_path.is_file():
+        raise ValueError("语音转写缓存路径不是有效文件。")
+
+    entries: dict[int, list[dict[str, Any]]] = {}
+    with _VOICE_TRANSCRIPT_CACHE_LOCK:
+        with closing(open_sqlite_readonly(cache_path)) as conn:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'transcript' LIMIT 1"
+            ).fetchone()
+            if not has_table:
+                raise ValueError("语音转写缓存缺少 transcript 表或文件已损坏。")
+            columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(transcript)")}
+            if not _VOICE_CACHE_REQUIRED_COLUMNS.issubset(columns):
+                raise ValueError("语音转写缓存表结构损坏。")
+
+            sql = (
+                "SELECT server_id, source_hash, model, language, text, detected_language, duration, updated_at "
+                "FROM transcript "
+            )
+            params: list[Any] = []
+            if server_ids is not None:
+                valid_ids = sorted(sid for sid in server_ids if isinstance(sid, int) and not isinstance(sid, bool) and sid > 0)
+                if not valid_ids:
+                    return {}
+                if len(valid_ids) <= 500:
+                    marks = ",".join("?" for _ in valid_ids)
+                    sql += f"WHERE server_id IN ({marks}) "
+                    params.extend(valid_ids)
+            sql += "ORDER BY updated_at DESC, model ASC, language ASC"
+
+            for row in conn.execute(sql, params):
+                sid, source_hash, model, language, text, detected_language, duration, updated_at = row
+                if (
+                    type(sid) is not int
+                    or sid <= 0
+                    or not isinstance(source_hash, str)
+                    or not source_hash.strip()
+                    or not isinstance(model, str)
+                    or not model.strip()
+                    or not isinstance(language, str)
+                    or not isinstance(text, str)
+                    or not isinstance(detected_language, str)
+                    or type(duration) not in (int, float)
+                    or not math.isfinite(float(duration))
+                    or float(duration) < 0
+                    or type(updated_at) not in (int, float)
+                    or not math.isfinite(float(updated_at))
+                    or float(updated_at) < 0
+                ):
+                    raise ValueError("语音转写缓存记录损坏。")
+                if server_ids is not None and sid not in server_ids:
+                    continue
+                model_id, model_label = friendly_voice_model_label(model)
+                entries.setdefault(sid, []).append(
+                    {
+                        "server_id": sid,
+                        "source_hash": source_hash,
+                        "cache_model": model,
+                        "model": model_id,
+                        "model_label": model_label,
+                        "language": language,
+                        "detected_language": detected_language or language,
+                        "text": text.strip(),
+                        "duration": float(duration),
+                        "updated_at": float(updated_at),
+                    }
+                )
+    return entries
+
+
+def select_best_local_voice_transcript(
+    entries: list[dict[str, Any]],
+    *,
+    current_cache_model: str = "",
+    current_language: str = "",
+) -> Optional[dict[str, Any]]:
+    """Deterministically pick the primary local ASR cache row for one voice message."""
+
+    if not entries:
+        return None
+    if current_cache_model:
+        for item in entries:
+            if item["cache_model"] == current_cache_model and item["language"] == current_language and item["text"]:
+                return item
+        for item in entries:
+            if item["cache_model"] == current_cache_model and item["language"] == current_language:
+                return item
+    for item in entries:
+        if item["text"]:
+            return item
+    return entries[0]
+
+
+def load_voice_data_strict(account_dir: Path, server_id: int) -> bytes:
+    """Strictly read-only voice BLOB lookup that never masks corrupt media shards."""
+
+    from .sqlite_diagnostics import open_sqlite_readonly
+
+    account_path = Path(account_dir)
+    sid = int(server_id or 0)
+    if sid <= 0:
+        return b""
+
+    best_local: tuple[int, bytes] = (-1, b"")
+    for media_db_path in _numbered_db_shards(resolve_account_database_dir(account_path), "media"):
+        try:
+            with closing(open_sqlite_readonly(media_db_path)) as conn:
+                has_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'VoiceInfo' LIMIT 1"
+                ).fetchone()
+                if not has_table:
+                    continue
+                row = conn.execute(
+                    "SELECT voice_data, create_time FROM VoiceInfo WHERE svr_id = ? ORDER BY create_time DESC LIMIT 1",
+                    (sid,),
+                ).fetchone()
+        except (sqlite3.Error, OSError) as exc:
+            raise VoiceTranscriptionError(
+                "voice_db_corrupt",
+                f"读取语音数据库 {media_db_path.name} 失败：{exc}",
+            ) from exc
+        if row:
+            data = _coerce_blob(row[0])
+            create_time = int(row[1] or 0)
+            if data and create_time >= best_local[0]:
+                best_local = (create_time, data)
+    return best_local[1]
+
+
+def _convert_mp3_to_wav(mp3_data: bytes) -> bytes:
+    from .ffmpeg_runtime import log_broken_ffmpeg_once, probe_ffmpeg_executable
+    from .media_helpers import _find_ffmpeg_executable
+
+    ffmpeg_exe = _find_ffmpeg_executable()
+    if not ffmpeg_exe:
+        return b""
+    status = probe_ffmpeg_executable(ffmpeg_exe)
+    if not status.ok:
+        log_broken_ffmpeg_once(logger, status, context="MP3 to WAV conversion")
+        return b""
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            mp3_path = tmp_path / "voice.mp3"
+            wav_path = tmp_path / "voice.wav"
+            mp3_path.write_bytes(mp3_data)
+            proc = subprocess.run(
+                [
+                    status.executable,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(mp3_path),
+                    "-vn",
+                    "-acodec",
+                    "pcm_s16le",
+                    str(wav_path),
+                ],
+                stdin=subprocess.DEVNULL,
+                check=False,
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if proc.returncode != 0 or not wav_path.exists():
+                return b""
+            wav_data = wav_path.read_bytes()
+            return wav_data if wav_data.startswith(b"RIFF") else b""
+    except OSError as exc:
+        logger.warning("MP3 to WAV conversion failed: %s", exc)
+        return b""
+
+
+def decode_voice_audio_for_export(raw_data: bytes, *, target_format: str) -> tuple[bytes, str, str]:
+    """Explicitly decode/transcode voice audio to `.wav` or `.mp3` without silent fallback."""
+
+    from .ffmpeg_runtime import resolve_ffmpeg_status
+    from .media_helpers import _convert_silk_to_wav, _convert_wav_to_mp3, _looks_like_mp3
+
+    fmt = str(target_format or "").strip().lower()
+    if fmt not in {"wav", "mp3"}:
+        raise VoiceTranscriptionError("invalid_export_format", f"不支持的导出音频格式：{target_format}")
+    data = bytes(raw_data or b"")
+    if not data:
+        raise VoiceTranscriptionError("voice_not_found", "未找到可导出的语音音频数据。")
+
+    if fmt == "wav":
+        if data.startswith(b"RIFF"):
+            return data, "wav", "audio/wav"
+        if _looks_like_mp3(data):
+            wav_data = _convert_mp3_to_wav(data)
+            if wav_data.startswith(b"RIFF"):
+                return wav_data, "wav", "audio/wav"
+            ffmpeg_status = resolve_ffmpeg_status()
+            if ffmpeg_status.source != "none" and not ffmpeg_status.ok and ffmpeg_status.error:
+                raise VoiceTranscriptionError("voice_decode_failed", f"无法将 MP3 语音转码为 WAV：{ffmpeg_status.error}")
+            raise VoiceTranscriptionError("voice_decode_failed", "无法将 MP3 语音转码为 WAV（需要可用的 ffmpeg）。")
+        wav_data = _convert_silk_to_wav(data)
+        if wav_data.startswith(b"RIFF"):
+            return wav_data, "wav", "audio/wav"
+        raise VoiceTranscriptionError("voice_decode_failed", "SILK 语音解码为 WAV 失败，请检查语音数据或 pilk 解码组件。")
+
+    # fmt == "mp3"
+    if _looks_like_mp3(data):
+        return data, "mp3", "audio/mpeg"
+    wav_data = data if data.startswith(b"RIFF") else _convert_silk_to_wav(data)
+    if not wav_data.startswith(b"RIFF"):
+        raise VoiceTranscriptionError("voice_decode_failed", "SILK 语音解码失败，无法继续编码为 MP3。")
+    mp3_data = _convert_wav_to_mp3(wav_data)
+    if not mp3_data or not _looks_like_mp3(mp3_data):
+        ffmpeg_status = resolve_ffmpeg_status()
+        if ffmpeg_status.source != "none" and not ffmpeg_status.ok and ffmpeg_status.error:
+            raise VoiceTranscriptionError("mp3_encode_failed", f"MP3 编码失败（{ffmpeg_status.error}），可改选 WAV 导出。")
+        raise VoiceTranscriptionError("mp3_encode_failed", "MP3 编码失败（未检测到可用 ffmpeg 或编码器错误），可改选 WAV 导出。")
+    return mp3_data, "mp3", "audio/mpeg"
+
+
+def search_voice_transcripts(
+    db: sqlite3.Connection,
+    account_dir: Path,
+    account: str,
+    tokens: list[str],
+    offset: int,
+    limit: int,
+    start_time: Optional[int],
+    end_time: Optional[int],
+) -> tuple[list[dict[str, Any]], bool, dict[str, Any], str]:
+    """Search completed local ASR voice transcription caches with exact message anchors."""
+
+    from .chat_helpers import _make_snippet, _match_tokens
+
+    local_map = read_completed_local_voice_transcripts(account_dir)
+    cfg = VoiceTranscriptionConfig.from_env()
+    current_cache_model = cache_identity(cfg.model)
+    current_language = cfg.language
+
+    clauses = [
+        "m.render_type = 'voice'",
+        "m.db_stem <> 'anti_revoke'",
+        "m.is_hidden = 0",
+        "m.is_official = 0",
+    ]
+    params: list[Any] = []
+    if start_time is not None:
+        clauses.append("m.create_time >= ?")
+        params.append(start_time)
+    if end_time is not None:
+        clauses.append("m.create_time <= ?")
+        params.append(end_time)
+
+    rows = db.execute(
+        "SELECT m.*, f.payload_json FROM message_meta m JOIN message_fts f ON f.rowid = m.rowid "
+        "WHERE " + " AND ".join(clauses)
+        + " ORDER BY m.create_time DESC, m.sort_seq DESC, m.db_stem DESC, m.local_id DESC, m.rowid DESC",
+        params,
+    )
+
+    available = 0
+    searched = 0
+    counts = {"local_asr": 0, "no_text": 0, "not_transcribed": 0}
+    items: list[dict[str, Any]] = []
+    matched = 0
+    seen: set[tuple[str, str]] = set()
+
+    for row in rows:
+        payload = json.loads(row["payload_json"])
+        if not isinstance(payload, dict) or not isinstance(payload.get("id"), str) or not payload["id"]:
+            raise ValueError("消息索引来源损坏：缺少语音消息定位")
+        if any(payload[key] != row["username"] for key in ("username", "conversationUsername") if key in payload):
+            raise ValueError("消息索引来源损坏：语音会话身份不一致")
+        expected_anchor = f"{row['db_stem']}:{row['table_name']}:{row['local_id']}"
+        if payload["id"] != expected_anchor:
+            raise ValueError("消息索引来源损坏：语音消息定位与索引记录不一致")
+
+        identity = (row["username"], payload["id"])
+        if identity in seen:
+            continue
+        seen.add(identity)
+        available += 1
+
+        sid = int(row["server_id"] or 0)
+        local_entries = local_map.get(sid) if sid > 0 else None
+        best = (
+            select_best_local_voice_transcript(
+                local_entries,
+                current_cache_model=current_cache_model,
+                current_language=current_language,
+            )
+            if local_entries
+            else None
+        )
+        if best is None:
+            counts["not_transcribed"] += 1
+            continue
+        text = best["text"]
+        if not text:
+            counts["no_text"] += 1
+            continue
+        counts["local_asr"] += 1
+        searched += 1
+
+        if not _match_tokens(text, tokens):
+            continue
+        if offset <= matched < offset + limit:
+            raw_len = extract_voice_length_from_content(payload.get("content"))
+            _, duration_seconds = parse_voice_duration_seconds(raw_len, fallback_seconds=best["duration"])
+            title = f"语音消息 · {duration_seconds}秒" if duration_seconds else "语音消息"
+            items.append(
+                {
+                    "id": payload["id"],
+                    "source": "voice",
+                    "title": title,
+                    "snippet": _make_snippet(text, tokens, max_len=240),
+                    "matched_fields": ["voice_transcript"],
+                    "timestamp": row["create_time"],
+                    "username": row["username"],
+                    "anchor": payload["id"],
+                    "conversation_name": payload.get("conversationName") or row["username"],
+                    "sender": row["sender_username"],
+                    "sender_name": payload.get("senderDisplayName") or row["sender_username"],
+                    "is_revoked": payload.get("isRevoked", False),
+                    "revoke_time": payload.get("revokeTime"),
+                    "server_id": str(sid),
+                    "duration_seconds": duration_seconds,
+                    "transcript_source": "local_asr",
+                    "transcript_model": best["model"],
+                    "transcript_model_label": best["model_label"],
+                    "transcript_language": best["detected_language"] or best["language"],
+                }
+            )
+        matched += 1
+
+    coverage = {
+        "available": available,
+        "searched": searched,
+        "counts": counts,
+        "message": "仅搜索已完成的本地 ASR 语音转写缓存，不会自动触发模型识别；未转写或仅微信原生转写的语音不在本组检索范围内。",
+    }
+    return items, matched > offset + limit, coverage, "voice_cache_scan"

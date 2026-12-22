@@ -42,11 +42,15 @@ async def _checkpoint(root):
     from .agent_service import AgentService
     store = AIStore(root / 'application')
     store.put('profile', {'model': 'synthetic', 'name': '冻结验收', 'protocol': 'openai',
-        'base_url': 'http://127.0.0.1:1/v1', 'api_key': 'synthetic-unused-key',
+        'base_url': 'http://127.0.0.1:1/v1', 'api_key': 'synthetic-unused-key', 'revision': 1, 'provider': 'custom',
         'model_overrides': {'context_window': 32768}}, id='synthetic')
-    store.put('defaults', {'text': 'synthetic'}, id='global')
+    from .model_access import consent, recipient
+    from .model_selection import reference
+    profile = store.get('profile', 'synthetic')
+    store.put('model_routing', {'version': 1, 'bindings': {'agent': reference(profile).model_dump()}}, id='global')
+    consent(store, 'synthetic', 'agent', profile, recipient(profile))
     models = ModelService(store)
-    models.client = lambda profile: RuntimeModel(messages=iter([AIMessage(content='运行正常')]))
+    models.client = lambda profile, **_: RuntimeModel(messages=iter([AIMessage(content='运行正常')]))
     class NoQueries:
         async def conversations(self, account):
             raise AssertionError('冻结问候检查不能读取聊天目录')
@@ -70,9 +74,9 @@ def check_runtime(model_root=None):
     from langchain_openai import ChatOpenAI
     from langchain_anthropic import ChatAnthropic
     from langchain_core.messages import HumanMessage
-    import huggingface_hub
+    import huggingface_hub  # noqa: F401 - dependency presence check
     import onnxruntime
-    import tokenizers
+    import tokenizers  # noqa: F401 - dependency presence check
     import tiktoken
     from .media import parse_document, image_url
     from .storage import AIStore

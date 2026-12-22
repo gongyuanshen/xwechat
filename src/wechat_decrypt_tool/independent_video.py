@@ -6,6 +6,8 @@ import tempfile
 import time
 from typing import Callable
 
+from .ffmpeg_runtime import FfmpegUnavailableError, require_ffmpeg_executable
+
 
 VALIDATION_TIMEOUT_SECONDS = 120
 
@@ -38,8 +40,7 @@ def validate_video(
 ) -> None:
     validate_mp4_boxes(data, source=source)
 
-    if not ffmpeg:
-        raise RuntimeError("Video validation requires FFmpeg; set WECHAT_TOOL_FFMPEG or add ffmpeg to PATH")
+    ffmpeg_exe = require_ffmpeg_executable(ffmpeg, purpose="视频校验")
 
     # A seekable input is required for MP4 files with metadata after the media
     # payload. Validate exactly the bytes that the caller will write to export.
@@ -48,14 +49,22 @@ def validate_video(
         path.write_bytes(data)
         if checkpoint:
             checkpoint()
-        with subprocess.Popen(
-                [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+        try:
+            process = subprocess.Popen(
+                [ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-nostdin",
                  "-xerror", "-err_detect", "explode", "-abort_on", "empty_output_stream",
                  "-protocol_whitelist", "file", "-i", str(path),
                  "-map", "0:v", "-map", "0:a?", "-f", "null", "-"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        ) as process:
+            )
+        except OSError as exc:
+            raise FfmpegUnavailableError(
+                f"视频校验无法启动 FFmpeg（{exc}）：{ffmpeg_exe}。",
+                code="FFMPEG_SPAWN_FAILED",
+                executable=ffmpeg_exe,
+            ) from exc
+        with process:
             deadline = time.monotonic() + VALIDATION_TIMEOUT_SECONDS
             try:
                 while True:
