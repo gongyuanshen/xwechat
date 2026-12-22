@@ -15,6 +15,8 @@
 [![Vue.js](https://img.shields.io/badge/Frontend-Nuxt%204%20%2F%20Vue%203-4FC08D?logo=vuedotjs&logoColor=white)](https://vuejs.org/)
 [![License](https://img.shields.io/badge/License-Personal%20Hobby%20Only-lightgrey)](#disclaimer-and-strict-prohibition-on-commercial-use)
 
+<p><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
+
 <br />
 
 > **Non-commercial notice**: This is a **personal hobby project for entertainment and technical learning**, created solely for personal study and experimentation. It **involves no financial gain, commercial operations, or paid services**. Any commercial use or resale is strictly prohibited.
