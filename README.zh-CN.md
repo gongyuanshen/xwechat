@@ -455,6 +455,7 @@ node tools/verify_windows_package_payload.cjs <path-to-7z.exe> <repo-root>\deskt
 - **[LifeArchiveProject/WeChatDataAnalysis](https://github.com/LifeArchiveProject/WeChatDataAnalysis)**：本项目二次开发的上游基础，提供了原始微信 4.x 数据解析、年度分析实现与展示资产。
 - **[tswawa/WechatVibe](https://github.com/tswawa/WechatVibe)**：聊天画像、情绪/意图及尝试性 MBTI 推断思路参考；本项目独立实现了对应服务、提示词与界面。
 - **[hicccc77/WeFlow](https://github.com/hicccc77/WeFlow)**：本地聊天导出、媒体处理、年度报告与原生发送架构模式的参考项目。
+- **[Alpha-zua/alpha-releases](https://github.com/Alpha-zua/alpha-releases)**（**Alpha**）：本地微信记录浏览、多格式与定时导出、朋友圈日历与防删除、应用锁、AI 助手与 MCP 集成等产品设计与功能的参考启发。
 - **[vuepont/ai-elements-vue](https://github.com/vuepont/ai-elements-vue)**：AI 对话界面按需引入的源码组件（来源、锁定提交与许可见[组件说明](frontend/components/ai-elements/README.md)）。
 - **[hicccc77/Relink](https://github.com/hicccc77/Relink)**：深度关系分析 Agent 参考实现。
 

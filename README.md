@@ -455,6 +455,7 @@ Special thanks to the open-source projects and contributors whose work informed 
 - **[LifeArchiveProject/WeChatDataAnalysis](https://github.com/LifeArchiveProject/WeChatDataAnalysis)**: Upstream basis for WeChat 4.x data processing, annual analysis implementations, and presentation assets.
 - **[tswawa/WechatVibe](https://github.com/tswawa/WechatVibe)**: Reference for chat profiling, emotion, intent, and tentative MBTI inference. This project implements its own analysis services, prompts, and interface.
 - **[hicccc77/WeFlow](https://github.com/hicccc77/WeFlow)**: Reference for local chat export, media processing, annual reports, native-send architecture patterns, and related workflows.
+- **[Alpha-zua/alpha-releases](https://github.com/Alpha-zua/alpha-releases)** (**Alpha**): Reference and inspiration for local WeChat data browsing, multi-format/scheduled export, Moments calendar and anti-delete, application lock, AI assistant workflows, and MCP integration.
 - **[vuepont/ai-elements-vue](https://github.com/vuepont/ai-elements-vue)**: Included source components for the AI conversation UI (see [component notes](frontend/components/ai-elements/README.md) for pinned commit and license).
 - **[hicccc77/Relink](https://github.com/hicccc77/Relink)**: Reference Agent implementation for relationship analysis.
 
